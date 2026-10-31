@@ -45,6 +45,7 @@ type CreateImageSourceRequest struct {
 	DomainAllowlist  []string `json:"domain_allowlist"`
 	EgressBytesLimit int64    `json:"egress_bytes_limit"`
 	Priority         int      `json:"priority"`
+	Description      string   `json:"description"` // 可选；预置第三方源在此携带免责声明
 }
 
 func (r CreateImageSourceRequest) valid() bool {
@@ -69,7 +70,7 @@ func (r CreateImageSourceRequest) valid() bool {
 			return false
 		}
 	}
-	return true
+	return len([]rune(r.Description)) <= 512
 }
 
 type UpdateImageSourceRequest struct {
@@ -155,10 +156,10 @@ func (a *API) CreateImageSource(c *gin.Context) {
 		}
 		_, err := exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.image_sources").
 			Columns("id", "tenant_id", "name", "kind", "base_url",
-				"egress_bytes_limit", "domain_allowlist", "priority", "state").
+				"egress_bytes_limit", "domain_allowlist", "priority", "state", "description").
 			Values(sourceID, tenant, request.Name, request.Kind, request.BaseURL,
 				request.EgressBytesLimit, normalizeDomains(request.DomainAllowlist),
-				request.Priority, "active"))
+				request.Priority, "active", request.Description))
 		return err
 	}) {
 		return
@@ -199,14 +200,15 @@ func (a *API) ListImageSources(c *gin.Context) {
 			fail(c, http.StatusBadRequest, "too_many_results")
 			return
 		}
-		var id, name, kind, state string
+		var id, name, kind, state, description string
 		var priority int
 		var lastSynced sql.NullTime
-		if err := rows.Scan(&id, &name, &kind, &state, &priority, &lastSynced); err != nil {
+		if err := rows.Scan(&id, &name, &kind, &state, &priority, &lastSynced, &description); err != nil {
 			databaseError(c, err)
 			return
 		}
-		item := gin.H{"id": id, "name": name, "kind": kind, "state": state, "priority": priority}
+		item := gin.H{"id": id, "name": name, "kind": kind, "state": state, "priority": priority,
+			"description": description}
 		if lastSynced.Valid {
 			item["last_synced_at"] = lastSynced.Time
 		}
@@ -532,7 +534,7 @@ func (a *API) ListLocalImages(c *gin.Context) {
 // ---------------- SQL 组装（全部参数绑定） -------------------------------------
 
 func listImageSourcesSQL(tenant uuid.UUID, kind, state string) (string, []any, error) {
-	b := query.Select("id", "name", "kind", "state", "priority", "last_synced_at").
+	b := query.Select("id", "name", "kind", "state", "priority", "last_synced_at", "description").
 		From("kvmcloud_core.image_sources").
 		Where("tenant_id IS NULL OR tenant_id = ?", tenant.String())
 	if kind != "" {

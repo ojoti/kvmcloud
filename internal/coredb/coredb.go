@@ -44,7 +44,7 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if exists {
-		return nil
+		return ensureImageDescriptionColumn(ctx, db)
 	}
 	for _, step := range []struct{ name, file string }{
 		{"schema", "001_schema.sql"},
@@ -60,6 +60,20 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	return seed(ctx, db)
+}
+
+// ensureImageDescriptionColumn 存量库升级路径：image_sources.description 列
+// （v0.3.1 起新装由 003 直接建列；此处幂等补列，避免旧库查询报错）。
+// 平台级预置镜像源的 INSERT 必须在 FORCE RLS 启用前完成（见 003 预置段），
+// 存量库补种请以 migration-owner（superuser）执行 003 的预置段。
+func ensureImageDescriptionColumn(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx,
+		"ALTER TABLE IF EXISTS kvmcloud_core.image_sources " +
+			"ADD COLUMN IF NOT EXISTS description varchar(512) NOT NULL DEFAULT ''")
+	if err != nil {
+		return fmt.Errorf("coredb image description column: %w", err)
+	}
+	return nil
 }
 
 // seed 写入平台租户/控制面占位/默认网络（租户表 FORCE RLS → 事务内绑定 tenant）。

@@ -969,6 +969,10 @@ components:
           maximum: 1125899906842624
           description: 单文件下载上限
         priority: { type: integer, minimum: 0, maximum: 1000 }
+        description:
+          type: string
+          maxLength: 512
+          description: 可选；预置第三方源在此携带免责声明（内容/可用性由第三方维护，与本平台无关）
     ImageSource:
       type: object
       properties:
@@ -977,6 +981,9 @@ components:
         kind: { type: string, enum: [domestic, overseas, custom] }
         state: { type: string, enum: [active, disabled] }
         priority: { type: integer }
+        description:
+          type: string
+          description: 第三方来源描述与免责声明（预置源固定携带）
         last_synced_at: { type: string, format: date-time, nullable: true }
     RemoteImage:
       type: object

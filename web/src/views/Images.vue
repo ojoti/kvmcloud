@@ -1,5 +1,10 @@
 <template>
   <h1>镜像市场</h1>
+  <div class="banner warn" style="margin-bottom:16px;">
+    <b>第三方来源声明：</b>预置镜像源（Linux 发行版镜像 / Windows 评估版镜像）均为
+    <b>第三方公开镜像站或官方发布站</b>，镜像内容、完整性与可用性由第三方提供与维护，
+    <b>与本平台无关</b>。下载完成后请以官方 CHECKSUM 自行校验 SHA-256（平台内置校验仅为传输完整性）。
+  </div>
   <p class="muted">镜像源管理 → 远端镜像同步 → 按需拉取到本地池（下载 → SHA-256 校验 → 转换 → 注入）。</p>
 
   <!-- ==================== 镜像源 ==================== -->
@@ -21,6 +26,9 @@
     <div class="form-row" v-if="srcForm.kind === 'custom'">
       <input v-model="srcForm.domainsText" placeholder="域名白名单，逗号分隔 如 mirrors.example.com,cdn.example.org" style="min-width:420px" />
     </div>
+    <div class="form-row">
+      <input v-model="srcForm.description" placeholder="描述（可选；预置第三方源会标注与本平台无关的免责声明）" style="min-width:460px" />
+    </div>
     <p class="err" v-if="srcErr">{{ srcErr }}</p>
   </div>
 
@@ -28,7 +36,10 @@
     <thead><tr><th>名称</th><th>类型</th><th>优先级</th><th>状态</th><th>最近同步</th><th>操作</th></tr></thead>
     <tbody>
       <tr v-for="s in sources" :key="s.id">
-        <td>{{ s.name }}</td>
+        <td>
+          <span class="tag gray" title="第三方来源，与本平台无关">3rd</span> {{ s.name }}
+          <div class="muted" style="max-width:420px;white-space:normal;margin-top:2px;" v-if="s.description">{{ s.description }}</div>
+        </td>
         <td><span class="tag" :class="kindClass(s.kind)">{{ s.kind }}</span></td>
         <td class="mono">{{ s.priority }}</td>
         <td><span class="tag" :class="s.state === 'active' ? 'ok' : 'gray'">{{ s.state }}</span></td>
@@ -41,7 +52,7 @@
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无镜像源。平台源由运维种子，或上方添加自定义源。</p>
+  <p v-else class="muted">暂无镜像源。平台预置源随主控首次迁移自动写入（新装生效），或上方添加自定义源。</p>
 
   <!-- ==================== 远端镜像 ==================== -->
   <h2>远端镜像（按需拉取）</h2>
