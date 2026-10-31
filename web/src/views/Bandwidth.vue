@@ -22,7 +22,7 @@
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无策略：放置 VM 时带 min_kbps/shared_pool_id 自动创建。</p>
+  <p v-else class="muted">暂无策略：创建 VM 时带 min_kbps/shared_pool_id 自动生成。</p>
 
   <div v-if="borrowing" class="card" style="margin-top:20px; max-width:480px;">
     <div class="label">借用请求 — {{ short(borrowing.id) }}（池余量不足时自动抢占低优先级）</div>
@@ -33,7 +33,7 @@
     <p class="err" v-if="error">{{ error }}</p>
   </div>
 
-  <h1 style="margin-top:32px;">借用/抢占事件</h1>
+  <h2>借用/抢占事件</h2>
   <table v-if="events.length">
     <thead><tr><th>时间</th><th>策略</th><th>请求</th><th>授予</th><th>结果</th></tr></thead>
     <tbody>
@@ -47,14 +47,44 @@
     </tbody>
   </table>
   <p v-else class="muted">暂无事件。</p>
+
+  <!-- ==================== VM 带宽监控（新架构只读指标） ==================== -->
+  <h2>VM 带宽监控</h2>
+  <div class="form-row">
+    <select v-model="metricVm" style="min-width:260px">
+      <option value="">选择虚拟机</option>
+      <option v-for="v in vmOptions" :key="v.id" :value="v.id">{{ v.name }}（{{ v.state }}）</option>
+    </select>
+    <span class="tag warn" v-if="metrics && metrics.stale">数据延迟（stale）</span>
+    <span class="muted" v-if="metrics">采集于 {{ new Date(metrics.collected_at).toLocaleString() }}</span>
+  </div>
+  <div v-if="metricVm && metrics && metrics.samples && metrics.samples.length" class="card" style="max-width:720px;">
+    <svg class="sparkline" width="100%" height="140" viewBox="0 0 640 140" preserveAspectRatio="none">
+      <polyline :points="line('egress_kbps')" fill="none" stroke="#38bdf8" stroke-width="2" />
+      <polyline :points="line('ingress_kbps')" fill="none" stroke="#a78bfa" stroke-width="2" />
+      <line v-if="thY() >= 0" :x1="0" :y1="thY()" :x2="640" :y2="thY()"
+        stroke="#facc15" stroke-dasharray="4 4" stroke-width="1" />
+    </svg>
+    <div class="muted" style="margin-top:6px;">
+      <span class="tag info">出向 egress</span> <span class="tag purple">入向 ingress</span>
+      <span v-if="thY() >= 0" class="tag warn">上限阈值（max_kbps）</span>
+      · 峰值出向 {{ fmtKbps(peak('egress_kbps')) }}
+    </div>
+  </div>
+  <p v-else-if="metricVm" class="muted">
+    暂无指标数据（metrics_unavailable / invalid_metrics）：带宽指标由 Agent 采集上报 Redis，
+    数据管道尚未在本版本实现，接口与图表已就绪。
+  </p>
+  <p v-else class="muted">选择虚拟机查看实时曲线。</p>
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, watch, onMounted } from 'vue'
 import { api, fmtKbps } from '../api.js'
 
 const policies = ref([]), events = ref([])
 const borrowing = ref(null), borrowKbps = ref(0), busy = ref(false), error = ref('')
+const vmOptions = ref([]), metricVm = ref(''), metrics = ref(null)
 
 const short = (id) => (id || '').slice(0, 8)
 
@@ -62,6 +92,45 @@ async function load() {
   const [ps, es] = await Promise.all([api.get('/api/v1/policies'), api.get('/api/v1/events')])
   policies.value = ps || []; events.value = es || []
 }
+
+// ---- 带宽指标 ----
+async function loadVmOptions() {
+  vmOptions.value = await api.list('/api/v1/vms')
+}
+async function loadMetrics() {
+  if (!metricVm.value) { metrics.value = null; return }
+  try {
+    metrics.value = await api.get(`/api/v1/vms/${metricVm.value}/bandwidth-metrics`)
+  } catch { metrics.value = null } // metrics_unavailable → 空态
+}
+watch(metricVm, loadMetrics)
+function peak(key) {
+  const s = (metrics.value && metrics.value.samples) || []
+  return s.reduce((m, x) => Math.max(m, Number(x[key]) || 0), 0)
+}
+// 归一化双曲线：y = 130 - value/peak*120（顶部留 10px）
+function line(key) {
+  const s = (metrics.value && metrics.value.samples) || []
+  const max = Math.max(peak(key), 1)
+  return s.map((x, i) => {
+    const px = s.length > 1 ? (i / (s.length - 1)) * 640 : 320
+    const py = 130 - ((Number(x[key]) || 0) / max) * 120
+    return `${px.toFixed(1)},${py.toFixed(1)}`
+  }).join(' ')
+}
+function thresholdValue() {
+  const v = vmOptions.value.find(x => x.id === metricVm.value)
+  return v ? v.max_kbps : 0
+}
+function thresholdY() {
+  const th = thresholdValue()
+  if (!th) return -1
+  const s = (metrics.value && metrics.value.samples) || []
+  const max = Math.max(peak('egress_kbps'), peak('ingress_kbps'), th)
+  return 130 - (th / max) * 120
+}
+const thY = thresholdY
+
 function borrow(p) { borrowing.value = p; borrowKbps.value = p.max_kbps - p.min_kbps; error.value = '' }
 async function doBorrow() {
   busy.value = true; error.value = ''
@@ -76,5 +145,5 @@ async function doBorrow() {
 async function release(p) {
   try { await api.post(`/api/v1/policies/${p.id}/release`); await load() } catch (e) { error.value = e.message }
 }
-onMounted(load)
+onMounted(() => { load(); loadVmOptions() })
 </script>

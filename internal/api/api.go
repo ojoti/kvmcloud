@@ -5,7 +5,6 @@ package api
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/kvm-cloud/platform/internal/coreapi"
 	"github.com/kvm-cloud/platform/internal/model"
 	"github.com/kvm-cloud/platform/internal/monitor"
 	"github.com/kvm-cloud/platform/internal/store"
@@ -24,12 +24,16 @@ type Server struct {
 	mon     *monitor.Monitor
 	log     *slog.Logger
 	version string
+	core    *coreapi.API // 新架构租户面（12 模块）；nil = 未挂载（降级为 legacy-only）
 }
 
 // New 构造。
 func New(st *store.Store, mon *monitor.Monitor, log *slog.Logger, version string) *Server {
 	return &Server{st: st, mon: mon, log: log, version: version}
 }
+
+// SetCoreAPI 注入新架构租户面 API（可选；缺省时 /api/v1 仅剩 legacy 路由）。
+func (s *Server) SetCoreAPI(core *coreapi.API) { s.core = core }
 
 // Router 组装路由。
 func (s *Server) Router() *gin.Engine {
@@ -53,11 +57,9 @@ func (s *Server) Router() *gin.Engine {
 		api.PUT("/nodes/:id/ratios", s.setNodeRatios) // 超开比调优
 		api.GET("/nodes/:id/watermarks", s.nodeWatermarks)
 
-		// VM（放置 = 四维超开校验）
-		api.POST("/vms", s.placeVM)
-		api.GET("/vms", s.listVMs)
-		api.GET("/vms/:id", s.getVM)
-		api.POST("/vms/:id/status", s.setVMStatus)
+		// 经典模式 VM（public schema）只读可见；创建/生命周期走新架构 coreapi
+		//（POST /vms、任务轮询等由 SetCoreAPI 注入后挂载）。
+		api.GET("/legacy/vms", s.listVMs)
 
 		// Agent 内部 API：建机任务拉取与结果回报（见 agent.go）
 		api.GET("/agent/tasks/pending", s.agentPendingTasks)
@@ -80,6 +82,9 @@ func (s *Server) Router() *gin.Engine {
 
 		// 超开水位告警
 		api.GET("/alerts", s.listAlerts)
+	}
+	if s.core != nil {
+		s.core.Register(api)
 	}
 	return r
 }
@@ -232,115 +237,7 @@ func (s *Server) nodeWatermarks(c *gin.Context) {
 	c.JSON(http.StatusOK, monitor.ComputeWatermarks(n))
 }
 
-// ---------------- vms ----------------
-
-type placeVMReq struct {
-	TenantName   string `json:"tenant_name" binding:"required"`
-	Name         string `json:"name" binding:"required"`
-	Flavor       string `json:"flavor"`
-	VCPUs        int32  `json:"vcpus" binding:"required,min=1"`
-	MemMB        int64  `json:"mem_mb" binding:"required,min=1"`
-	DiskGB       int64  `json:"disk_gb" binding:"required,min=1"`
-	MinKbps      int64  `json:"min_kbps" binding:"gte=0"`
-	MaxKbps      int64  `json:"max_kbps" binding:"gte=0"`
-	SharedPoolID string `json:"shared_pool_id"`
-	NodeID       string `json:"node_id"` // 可选：指定节点；否则选首个水位最低节点
-}
-
-// placeVM 四维超开放置：指定 node_id 或简单选择四维水位最低的在线节点。
-func (s *Server) placeVM(c *gin.Context) {
-	var q placeVMReq
-	if err := c.ShouldBindJSON(&q); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	if q.MaxKbps < q.MinKbps {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "max_kbps < min_kbps"})
-		return
-	}
-	ctx := c.Request.Context()
-
-	tenantID, err := s.st.EnsureTenant(ctx, q.TenantName)
-	if err != nil {
-		errStatus(c, err)
-		return
-	}
-
-	nodeID := q.NodeID
-	if nodeID == "" {
-		nodes, err := s.st.ListNodes(ctx)
-		if err != nil || len(nodes) == 0 {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "no nodes available"})
-			return
-		}
-		best := nodes[0]
-		bestScore := 0.0
-		for _, n := range nodes {
-			if n.Status != model.NodeStatusOnline {
-				continue
-			}
-			w := monitor.ComputeWatermarks(n)
-			score := w.CPU + w.Mem + w.Disk + w.BW
-			if score < bestScore || best == nodes[0] && score <= bestScore {
-				if bestScore == 0 || score < bestScore {
-					best, bestScore = n, score
-				}
-			}
-		}
-		nodeID = best.ID
-	}
-
-	req := &model.VMRequest{
-		TenantID: tenantID, Name: q.Name, Flavor: q.Flavor,
-		VCPUs: q.VCPUs, MemMB: q.MemMB, DiskGB: q.DiskGB,
-		MinKbps: q.MinKbps, MaxKbps: q.MaxKbps, SharedPoolID: q.SharedPoolID,
-	}
-	node, err := s.st.PlaceVM(ctx, nodeID, req)
-	if err != nil {
-		errStatus(c, err)
-		return
-	}
-	vm := &model.VM{TenantID: tenantID, NodeID: nodeID, Name: q.Name, Flavor: q.Flavor, VCPUs: q.VCPUs, MemMB: q.MemMB, DiskGB: q.DiskGB}
-	if err := s.st.CreateVM(ctx, vm); err != nil {
-		errStatus(c, err)
-		return
-	}
-	// egress 策略随 VM 创建（有保障或入池时）
-	var policy *model.PortBandwidthPolicy
-	if q.MinKbps > 0 || q.SharedPoolID != "" {
-		if q.MaxKbps == 0 {
-			q.MaxKbps = q.MinKbps
-		}
-		var vnicID string
-		vnic := &model.VNIC{VMID: vm.ID, MAC: randomMAC(), Bridge: "br0"}
-		if err := s.st.CreateVNIC(ctx, vnic); err != nil {
-			errStatus(c, err)
-			return
-		}
-		vnicID = vnic.ID
-		poolID := q.SharedPoolID
-		var poolPtr *string
-		if poolID != "" {
-			poolPtr = &poolID
-		}
-		policy, err = s.st.CreatePolicy(ctx, &model.PortBandwidthPolicy{
-			VNICID: vnicID, Direction: "egress",
-			MinKbps: q.MinKbps, MaxKbps: q.MaxKbps, SharedPoolID: poolPtr, Priority: 100,
-		})
-		if err != nil {
-			errStatus(c, err)
-			return
-		}
-	}
-	statusCode := http.StatusCreated
-	c.JSON(statusCode, gin.H{"vm": vm, "node": node, "policy": policy})
-}
-
-func randomMAC() string {
-	n := time.Now().UnixNano()
-	b := []byte{0x52, 0x54, 0x00, byte(n >> 16), byte(n >> 8), byte(n)}
-	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4], b[5])
-}
+// ---------------- vms（经典模式：public schema 只读） ----------------
 
 func (s *Server) listVMs(c *gin.Context) {
 	vms, err := s.st.ListVMs(c.Request.Context(), c.Query("node_id"))
@@ -349,32 +246,6 @@ func (s *Server) listVMs(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, vms)
-}
-
-func (s *Server) getVM(c *gin.Context) {
-	vm, err := s.st.GetVM(c.Request.Context(), c.Param("id"))
-	if err != nil {
-		errStatus(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, vm)
-}
-
-type setStatusReq struct {
-	Status string `json:"status" binding:"required"`
-}
-
-func (s *Server) setVMStatus(c *gin.Context) {
-	var q setStatusReq
-	if err := c.ShouldBindJSON(&q); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	if err := s.st.UpdateVMStatus(c.Request.Context(), c.Param("id"), q.Status); err != nil {
-		errStatus(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 // ---------------- pools / policies / borrow ----------------

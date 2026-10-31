@@ -245,6 +245,9 @@ provision_database() {
     [[ -z "$DB_PASSWORD" ]] && DB_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 24)"
     if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='kvmcloud'" 2>/dev/null | grep -q 1; then
         sudo -u postgres psql -qc "CREATE ROLE kvmcloud LOGIN PASSWORD '${DB_PASSWORD}' CREATEDB CREATEROLE" >/dev/null
+    else
+        # 重跑幂等：角色已存在时同步口令，保证 DATABASE_URL 与实际口令一致
+        sudo -u postgres psql -qc "ALTER ROLE kvmcloud WITH PASSWORD '${DB_PASSWORD}'" >/dev/null
     fi
     if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='kvmcloud'" 2>/dev/null | grep -q 1; then
         sudo -u postgres createdb -O kvmcloud kvmcloud
@@ -289,8 +292,14 @@ verify_checksum() { # $1=tarball路径 $2=通道 → 0=校验通过或无清单
 fetch_binary() {
     local name="$1"
     [[ "$ARCH" != "unsupported" ]] || die "不支持的 CPU 架构：$(uname -m)（发布含 amd64/arm64）"
-    local other="github"; [[ "$CHANNEL" == "github" ]] && other="gitee"
     local tmp="/tmp/kvmcloud-${name}-${VERSION}.tar.gz" ch
+    # 离线优先：/tmp 已有同名包（如 SFTP 预传/内网拷贝）直接使用
+    if [[ -s "$tmp" ]]; then
+        info "使用已存在的本地包 ${tmp}"
+        tar -xzf "$tmp" -C /usr/local/bin/ && chmod 0755 "/usr/local/bin/kvmcloud-${name}" && return 0
+        warn "本地包损坏，转为在线下载"
+    fi
+    local other="github"; [[ "$CHANNEL" == "github" ]] && other="gitee"
     for ch in "$CHANNEL" "$other"; do
         info "下载 kvmcloud-${name}（${ch}）"
         if fetch "$(release_asset_url "$name" "$ch")" "$tmp" \
@@ -307,6 +316,12 @@ fetch_binary() {
 # ---------------- 内联配置与 systemd 单元（独立执行无仓库依赖） ----------------
 write_control_env() {
     mkdir -p /etc/cloud /var/log/cloud
+    local console_token installer_sha
+    # 控制台令牌：与 provision_database 的口令生成同源同形（0600 env 内）。
+    console_token="$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 48)"
+    # 安装器自校验和：两步式下载时 $0 即下载文件（与 verify_checksum 同源）。
+    installer_sha="$(sha256sum "$0" | awk '{print $1}')"
+    if [[ ! "$installer_sha" =~ ^[0-9a-f]{64}$ ]]; then installer_sha=""; fi
     cat > /etc/cloud/control.env <<EOF
 # kvmcloud-control 配置（0600；由安装器生成，含凭据勿提交）
 DATABASE_URL=${DATABASE_URL}
@@ -320,6 +335,12 @@ DISK_FULL_PROTECT_THRESHOLD=0.95
 MONITOR_INTERVAL=10s
 NODE_STALE_AFTER=90s
 NODE_WATCHDOG_INTERVAL=30s
+# 控制台/新架构租户面（coreapi）：KVMCLOUD_CONSOLE_TOKEN 为控制台登录令牌
+KVMCLOUD_CONSOLE_TOKEN=${console_token}
+KVMCLOUD_CORE_MIGRATE=true
+REDIS_URL=redis://127.0.0.1:6379
+INSTALLER_URL=https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh
+INSTALLER_SHA256=${installer_sha}
 EOF
     chmod 0600 /etc/cloud/control.env
 }

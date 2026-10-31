@@ -108,6 +108,12 @@ func main() {
 		log.Info("auto updater enabled", "mode", "on", "channel", os.Getenv("KC_UPDATE_CHANNEL"))
 	}
 
+	// --- 新架构租户面（12 模块 + 镜像模块）：前置缺失时降级 legacy-only ---
+	core, coreErr := mountCoreAPI(ctx, log)
+	if coreErr != nil {
+		log.Warn("core api disabled (legacy console keeps working)", "err", coreErr)
+	}
+
 	gs := grpcserver.New(st, mon, joinAuth, log)
 	go func() {
 		if err := gs.Listen(ctx, grpcAddr); err != nil {
@@ -118,6 +124,9 @@ func main() {
 	go gs.Watchdog(ctx, envDur("NODE_STALE_AFTER", 90*time.Second), envDur("NODE_WATCHDOG_INTERVAL", 30*time.Second))
 
 	hs := api.New(st, mon, log, version)
+	if core != nil {
+		hs.SetCoreAPI(core)
+	}
 	if err := hs.ListenAndServe(ctx, httpAddr); err != nil {
 		log.Error("http server", "err", err)
 		os.Exit(1)

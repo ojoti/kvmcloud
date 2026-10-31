@@ -48,6 +48,10 @@ func (a *API) GenerateInstallToken(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.Header("Pragma", "no-cache")
 	c.Header("Referrer-Policy", "no-referrer")
+	if a.InstallerURL == "" || a.InstallerSHA256 == "" {
+		fail(c, http.StatusServiceUnavailable, "installer_not_configured")
+		return
+	}
 	p, ok := principal(c, "nodes:enroll", false)
 	if !ok {
 		return

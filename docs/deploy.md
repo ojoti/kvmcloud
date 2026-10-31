@@ -156,7 +156,45 @@ curl -X PUT http://127.0.0.1:8080/api/v1/nodes/<node-id>/ratios \
 
 ---
 
-## 6. 本体自动更新
+## 6. 控制台与新架构 API（12 模块 + 镜像模块）
+
+主控启动时自动装配新架构租户面（`internal/coreapi`）到 :8080，与 legacy 引擎共享端口。
+**任一前置缺失自动降级 legacy-only（旧控制台功能不受影响）**，降级原因见主控日志：
+
+| 前置 | 环境变量 | 说明 |
+| --- | --- | --- |
+| kvmcloud_core 基线 | `KVMCLOUD_CORE_MIGRATE=true`（默认）、`KVMCLOUD_CORE_DSN`（默认 DATABASE_URL） | 首次启动幂等应用 001→002→003 并种子平台租户/默认网络；迁移账号需 CREATEROLE（安装器已保证） |
+| Redis | `REDIS_URL`（默认 `redis://127.0.0.1:6379`，`none` 显式关闭） | Join Token 一次性消费、带宽指标缓存 |
+| 控制台鉴权 | `KVMCLOUD_CONSOLE_TOKEN`（安装器随机生成） | 新架构 API 的静态 Bearer；浏览器首次访问控制台时粘贴一次（存 localStorage） |
+| 节点接入向导 | `INSTALLER_URL` + `INSTALLER_SHA256`（可选） | 未配置时仅 `POST /nodes/install-token` 返回 503，其余功能正常 |
+
+### 控制台页面（web/，13 个）
+
+仪表盘（新架构聚合）/ 虚拟机（创建：本地镜像或远端按需拉取 202+任务轮询；行内变配/迁移/回收站/带宽调整）/
+镜像市场（源 CRUD/同步、远端多选拉取、本地 pull_state 七态轮询）/ 云盘快照 / 安全组（绑定=全量替换）/
+端口转发 / 流量包（购买+余量）/ 节点（接入向导：安装命令+复制+Token 倒计时）/ 带宽策略（+VM 指标图）/
+共享池 / 任务中心 / 审计日志（keyset 分页）/ 水位告警。
+
+前端部署不变：`cd web && npm run build`，nginx 静态托管 `web/dist` 并反代 `/api`；
+开发态 `npm run dev`（5173 代理 8080）。
+
+### 验收清单（Linux 主控）
+
+1. 主控日志出现 `kvmcloud_core baseline ready` 与 `core api mounted`；
+2. 浏览器打开控制台 → 粘贴 `grep KVMCLOUD_CONSOLE_TOKEN /etc/cloud/control.env` 的值 → 进入；
+3. 镜像市场添加 custom 源（域名白名单）→ 同步 → 任务 succeeded → 远端列表出现 → 勾选拉取 → 本地镜像
+   pending→…→available；
+4. 虚拟机页创建（远端镜像模式）→ 202 + `image_pull_required` → 任务进度 → 实例列表出现；
+5. 行内「删除」→ 状态 recycling（回收站）→ 任务中心可见 `vm.recycle`；
+6. 审计页出现对应 `vms.create` / `image.pull` 等记录；
+7. 节点页接入向导生成安装命令（需 INSTALLER_URL/SHA256 已配置）。
+
+已知边界：VM 带宽指标图依赖 Agent 指标上报管道（本版本接口与图表就绪、数据为空态）；
+端口转发的公网 IP 需运维在 `public_ips` 登记；钱包充值接口待后续版本（购买前需余额）。
+
+---
+
+## 7. 本体自动更新
 
 `kvmcloud-control` 与 `kvmcloud-agent` 内置自更新（`internal/updater`），默认开启：
 
@@ -187,7 +225,7 @@ KC_UPDATE_JITTER=30m       # 首检随机延迟（防全节点雷群）
 
 ---
 
-## 7. 卸载
+## 8. 卸载
 
 ```bash
 sudo ./uninstall.sh agent    # 仅计算节点
@@ -197,7 +235,7 @@ sudo ./uninstall.sh all      # 全部
 
 ---
 
-## 8. 故障排查
+## 9. 故障排查
 
 | 现象 | 排查 |
 | --- | --- |

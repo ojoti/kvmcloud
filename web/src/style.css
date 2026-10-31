@@ -77,3 +77,26 @@ tr:last-child td { border-bottom: none; }
 .err { color: var(--bad); font-size: 13px; margin: 8px 0; }
 .muted { color: var(--muted); font-size: 12px; }
 .mono { font-family: Consolas, monospace; font-size: 12px; }
+
+/* ---- 控制台扩展（新架构页面共用） ---- */
+.tag.info { background: rgba(56, 189, 248, .15); color: var(--accent); }
+.tag.gray { background: rgba(148, 163, 184, .15); color: var(--muted); }
+.tag.purple { background: rgba(167, 139, 250, .18); color: #a78bfa; }
+
+.banner {
+  background: var(--panel); border: 1px solid var(--accent); border-radius: 10px;
+  padding: 14px 16px; margin-bottom: 20px;
+}
+.banner.warn { border-color: var(--warn); }
+pre.code {
+  background: #0b1220; border: 1px solid var(--border); border-radius: 8px;
+  padding: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+  font-family: Consolas, monospace; font-size: 12px; margin: 8px 0;
+}
+.progress { position: relative; height: 8px; border-radius: 4px; background: var(--panel-2); min-width: 120px; }
+.progress > i { position: absolute; inset: 0 auto 0 0; border-radius: 4px; background: var(--accent); }
+.countdown-red { color: var(--bad); font-weight: 700; }
+.warn-text { color: var(--warn); font-size: 13px; }
+h2 { font-size: 15px; margin: 28px 0 12px; }
+details.folding summary { cursor: pointer; color: var(--muted); font-size: 13px; margin: 24px 0 8px; }
+.sparkline { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }

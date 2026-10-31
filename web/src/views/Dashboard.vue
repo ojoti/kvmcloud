@@ -2,7 +2,8 @@
   <h1>仪表盘</h1>
   <div class="cards">
     <div class="card"><div class="label">在线节点</div><div class="value">{{ online }}<span class="muted">/{{ total }}</span></div><div class="sub">status=online</div></div>
-    <div class="card"><div class="label">虚拟机</div><div class="value">{{ vms.length }}</div><div class="sub">全集群</div></div>
+    <div class="card"><div class="label">虚拟机（活跃）</div><div class="value">{{ summary.vms ? summary.vms.active : '—' }}</div><div class="sub">总计 {{ summary.vms ? summary.vms.total : '—' }} · 异常 {{ summary.vms ? summary.vms.error : '—' }}</div></div>
+    <div class="card"><div class="label">流量包余量</div><div class="value">{{ fmtBytes(summary.traffic ? summary.traffic.remaining_bytes : 0) }}</div><div class="sub">新架构计费（FIFO 抵扣）</div></div>
     <div class="card"><div class="label">共享带宽池</div><div class="value">{{ pools.length }}</div><div class="sub">容量 {{ fmtKbps(totalPoolCap) }}</div></div>
     <div class="card"><div class="label">水位告警</div><div class="value">{{ alerts.length }}</div><div class="sub">阈值 90%</div></div>
   </div>
@@ -20,14 +21,15 @@
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无节点：先运行 install.sh 并接入 Agent。</p>
+  <p v-else class="muted">暂无节点：先运行安装器并接入 Agent。</p>
 </template>
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { api, wmClass, pct, fmtKbps } from '../api.js'
+import { api, wmClass, pct, fmtKbps, fmtBytes } from '../api.js'
 
-const nodes = ref([]), vms = ref([]), pools = ref([]), alerts = ref([])
+const nodes = ref([]), pools = ref([]), alerts = ref([])
+const summary = ref({})
 const online = computed(() => nodes.value.filter(n => n.status === 'online').length)
 const total = computed(() => nodes.value.length)
 const totalPoolCap = computed(() => pools.value.reduce((s, p) => s + p.total_capacity_kbps, 0))
@@ -35,11 +37,15 @@ const bar = (v) => Math.min(v * 100, 100) + '%'
 
 onMounted(async () => {
   try {
-    const [ns, vs, ps, al] = await Promise.all([
-      api.get('/api/v1/nodes'), api.get('/api/v1/vms'),
-      api.get('/api/v1/pools'), api.get('/api/v1/alerts'),
+    const [ns, ps, al, sum] = await Promise.all([
+      api.get('/api/v1/nodes'),
+      api.get('/api/v1/pools'),
+      api.get('/api/v1/alerts'),
+      // 新架构聚合（12 模块数据面）；coreapi 未挂载时静默降级
+      api.get('/api/v1/dashboard/summary').catch(() => ({})),
     ])
-    nodes.value = ns || []; vms.value = vs || []; pools.value = ps || []; alerts.value = al || []
+    nodes.value = ns || []; pools.value = ps || []; alerts.value = al || []
+    summary.value = sum || {}
   } catch (e) { console.error(e) }
 })
 </script>

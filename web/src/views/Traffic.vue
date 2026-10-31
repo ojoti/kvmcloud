@@ -1,0 +1,92 @@
+<template>
+  <h1>流量包与计费</h1>
+  <p class="muted">Agent 定时上报 Egress 用量，计费引擎按购买先后（FIFO）抵扣；余额不足部分计超额。</p>
+
+  <div class="cards">
+    <div class="card" v-for="w in wallets" :key="w.currency">
+      <div class="label">钱包余额</div>
+      <div class="value">{{ fmtMinor(w.balance_minor, w.currency) }}</div>
+      <div class="sub">购买流量包将从此扣减</div>
+    </div>
+    <div class="card" v-if="!wallets.length">
+      <div class="label">钱包余额</div>
+      <div class="value">—</div>
+      <div class="sub">尚未开户（首次充值/购买时创建）</div>
+    </div>
+  </div>
+
+  <h2>购买流量包</h2>
+  <div class="card" style="max-width:860px;">
+    <div class="label">选择商品与数量（购买 = 订单 + 钱包扣减 + 包裹入库，单事务）</div>
+    <div class="form-row">
+      <select v-model="productId" style="min-width:280px">
+        <option value="">选择商品</option>
+        <option v-for="p in products" :key="p.id" :value="p.id">
+          {{ p.name }} · {{ fmtBytes(p.bytes) }} · {{ fmtMinor(p.price_minor, p.currency) }} · {{ Math.round(p.validity_seconds / 86400) }}天
+        </option>
+      </select>
+      <input v-model.number="quantity" type="number" min="1" max="1000" placeholder="数量" style="width:90px" />
+      <button class="btn" :disabled="!productId || buying" @click="buy">购买</button>
+    </div>
+    <p class="err" v-if="err">{{ err }}</p>
+    <p class="muted" v-if="err && err.includes('insufficient_balance')">余额不足：请先联系平台充值（钱包充值接口后续版本提供）。</p>
+  </div>
+
+  <h2>流量包余量（FIFO 抵扣序）</h2>
+  <table v-if="packages.length">
+    <thead><tr><th>包裹</th><th>总量</th><th>余量</th><th>消耗进度</th><th>过期时间</th></tr></thead>
+    <tbody>
+      <tr v-for="p in packages" :key="p.id">
+        <td class="mono">{{ short(p.id) }}</td>
+        <td class="mono">{{ fmtBytes(p.total_bytes) }}</td>
+        <td class="mono">{{ fmtBytes(p.remaining_bytes) }}</td>
+        <td>
+          <div class="progress" style="min-width:160px;">
+            <i :style="{ width: usedPct(p), background: low(p) ? 'var(--warn)' : 'var(--accent)' }"></i>
+          </div>
+          <span class="muted">已用 {{ usedPct(p) }}</span>
+        </td>
+        <td class="muted">{{ new Date(p.expires_at).toLocaleString() }}</td>
+      </tr>
+    </tbody>
+  </table>
+  <p v-else class="muted">暂无有效流量包。</p>
+</template>
+
+<script setup>
+import { ref, onMounted } from 'vue'
+import { api, fmtBytes, fmtMinor, PLATFORM_TENANT_ID, short } from '../api.js'
+
+const wallets = ref([]), packages = ref([]), products = ref([])
+const productId = ref(''), quantity = ref(1), buying = ref(false), err = ref('')
+
+const usedPct = (p) => {
+  const total = Number(p.total_bytes), remaining = Number(p.remaining_bytes)
+  if (!total) return '0%'
+  return Math.min(100, Math.round(((total - remaining) / total) * 100)) + '%'
+}
+const low = (p) => Number(p.remaining_bytes) / Number(p.total_bytes) < 0.1
+
+async function load() {
+  const tid = PLATFORM_TENANT_ID
+  const [data, ps] = await Promise.all([
+    api.get(`/api/v1/tenants/${tid}/traffic-packages`),
+    api.list('/api/v1/traffic-products'),
+  ])
+  wallets.value = (data && data.wallets) || []
+  packages.value = (data && data.packages) || []
+  products.value = ps
+}
+
+async function buy() {
+  buying.value = true; err.value = ''
+  try {
+    await api.post(`/api/v1/tenants/${PLATFORM_TENANT_ID}/traffic-packages`,
+      { product_id: productId.value, quantity: quantity.value })
+    productId.value = ''
+    await load()
+  } catch (e) { err.value = e.message } finally { buying.value = false }
+}
+
+onMounted(load)
+</script>

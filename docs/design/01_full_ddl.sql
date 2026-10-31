@@ -1,11 +1,12 @@
 -- =====================================================================
 -- KVMCloud 全量 DDL 快照（评审用单文件视图）
 -- 权威来源（以此为准，勿在本文件直接改）：
---   deploy/sql/core/001_schema.sql   12 大业务模块核心表 + RLS + append-only
---   deploy/sql/core/002_roles.sql    数据库角色与最小授权
---   deploy/sql/core/003_images.sql   镜像模块三表 + vms.image_source_name
--- 应用顺序：002_roles → 001_schema → 003_images；以 migration-owner 角色执行，
--- 禁止使用 HTTP 服务角色（kvmcloud_core_api）执行迁移。
+--   internal/coredb/001_schema.sql   12 大业务模块核心表 + RLS + append-only
+--   internal/coredb/002_roles.sql    数据库角色与最小授权
+--   internal/coredb/003_images.sql   镜像模块三表 + vms.image_source_name
+-- 应用顺序：001_schema → 002_roles → 003_images（002 头注释明确 after 001；
+-- 003 列级授权依赖 002 角色）；由 internal/coredb.MigrateCore 在主控启动时
+-- 幂等执行（迁移账号需 CREATEROLE），或以 migration-owner 角色手工执行。
 -- =====================================================================
 
 -- Run once as the role administrator after 001_schema.sql.

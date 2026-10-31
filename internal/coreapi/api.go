@@ -58,55 +58,73 @@ type API struct {
 
 var query = sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 
-// New 校验钉死的安装器配置并构建路由。
-// 安装器 URL 会被内嵌进单引号 shell 命令并打印到终端：
-// 必须 https、无 userinfo/query/fragment、路径与主机不含 shell 元字符。
+// New 构建租户面 API。installerURL/InstallerSHA256 可选：缺省时其余端点正常，
+// 仅节点接入（GenerateInstallToken）在运行时返回 installer_not_configured；
+// 非空时校验必须 https 且无 shell 元字符（会被内嵌进单引号 shell 命令并打印终端）。
 func New(db, adminDB *sql.DB, cache Cache,
 	authenticate func(context.Context, *http.Request) (Principal, error),
 	installerURL, installerSHA256 string) (*API, error) {
-	parsed, err := url.Parse(installerURL)
-	if err != nil {
-		return nil, fmt.Errorf("installer url: %w", err)
-	}
-	if parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
-		parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" ||
-		parsed.Path == "" || strings.ContainsAny(parsed.Host, "'\"`$&;<>\\") ||
-		strings.ContainsAny(parsed.Path, "'\"`$&;<>\\") {
-		return nil, errors.New("installer url must be https, without userinfo/query/fragment/shell metacharacters")
-	}
-	if !fingerprint.MatchString(installerSHA256) {
-		return nil, errors.New("installer sha256 must be 64 hex characters")
+	a := &API{DB: db, AdminDB: adminDB, Redis: cache, Authenticate: authenticate,
+		Now: func() time.Time { return time.Now().UTC() }}
+	if installerURL != "" || installerSHA256 != "" {
+		parsed, err := url.Parse(installerURL)
+		if err != nil {
+			return nil, fmt.Errorf("installer url: %w", err)
+		}
+		if parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+			parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" ||
+			parsed.Path == "" || strings.ContainsAny(parsed.Host, "'\"`$&;<>\\") ||
+			strings.ContainsAny(parsed.Path, "'\"`$&;<>\\") {
+			return nil, errors.New("installer url must be https, without userinfo/query/fragment/shell metacharacters")
+		}
+		if !fingerprint.MatchString(installerSHA256) {
+			return nil, errors.New("installer sha256 must be 64 hex characters")
+		}
+		a.InstallerURL, a.InstallerSHA256 = installerURL, installerSHA256
 	}
 	if db == nil || adminDB == nil || cache == nil || authenticate == nil {
 		return nil, errors.New("missing api dependencies")
 	}
-	a := &API{DB: db, AdminDB: adminDB, Redis: cache, Authenticate: authenticate,
-		InstallerURL: installerURL, InstallerSHA256: installerSHA256,
-		Now: func() time.Time { return time.Now().UTC() }}
 	a.router = a.buildRouter()
 	return a, nil
 }
 
 func (a *API) Router() *gin.Engine { return a.router }
 
+// buildRouter 独立引擎（测试/单进程部署用）。
 func (a *API) buildRouter() *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Recovery(), a.identity())
-	v1 := r.Group("/api/v1")
+	a.Register(r.Group("/api/v1"))
+	return r
+}
+
+// Register 将全部租户面路由挂载到给定路由组（控制面共享引擎时使用）。
+// 鉴权中间件只作用于本组内注册的路由，不影响同组 legacy 路由。
+func (a *API) Register(parent *gin.RouterGroup) {
+	v1 := parent.Group("", a.identity())
+	v1.GET("/tasks", a.ListTasks)
 	v1.GET("/tasks/:id", a.GetTask)
 	v1.POST("/vms", a.CreateVM)
+	v1.GET("/vms", a.ListVMs)
 	v1.POST("/vms/adopt", a.AdoptVMs)
 	v1.PUT("/vms/:id/bandwidth", a.SetVMBandwidth)
+	v1.GET("/vms/:id/bandwidth-metrics", a.GetVMBandwidthMetrics)
 	v1.POST("/vms/:id/port-forwardings", a.CreatePortForwarding)
+	v1.GET("/vms/:id/port-forwardings", a.ListVMPortForwardings)
 	v1.POST("/vms/:id/resize", a.ResizeVM)
 	v1.POST("/vms/:id/migrate", a.MigrateVM)
 	v1.DELETE("/vms/:id", a.DeleteVM)
 	v1.PUT("/vms/:id/security-groups", a.SetVMSecurityGroups)
-	v1.GET("/vms/:id/bandwidth-metrics", a.GetVMBandwidthMetrics)
+	v1.GET("/vms/:id/security-groups", a.ListVMSecurityGroups)
 	v1.POST("/volumes/:id/snapshots", a.CreateSnapshot)
+	v1.GET("/volumes", a.ListVolumes)
+	v1.GET("/volumes/:id/snapshots", a.ListVolumeSnapshots)
+	v1.GET("/security-groups", a.ListSecurityGroups)
 	v1.GET("/nodes/:id/metrics", a.GetNodeMetrics)
 	v1.GET("/tenants/:id/quotas", a.GetTenantQuotas)
-	v1.POST("/tenants/:id/traffic-packages", a.BuyTrafficPackage)
+	v1.GET("/tenants/:id/traffic-packages", a.GetTrafficPackages)
+	v1.GET("/traffic-products", a.ListTrafficProducts)
 	v1.GET("/dashboard/summary", a.GetDashboardSummary)
 	v1.GET("/audit-logs", a.ListAuditLogs)
 	v1.POST("/nodes/install-token", a.GenerateInstallToken)
@@ -119,7 +137,6 @@ func (a *API) buildRouter() *gin.Engine {
 	v1.GET("/remote-images", a.ListRemoteImages)
 	v1.POST("/local-images/pull", a.PullLocalImage)
 	v1.GET("/local-images", a.ListLocalImages)
-	return r
 }
 
 const (

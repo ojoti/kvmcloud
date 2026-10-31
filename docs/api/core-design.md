@@ -3,11 +3,12 @@
 ## 交付边界
 
 - API 契约：`docs/api/core-openapi.yaml`，覆盖本文 12 个模块。
-- 完整基线 DDL：`deploy/sql/core/001_schema.sql`；最小 HTTP/接入角色：`002_roles.sql`。
-- 可编译核心骨架：`internal/coreapi/`，实现 `CreateVM`、`GenerateInstallToken`、`GetVMBandwidthMetrics`。
-- 这是独立的 `kvmcloud_core` schema，不是现有 `public.*` 的增量迁移，不自动执行、不替换旧路由。
+- 完整基线 DDL：`internal/coredb/001_schema.sql`；最小 HTTP/接入角色：`002_roles.sql`。由 `coredb.MigrateCore` 在主控启动时幂等执行（`KVMCLOUD_CORE_MIGRATE`，迁移账号需 CREATEROLE）。
+- 可编译核心骨架：`internal/coreapi/`，实现 `CreateVM`、`GenerateInstallToken`、`GetVMBandwidthMetrics` 及 12 模块全部写路径 + 控制台只读端点。
+- 这是独立的 `kvmcloud_core` schema，不是现有 `public.*` 的增量迁移。
+- 挂载方式：与 legacy 引擎共享 :8080（`coreapi.API.Register` 注入 legacy Server）；legacy 的 VM 写路径（POST /vms 等）已让位，旧数据经 `GET /api/v1/legacy/vms` 只读可见。
 - 其余模块交付 API、表结构、事务/状态机约束，不假称已有完整 Agent 实现。
-- 旧 `internal/api`、`internal/service` 及旧 OpenAPI 中的密码、SSH、公网免鉴权等行为不属于此安全基线；正式切换前必须关停旧入口。不要同时挂载两个 `POST /vms`。
+- 旧 `internal/api`、`internal/service` 及旧 OpenAPI 中的密码、SSH、公网免鉴权等行为不属于此安全基线；正式切换前必须关停旧入口。
 
 ## 1. REST API 契约
 

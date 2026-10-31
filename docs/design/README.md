@@ -26,7 +26,7 @@
 
 | 交付物 | 位置 |
 | --- | --- |
-| 全量 DDL（评审快照） | [01_full_ddl.sql](./01_full_ddl.sql)；权威分片：`deploy/sql/core/001_schema.sql`、`002_roles.sql`、`003_images.sql` |
+| 全量 DDL（评审快照） | [01_full_ddl.sql](./01_full_ddl.sql)；权威分片：`internal/coredb/001_schema.sql`、`002_roles.sql`、`003_images.sql`（由 `coredb.MigrateCore` 启动时幂等执行） |
 | 核心 Handler 骨架 | `internal/coreapi/`（见 §2 映射） |
 | Agent 执行器骨架 | `internal/agentlib/`（qos / nftables / imagepipeline / inject / provision） |
 | 安全设计说明 | [03_security.md](./03_security.md) |

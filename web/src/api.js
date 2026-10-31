@@ -1,19 +1,41 @@
-// API 封装：统一错误处理与 JSON 解析
+// API 封装：鉴权头、幂等键、统一错误处理、任务轮询与格式化助手。
 const BASE = ''
 
+// ---- 控制台令牌（新架构 coreapi Bearer；legacy 端点忽略该头） ----
+const TOKEN_KEY = 'kc_console_token'
+export function getToken() { return localStorage.getItem(TOKEN_KEY) || '' }
+export function setToken(t) { localStorage.setItem(TOKEN_KEY, (t || '').trim()) }
+export function hasToken() { return !!getToken() }
+
+let onUnauthorized = null
+export function setUnauthorizedHandler(fn) { onUnauthorized = fn }
+
 async function req(method, url, body) {
+  const headers = {}
+  if (body) headers['Content-Type'] = 'application/json'
+  const t = getToken()
+  if (t) headers['Authorization'] = 'Bearer ' + t
+  if (method !== 'GET') {
+    // coreapi 写路径强制幂等键；legacy 端点忽略该头，无副作用。
+    headers['Idempotency-Key'] = crypto.randomUUID()
+  }
   const resp = await fetch(BASE + url, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers,
     body: body ? JSON.stringify(body) : undefined,
   })
   const text = await resp.text()
   let data = null
   try { data = text ? JSON.parse(text) : null } catch { data = { raw: text } }
   if (!resp.ok) {
-    const msg = (data && (data.error || data.message)) || `HTTP ${resp.status}`
+    if (resp.status === 401 && onUnauthorized) onUnauthorized()
+    // 兼容 legacy {error:"msg"} 与 coreapi {error:{code,request_id}}
+    const e = data && data.error
+    const msg = (e && (e.code || e.message)) || (typeof e === 'string' ? e : null) ||
+      (data && data.message) || `HTTP ${resp.status}`
     const err = new Error(msg)
     err.status = resp.status
+    err.code = e && e.code
     err.data = data
     throw err
   }
@@ -24,9 +46,29 @@ export const api = {
   get: (url) => req('GET', url),
   post: (url, body) => req('POST', url, body),
   put: (url, body) => req('PUT', url, body),
+  del: (url) => req('DELETE', url),
+  // list 兼容 legacy 裸数组与 coreapi {items:[...]} 两种返回。
+  list: async (url) => {
+    const d = await req('GET', url)
+    return (d && d.items) || d || []
+  },
 }
 
-// 水位条颜色分档
+// ---- 任务轮询：1s 起指数退避至 5s，终态返回 ----
+const TASK_TERMINAL = ['succeeded', 'failed', 'cancelled', 'unknown']
+export function taskDone(state) { return TASK_TERMINAL.includes(state) }
+export async function pollTask(taskId, onUpdate) {
+  let delay = 1000
+  for (;;) {
+    const t = await api.get('/api/v1/tasks/' + taskId)
+    if (onUpdate) onUpdate(t)
+    if (taskDone(t.state)) return t
+    await new Promise(r => setTimeout(r, delay))
+    delay = Math.min(delay * 2, 5000)
+  }
+}
+
+// ---- 格式化 ----
 export function wmClass(v) {
   if (v >= 0.95) return 'wm-bad'
   if (v >= 0.9) return 'wm-warn'
@@ -38,3 +80,29 @@ export function fmtKbps(k) {
   if (k >= 1_000) return (k / 1_000).toFixed(0) + ' Mbps'
   return k + ' Kbps'
 }
+export function fmtBytes(v) {
+  const n = Number(v)
+  if (!isFinite(n)) return String(v)
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let i = 0, x = n
+  while (x >= 1000 && i < units.length - 1) { x /= 1000; i++ }
+  return x.toFixed(x >= 100 || i === 0 ? 0 : 1) + ' ' + units[i]
+}
+export function fmtMinor(amount, currency) {
+  return (Number(amount) / 100).toFixed(2) + ' ' + (currency || '')
+}
+export const short = (id) => (id || '').slice(0, 8)
+export async function copyText(s) {
+  await navigator.clipboard.writeText(s)
+}
+export function secondsLeft(expiresAt) {
+  return Math.max(0, Math.floor((new Date(expiresAt).getTime() - Date.now()) / 1000))
+}
+export function hhmmss(total) {
+  const m = Math.floor(total / 60), s = total % 60
+  return m > 0 ? `${m}分${String(s).padStart(2, '0')}秒` : `${s}秒`
+}
+
+// ---- 平台固定种子 UUID（coredb.MigrateCore 写入，部署内稳定） ----
+export const PLATFORM_TENANT_ID = '00000000-0000-0000-0000-000000000000'
+export const DEFAULT_NETWORK_ID = '00000000-0000-0000-0000-000000000003'

@@ -1,0 +1,69 @@
+<template>
+  <h1>任务</h1>
+  <div class="form-row">
+    <select v-model="stateFilter" style="width:150px">
+      <option value="">全部状态</option>
+      <option value="pending">pending</option>
+      <option value="running">running</option>
+      <option value="succeeded">succeeded</option>
+      <option value="failed">failed</option>
+    </select>
+    <select v-model="kindFilter" style="width:200px">
+      <option value="">全部类型</option>
+      <option v-for="k in kinds" :key="k" :value="k">{{ k }}</option>
+    </select>
+    <button class="btn ghost" @click="load">刷新</button>
+    <span class="muted" v-if="activeCount">进行中 {{ activeCount }} 项（3s 自动轮询）</span>
+  </div>
+
+  <table v-if="tasks.length">
+    <thead><tr>
+      <th>任务</th><th>类型</th><th>状态</th><th>进度</th><th>关联</th><th>错误</th><th>更新时间</th>
+    </tr></thead>
+    <tbody>
+      <tr v-for="t in tasks" :key="t.id">
+        <td class="mono">{{ short(t.id) }}</td>
+        <td class="mono">{{ t.kind }}</td>
+        <td><span class="tag" :class="stateClass(t.state)">{{ t.state }}</span></td>
+        <td><div class="progress" v-if="!done(t.state)"><i :style="{ width: t.progress + '%' }"></i></div>
+          <span class="muted" v-else>—</span></td>
+        <td class="mono muted">{{ t.vm_id ? 'vm ' + short(t.vm_id) : t.volume_id ? 'vol ' + short(t.volume_id) : '—' }}</td>
+        <td class="mono muted">{{ t.error_code || '—' }}</td>
+        <td class="muted">{{ new Date(t.updated_at).toLocaleString() }}</td>
+      </tr>
+    </tbody>
+  </table>
+  <p v-else class="muted">暂无任务。</p>
+</template>
+
+<script setup>
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { api, taskDone, short } from '../api.js'
+
+const kinds = ['vm.create', 'vm.bandwidth', 'vm.nat', 'vm.security', 'vm.resize',
+  'vm.adopt', 'vm.scan', 'vm.migrate', 'vm.recycle', 'vm.restore', 'vm.purge',
+  'volume.snapshot', 'image.pull', 'image.source.sync']
+const tasks = ref([])
+const stateFilter = ref(''), kindFilter = ref('')
+
+const activeCount = computed(() => tasks.value.filter(t => !done(t.state)).length)
+const done = taskDone
+const stateClass = (s) => (s === 'succeeded' ? 'ok' : s === 'failed' ? 'bad'
+  : s === 'running' ? 'info' : s === 'pending' ? 'gray' : 'warn')
+
+async function load() {
+  const q = new URLSearchParams()
+  if (stateFilter.value) q.set('state', stateFilter.value)
+  if (kindFilter.value) q.set('kind', kindFilter.value)
+  tasks.value = await api.list('/api/v1/tasks?' + q.toString())
+  schedule()
+}
+let timer = null
+function schedule() {
+  clearTimeout(timer)
+  if (activeCount.value) timer = setTimeout(load, 3000)
+}
+
+onMounted(load)
+onUnmounted(() => clearTimeout(timer))
+</script>
