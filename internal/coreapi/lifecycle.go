@@ -68,7 +68,8 @@ func (a *API) ResizeVM(c *gin.Context) {
 		return
 	}
 	if !request.valid() {
-		fail(c, http.StatusUnprocessableEntity, "invalid_resize_spec")
+		failWithDetails(c, http.StatusUnprocessableEntity, "invalid_resize_spec",
+			gin.H{"reason": "at_least_one_of_vcpus_memory_mib_root_disk_gib"})
 		return
 	}
 	_, hash, err := digestJSON(request)
@@ -122,7 +123,9 @@ func (a *API) ResizeVM(c *gin.Context) {
 	}
 	if request.RootDiskGiB != nil {
 		if *request.RootDiskGiB < curDisk {
-			fail(c, http.StatusUnprocessableEntity, "disk_shrink_unsupported")
+			failWithDetails(c, http.StatusUnprocessableEntity, "disk_shrink_unsupported",
+				gin.H{"field": "root_disk_gib", "reason": "shrink_unsupported",
+					"current": curDisk})
 			return
 		}
 		dDisk = *request.RootDiskGiB - curDisk
@@ -436,7 +439,9 @@ func (a *API) DeleteVM(c *gin.Context) {
 		return
 	}
 	writes := []sq.Sqlizer{
+		// pre_delete_state 同语句快照（SET 均基于更新前行值），供保留期内恢复回填。
 		query.Update("kvmcloud_core.vms").
+			Set("pre_delete_state", sq.Expr("state")).
 			Set("state", "recycling").
 			Set("deleted_at", sq.Expr("now()")).
 			Set("purge_after", sq.Expr("now() + interval '7 days'")).
@@ -465,6 +470,127 @@ func (a *API) DeleteVM(c *gin.Context) {
 	}
 	c.Header("Location", "/api/v1/tasks/"+taskID.String())
 	c.JSON(http.StatusAccepted, Accepted{VMID: vmID, TaskID: taskID, State: "recycling"})
+}
+
+// ---------------- 模块 11：回收站恢复 ---------------------------------------
+
+// restoreTargets 恢复允许回退的目标态（其余一律按 stopped 兜底，客户自行开机）。
+var restoreTargets = map[string]bool{"running": true, "stopped": true, "error": true}
+
+// RestoreVM POST /api/v1/vms/{id}/restore：回收站保留期内恢复。
+// 状态机：recycling → pre_delete_state（缺省 stopped）；节点账本在删除时未释放，
+// 恢复无需账本变更。仅 recycling 态可恢复（recycled = 已物理清理，409 不可逆）。
+// 若 vm.recycle 任务仍在途，任务唯一活跃索引会以 resource_conflict 拒绝，
+// 待其终态后用原幂等键重试。
+func (a *API) RestoreVM(c *gin.Context) {
+	p, ok := principal(c, "vms:write", true)
+	if !ok {
+		return
+	}
+	vmID, err := uuid.Parse(c.Param("id"))
+	if err != nil || vmID == uuid.Nil {
+		fail(c, http.StatusBadRequest, "invalid_vm_id")
+		return
+	}
+	key := c.GetHeader("Idempotency-Key")
+	if !idempotencyKey.MatchString(key) {
+		fail(c, http.StatusBadRequest, "idempotency_key_required")
+		return
+	}
+	var request struct{}
+	if !strictJSON(c, &request) {
+		return
+	}
+	_, hash, err := digestJSON(request)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "invalid_restore_request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
+	tx, err := beginTenant(ctx, a.DB, p.TenantID)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	defer tx.Rollback()
+	operation := fmt.Sprintf("POST /api/v1/vms/%s/restore", vmID)
+	replayed, err := a.claimIdempotency(ctx, tx, c, p, operation, key, hash)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	if replayed {
+		return
+	}
+	var vmState, preState, nodeID string
+	err = row(ctx, tx, query.Select("state", "pre_delete_state", "node_id").
+		From("kvmcloud_core.vms").
+		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}).Suffix("FOR UPDATE"),
+		&vmState, &preState, &nodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(c, http.StatusNotFound, "vm_not_found")
+		return
+	}
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	if vmState != "recycling" {
+		// 已物理清理（recycled）或非回收站状态：不可逆/不允许，404 不泄露细节差异。
+		fail(c, http.StatusConflict, "vm_state_conflict")
+		return
+	}
+	target := preState
+	if !restoreTargets[target] {
+		target = "stopped" // 恢复后默认停机；电源控制不在 core API 契约内
+	}
+	taskID, eventID := uuid.New(), uuid.New()
+	body, _, err := digestJSON(struct {
+		EventID     uuid.UUID `json:"event_id"`
+		TaskID      uuid.UUID `json:"task_id"`
+		VMID        uuid.UUID `json:"vm_id"`
+		TargetState string    `json:"target_state"`
+	}{eventID, taskID, vmID, target})
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "serialization_failed")
+		return
+	}
+	writes := []sq.Sqlizer{
+		query.Update("kvmcloud_core.vms").
+			Set("state", target).Set("pre_delete_state", "").
+			Set("desired_version", sq.Expr("desired_version + 1")).
+			Where(sq.Eq{"id": vmID.String()}).Where(sq.Eq{"state": "recycling"}),
+		query.Insert("kvmcloud_core.tasks").Columns("id", "tenant_id", "vm_id", "node_id", "kind").
+			Values(taskID.String(), p.TenantID.String(), vmID.String(), nodeID, "vm.restore"),
+		query.Insert("kvmcloud_core.outbox_events").Columns(
+			"id", "tenant_id", "task_id", "node_id", "subject", "payload").
+			Values(eventID.String(), p.TenantID.String(), taskID.String(), nodeID,
+				"kvmcloud.commands."+nodeID, string(body)),
+	}
+	for _, write := range writes {
+		if _, err = exec(ctx, tx, write); err != nil {
+			databaseError(c, err)
+			return
+		}
+	}
+	if err = audit(ctx, tx, c, p, p.TenantID.String(), "vms.restore", "vm", vmID); err != nil {
+		databaseError(c, err)
+		return
+	}
+	response, err := a.cacheIdempotentResponse(ctx, tx, p, operation, key,
+		"/api/v1/tasks/"+taskID.String(), http.StatusAccepted,
+		Accepted{VMID: vmID, TaskID: taskID, State: target})
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		databaseError(c, err)
+		return
+	}
+	c.Header("Location", "/api/v1/tasks/"+taskID.String())
+	c.Data(http.StatusAccepted, "application/json", response)
 }
 
 // ---------------- 模块 8：无缝纳管 -------------------------------------------

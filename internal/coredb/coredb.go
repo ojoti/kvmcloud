@@ -73,6 +73,41 @@ func ensureImageDescriptionColumn(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("coredb image description column: %w", err)
 	}
+	if err = ensureVMPreDeleteStateColumn(ctx, db); err != nil {
+		return err
+	}
+	return ensureTaskKinds(ctx, db)
+}
+
+// ensureVMPreDeleteStateColumn 存量库升级路径：vms.pre_delete_state
+// （回收站恢复目标态快照；v0.3.2 起新装由 001 直接建列）。
+func ensureVMPreDeleteStateColumn(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx,
+		"ALTER TABLE IF EXISTS kvmcloud_core.vms " +
+			"ADD COLUMN IF NOT EXISTS pre_delete_state text NOT NULL DEFAULT ''")
+	if err != nil {
+		return fmt.Errorf("coredb vm pre_delete_state column: %w", err)
+	}
+	return nil
+}
+
+// taskKindsFull 任务种类全集（与 003 的约束一致；存量库幂等重建约束）。
+const taskKindsFull = "'vm.create','vm.bandwidth','vm.nat','vm.security'," +
+	"'vm.resize','vm.adopt','vm.scan','vm.migrate','vm.recycle','vm.restore','vm.purge'," +
+	"'volume.snapshot','image.pull','image.source.sync','vm.power','vm.reset_password','vm.reinstall'"
+
+// ensureTaskKinds 存量库升级路径：tasks 种类约束补齐电源/密码/重装三类。
+func ensureTaskKinds(ctx context.Context, db *sql.DB) error {
+	stmts := []string{
+		"ALTER TABLE IF EXISTS kvmcloud_core.tasks DROP CONSTRAINT IF EXISTS tasks_kind_check",
+		"ALTER TABLE IF EXISTS kvmcloud_core.tasks " +
+			"ADD CONSTRAINT tasks_kind_check CHECK (kind IN (" + taskKindsFull + "))",
+	}
+	for _, s := range stmts {
+		if _, err := db.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("coredb task kinds: %w", err)
+		}
+	}
 	return nil
 }
 

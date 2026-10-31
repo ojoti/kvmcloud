@@ -250,6 +250,72 @@ func (a *API) guardedPoolDelta(c *gin.Context, tx *sql.Tx, p Principal, poolID s
 	return true
 }
 
+// GetVMBandwidth GET /api/v1/vms/{id}/bandwidth：期望（账本）vs 已应用（Agent 回报）。
+// applied 为 Agent 状态回报通道预留（回报落地前恒 null）；applied_at 取最近一次
+// succeeded 的 vm.bandwidth 任务时间作为过渡近似；stale = 尚无回报或回报通道未接入。
+func (a *API) GetVMBandwidth(c *gin.Context) {
+	p, ok := principal(c, "vms:read", true)
+	if !ok {
+		return
+	}
+	vmID, ok := parseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+	tx, err := beginTenant(ctx, a.DB, p.TenantID)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	defer tx.Rollback()
+	var minKbps, maxKbps int64
+	var priority int
+	var poolID sql.NullString
+	var desiredVersion int64
+	err = row(ctx, tx, query.Select("bp.min_kbps", "bp.max_kbps", "bp.priority",
+		"bp.shared_pool_id::text", "bp.desired_version").
+		From("kvmcloud_core.bandwidth_policies bp").
+		Join("kvmcloud_core.vm_nics n ON n.id = bp.nic_id").
+		Where(sq.Eq{"n.vm_id": vmID.String(), "bp.tenant_id": p.TenantID.String(),
+			"bp.direction": "egress"}), &minKbps, &maxKbps, &priority, &poolID, &desiredVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(c, http.StatusNotFound, "bandwidth_policy_not_found")
+		return
+	}
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	var appliedAt sql.NullTime
+	err = row(ctx, tx, query.Select("max(updated_at)").
+		From("kvmcloud_core.tasks").
+		Where(sq.Eq{"vm_id": vmID, "kind": "vm.bandwidth", "state": "succeeded"}), &appliedAt)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		databaseError(c, err)
+		return
+	}
+	item := gin.H{
+		"desired": gin.H{
+			"min_kbps": minKbps, "max_kbps": maxKbps, "priority": priority,
+			"shared_pool_id": poolID.String, // nullable
+		},
+		"desired_version": desiredVersion,
+		"applied":         nil, // Agent 回报通道落地后填充
+		"applied_at":      nil,
+		"stale":           !appliedAt.Valid, // 无回报 = 无法确认生效
+	}
+	if appliedAt.Valid {
+		item["applied_at"] = appliedAt.Time // 过渡近似：最近一次成功任务时间
+	}
+	c.JSON(http.StatusOK, item)
+}
+
 func poolIDText(pool *uuid.UUID) string {
 	if pool == nil {
 		return ""

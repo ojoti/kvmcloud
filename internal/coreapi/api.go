@@ -107,10 +107,16 @@ func (a *API) Register(parent *gin.RouterGroup) {
 	v1.GET("/tasks/:id", a.GetTask)
 	v1.POST("/vms", a.CreateVM)
 	v1.GET("/vms", a.ListVMs)
+	v1.GET("/vms/:id", a.GetVM)
 	v1.GET("/vms/:id/addresses", a.ListVMAddresses)
 	v1.POST("/vms/adopt", a.AdoptVMs)
 	v1.PUT("/vms/:id/bandwidth", a.SetVMBandwidth)
+	v1.GET("/vms/:id/bandwidth", a.GetVMBandwidth)
 	v1.GET("/vms/:id/bandwidth-metrics", a.GetVMBandwidthMetrics)
+	v1.POST("/vms/:id/actions/:action", a.PowerVM)
+	v1.POST("/vms/:id/reset-password", a.ResetVMPassword)
+	v1.POST("/vms/:id/reinstall", a.ReinstallVM)
+	v1.POST("/vms/:id/restore", a.RestoreVM)
 	v1.POST("/vms/:id/port-forwardings", a.CreatePortForwarding)
 	v1.GET("/vms/:id/port-forwardings", a.ListVMPortForwardings)
 	v1.POST("/vms/:id/resize", a.ResizeVM)
@@ -205,9 +211,17 @@ func strictJSON(c *gin.Context, dst any) bool {
 }
 
 func fail(c *gin.Context, status int, code string) {
-	c.JSON(status, gin.H{"error": gin.H{
-		"code": code, "request_id": c.GetString(requestIDKey),
-	}})
+	failWithDetails(c, status, code, nil)
+}
+
+// failWithDetails 统一错误出口；details 仅允许用于 422 声明式入参校验类错误
+//（字段级定位，不含任何敏感面），5xx/数据库错误必须保持脱敏。
+func failWithDetails(c *gin.Context, status int, code string, details any) {
+	errBody := gin.H{"code": code, "request_id": c.GetString(requestIDKey)}
+	if details != nil {
+		errBody["details"] = details
+	}
+	c.JSON(status, gin.H{"error": errBody})
 }
 
 // databaseError 永不回传 SQL/驱动/宿主信息；唯一冲突单独成码。

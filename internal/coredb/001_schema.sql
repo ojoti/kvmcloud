@@ -157,6 +157,7 @@ CREATE TABLE vms (
          'recycling','recycled','deleting','deleted','error')),
     desired_version bigint NOT NULL DEFAULT 1,
     observed_version bigint NOT NULL DEFAULT 0,
+    pre_delete_state text NOT NULL DEFAULT '',   -- 回收站恢复目标态（DELETE 时快照）
     deleted_at timestamptz,
     purge_after timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -443,7 +444,8 @@ CREATE TABLE tasks (
     volume_id uuid,
     node_id uuid NOT NULL REFERENCES nodes(id),
     kind text NOT NULL CHECK (kind IN ('vm.create','vm.bandwidth','vm.nat','vm.security',
-        'vm.resize','vm.adopt','vm.scan','vm.migrate','vm.recycle','vm.restore','vm.purge','volume.snapshot')),
+        'vm.resize','vm.adopt','vm.scan','vm.migrate','vm.recycle','vm.restore','vm.purge',
+        'volume.snapshot','vm.power','vm.reset_password','vm.reinstall')),
     state text NOT NULL DEFAULT 'pending'
         CHECK (state IN ('pending','running','succeeded','failed','unknown','cancelled')),
     progress smallint NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),

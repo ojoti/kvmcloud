@@ -78,9 +78,14 @@ paths:
     get:
       tags: [VMs]
       operationId: listVMs
-      summary: 实例列表（新架构 kvmcloud_core）
+      summary: 实例列表（新架构 kvmcloud_core；集成方状态同步数据源）
+      description: |
+        默认最近 200 条（created_at DESC）。批量同步已知实例用 `ids=` 精确批查
+        （≤100，绕开列表窗口）；列表外实例标记 unknown，不要误判删除。
       parameters:
         - { name: state, in: query, schema: { type: string }, description: 按状态过滤 }
+        - { name: ids, in: query, schema: { type: string }, description: 逗号分隔 UUID（≤100），精确批查 }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 200 } }
       responses:
         '200':
           description: OK
@@ -156,6 +161,19 @@ paths:
         '422': { description: invalid_target_node（跨集群或不存在）, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         default: { $ref: '#/components/responses/Error' }
   /vms/{id}:
+    get:
+      tags: [VMs]
+      operationId: getVM
+      summary: 单实例详情（集成方按 ID 精确同步，不受列表窗口限制）
+      parameters:
+        - $ref: '#/components/parameters/VMID'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMDetail' }
+        default: { $ref: '#/components/responses/Error' }
     delete:
       tags: [VMs]
       operationId: deleteVM
@@ -171,6 +189,114 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Accepted' }
         '204': { description: 已在回收站/终态（幂等重删） }
+        default: { $ref: '#/components/responses/Error' }
+  /vms/{id}/actions/{action}:
+    post:
+      tags: [VMs]
+      operationId: vmPowerAction
+      summary: 电源控制（start | stop | reboot；类型化枚举指令）
+      description: |
+        202 受理时 VM 状态不变，完成条件 = Agent 侧 qemu 状态回报收敛（而非命令
+        退出码）。stop/reboot 默认 ACPI，`?hard=true` 触发 Agent 侧超时硬断电策略。
+        409 vm_state_conflict：creating/recycling/migrating 等中间态不可操作。
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/VMID'
+        - { name: action, in: path, required: true, schema: { type: string, enum: [start, stop, reboot] } }
+        - { name: hard, in: query, schema: { type: boolean, default: false }, description: 仅 stop/reboot 有效 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, description: 空对象占位 }
+      responses:
+        '202': { $ref: '#/components/responses/Accepted' }
+        '409': { description: vm_state_conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /vms/{id}/reset-password:
+    post:
+      tags: [VMs]
+      operationId: resetVMPassword
+      summary: 重置 root 密码（仅 running；新口令一次性返回）
+      description: |
+        控制面运行时随机生成新口令，经 outbox 由 Agent 注入（qemu-ga）；响应体一次性
+        展示，幂等重放返回同一值。审计不含凭据。生产强化路径：Agent 侧生成 + 独立
+        密钥通道交付。
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/VMID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, description: 空对象占位 }
+      responses:
+        '202':
+          description: 已受理；password 仅本次可见
+          headers:
+            Location: { $ref: '#/components/headers/TaskLocation' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vm_id: { $ref: '#/components/schemas/UUID' }
+                  task_id: { $ref: '#/components/schemas/UUID' }
+                  password: { type: string, description: 一次性展示 }
+                  notice: { type: string }
+        '409': { description: vm_state_conflict（仅 running 可注入）, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /vms/{id}/reinstall:
+    post:
+      tags: [VMs]
+      operationId: reinstallVM
+      summary: 重装系统盘（仅 stopped；保留 IP 与账本）
+      description: 镜像双模式与创建同口径；远端镜像自动拉取暂不支持（未命中本地 available → 404）。
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/VMID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                image_id: { $ref: '#/components/schemas/UUID' }
+                image_source_name: { type: string }
+                image_os_type: { type: string, enum: [linux, windows] }
+      responses:
+        '202': { $ref: '#/components/responses/Accepted' }
+        '404': { description: image_not_found_or_not_ready / image_not_found_or_too_large, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: vm_state_conflict（仅 stopped）, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /vms/{id}/restore:
+    post:
+      tags: [VMs]
+      operationId: restoreVM
+      summary: 回收站恢复（保留期内；回退到删除前状态）
+      description: |
+        状态机：recycling → pre_delete_state（删除时快照；缺省 stopped——恢复后期望
+        状态即响应 `state` 字段）。节点账本在删除时未释放，恢复无需账本变更。
+        仅 recycling 可恢复（recycled = 已物理清理，409）；vm.recycle 任务在途时
+        任务唯一索引返回 resource_conflict，待终态后用原幂等键重试。
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/VMID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, description: 空对象占位 }
+      responses:
+        '202':
+          description: 已受理；state 即恢复后的期望状态
+          headers:
+            Location: { $ref: '#/components/headers/TaskLocation' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Accepted' }
+        '409': { description: vm_state_conflict（已物理清理/非回收站态）, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         default: { $ref: '#/components/responses/Error' }
   /vms/{id}/addresses:
     get:
@@ -212,6 +338,36 @@ paths:
         default: { $ref: '#/components/responses/Error' }
   # ============================================================ Bandwidth
   /vms/{id}/bandwidth:
+    get:
+      tags: [Bandwidth]
+      operationId: getVMBandwidth
+      summary: 带宽策略——期望（账本）vs 已应用（Agent 回报）
+      description: |
+        desired = 账本期望（desired_version 递增）；applied 为 Agent 状态回报通道
+        预留（回报落地前恒 null）；applied_at 过渡期取最近一次 succeeded 的
+        vm.bandwidth 任务时间；stale=true 表示尚无回报、无法确认生效。
+      parameters:
+        - $ref: '#/components/parameters/VMID'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  desired:
+                    type: object
+                    properties:
+                      min_kbps: { type: integer }
+                      max_kbps: { type: integer }
+                      priority: { type: integer }
+                      shared_pool_id: { $ref: '#/components/schemas/UUID' }
+                  desired_version: { type: integer }
+                  applied: { type: object, nullable: true }
+                  applied_at: { type: string, format: date-time, nullable: true }
+                  stale: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
     put:
       tags: [Bandwidth]
       operationId: setVMBandwidth
@@ -773,6 +929,7 @@ paths:
       parameters:
         - { name: kind, in: query, schema: { type: string } }
         - { name: state, in: query, schema: { type: string } }
+        - { name: vm_id, in: query, schema: { $ref: '#/components/schemas/UUID' }, description: 按实例对账 }
       responses:
         '200':
           description: OK
@@ -913,6 +1070,10 @@ components:
           properties:
             code: { type: string }
             request_id: { type: string, format: uuid }
+            details:
+              type: object
+              description: 仅 422 声明式入参校验类错误填写（字段级定位）；5xx/数据库错误不携带
+              example: { field: "bandwidth.min_kbps", reason: "must_be_lte_max_kbps" }
     Accepted:
       type: object
       required: [task_id, state]
@@ -942,6 +1103,14 @@ components:
           enum: [linux, windows]
           default: linux
           description: 仅 image_source_name 路径有效（注入路径分叉）
+        ssh_public_keys:
+          type: array
+          maxItems: 20
+          items: { type: string, maxLength: 512 }
+          description: |
+            可选；SSH **公钥**（非机密，基线禁止的是私钥/密码），经 Cloud-Init seed
+            注入，提供"开通即可登录"通道。创建请求仍禁止 password/私钥字段
+            （DisallowUnknownFields 直接 400）。
         network_id: { $ref: '#/components/schemas/UUID' }
         vcpus: { type: integer, minimum: 1, maximum: 4096 }
         memory_mib: { type: integer, minimum: 128, maximum: 16777216 }
@@ -973,6 +1142,41 @@ components:
           nullable: true
           description: 主 NIC 私网地址（声明式 IPAM；网络未配置 CIDR 时为 null）
         created_at: { type: string, format: date-time }
+        capabilities: { $ref: '#/components/schemas/VMCapabilities' }
+    VMDetail:
+      allOf:
+        - $ref: '#/components/schemas/VM'
+        - type: object
+          properties:
+            mac: { type: string, description: 主 NIC MAC }
+            desired_version: { type: integer }
+            observed_version: { type: integer }
+            deleted_at: { type: string, format: date-time, nullable: true }
+            purge_after:
+              type: string
+              format: date-time
+              nullable: true
+              description: 回收站物理清理截止（剩余可恢复期）
+            restore_target:
+              type: string
+              description: 回收站恢复目标态（pre_delete_state；仅 recycling 态有意义）
+            active_task_id:
+              type: string
+              format: uuid
+              nullable: true
+              description: 当前活跃任务（pending/running/unknown）
+    VMCapabilities:
+      type: object
+      description: 状态驱动的能力位；客户区按此自动隐藏按钮
+      properties:
+        power: { type: boolean, description: running/stopped；区分 start/stop/reboot 见状态 }
+        reset_password: { type: boolean, description: 仅 running（注入依赖 qemu-ga） }
+        reinstall: { type: boolean, description: 仅 stopped }
+        resize: { type: boolean }
+        migrate: { type: boolean }
+        bandwidth: { type: boolean }
+        delete: { type: boolean }
+        restore: { type: boolean, description: 仅 recycling }
     PortForwardingRequest:
       type: object
       required: [public_ip_id, protocol, external_port, internal_port]

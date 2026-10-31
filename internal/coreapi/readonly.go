@@ -8,7 +8,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
@@ -18,11 +21,37 @@ import (
 
 const readLimit = 200
 
-// ListVMs GET /api/v1/vms?state=&limit=：新架构（kvmcloud_core）VM 列表（含主 NIC 私网 IP）。
+// vmCapabilities 状态驱动的客户区能力位（模块按此隐藏开关机/重置密码/重装等按钮）。
+// power/reset_password/reinstall 由 core API 契约提供（电源为类型化枚举指令；
+// 初始凭据仍禁止经创建请求传递，重置密码走独立端点一次性交付）。
+func vmCapabilities(state string) gin.H {
+	return gin.H{
+		"power":          state == "running" || state == "stopped",
+		"reset_password": state == "running",
+		"reinstall":      state == "stopped",
+		"resize":         state == "running" || state == "stopped",
+		"migrate":        state == "running" || state == "stopped",
+		"bandwidth":      vmStateMutable(state),
+		"delete":         vmStateMutable(state),
+		"restore":        state == "recycling",
+	}
+}
+
+// ListVMs GET /api/v1/vms?state=&ids=&limit=：新架构 VM 列表（主 NIC 私网 IP + capabilities）。
+// ids 精确批查（≤100）供集成方按已知 ID 同步，绕开默认 200 条最近列表窗口。
 func (a *API) ListVMs(c *gin.Context) {
 	p, ok := principal(c, "vms:read", true)
 	if !ok {
 		return
+	}
+	limit := readLimit
+	if raw := c.Query("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 500 {
+			fail(c, http.StatusBadRequest, "invalid_limit")
+			return
+		}
+		limit = n
 	}
 	b := query.Select("v.id", "v.name", "v.state", "v.vcpus", "v.memory_mib", "v.root_disk_gib",
 		"v.node_id", "v.image_source_name", "v.created_at", "n.private_ipv4::text AS private_ipv4").
@@ -30,12 +59,111 @@ func (a *API) ListVMs(c *gin.Context) {
 		LeftJoin("kvmcloud_core.vm_nics n ON n.vm_id = v.id AND n.primary_nic").
 		Where(sq.Eq{"v.tenant_id": p.TenantID.String()}).
 		Where(sq.NotEq{"v.state": "deleted"}).
-		OrderBy("v.created_at DESC, v.id DESC").Limit(readLimit)
+		OrderBy("v.created_at DESC, v.id DESC").Limit(uint64(limit))
 	if s := c.Query("state"); s != "" {
 		b = b.Where(sq.Eq{"v.state": s})
 	}
+	if idsParam := c.Query("ids"); idsParam != "" {
+		parts := strings.Split(idsParam, ",")
+		if len(parts) > 100 {
+			fail(c, http.StatusUnprocessableEntity, "too_many_ids")
+			return
+		}
+		ids := make([]string, 0, len(parts))
+		for _, s := range parts {
+			u, err := uuid.Parse(strings.TrimSpace(s))
+			if err != nil || u == uuid.Nil {
+				fail(c, http.StatusBadRequest, "invalid_ids")
+				return
+			}
+			ids = append(ids, u.String())
+		}
+		b = b.Where(sq.Eq{"v.id": ids})
+	}
 	rowsJSONList(c, a, p, b, []string{"id", "name", "state", "vcpus", "memory_mib",
-		"root_disk_gib", "node_id", "image_source_name", "created_at", "private_ipv4"})
+		"root_disk_gib", "node_id", "image_source_name", "created_at", "private_ipv4"},
+		func(item map[string]any) {
+			if s, ok := item["state"].(string); ok {
+				item["capabilities"] = vmCapabilities(s)
+			}
+		})
+}
+
+// GetVM GET /api/v1/vms/{id}：单实例详情（集成方状态同步不再受列表窗口限制）。
+func (a *API) GetVM(c *gin.Context) {
+	p, ok := principal(c, "vms:read", true)
+	if !ok {
+		return
+	}
+	vmID, ok := parseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+	tx, err := beginTenant(ctx, a.DB, p.TenantID)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	defer tx.Rollback()
+	var id, name, state, nodeID, createdAt string
+	var vcpus, memoryMib, rootDiskGib int64
+	var imageSourceName, preState sql.NullString
+	var deletedAt, purgeAfter sql.NullTime
+	var desiredVersion, observedVersion int64
+	err = row(ctx, tx, query.Select("id", "name", "state", "vcpus", "memory_mib",
+		"root_disk_gib", "node_id", "image_source_name", "pre_delete_state",
+		"deleted_at", "purge_after", "created_at", "desired_version", "observed_version").
+		From("kvmcloud_core.vms").
+		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}),
+		&id, &name, &state, &vcpus, &memoryMib, &rootDiskGib, &nodeID, &imageSourceName,
+		&preState, &deletedAt, &purgeAfter, &createdAt, &desiredVersion, &observedVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(c, http.StatusNotFound, "vm_not_found")
+		return
+	}
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	var mac, privateIPv4 sql.NullString
+	err = row(ctx, tx, query.Select("mac::text", "private_ipv4::text").
+		From("kvmcloud_core.vm_nics").
+		Where(sq.Eq{"vm_id": vmID.String()}).OrderBy("primary_nic DESC").Limit(1), &mac, &privateIPv4)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		databaseError(c, err)
+		return
+	}
+	var activeTask sql.NullString
+	err = row(ctx, tx, query.Select("id").From("kvmcloud_core.tasks").
+		Where(sq.Eq{"vm_id": vmID}).
+		Where("state IN ('pending','running','unknown')").Limit(1), &activeTask)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		databaseError(c, err)
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		databaseError(c, err)
+		return
+	}
+	item := gin.H{
+		"id": id, "name": name, "state": state,
+		"vcpus": vcpus, "memory_mib": memoryMib, "root_disk_gib": rootDiskGib,
+		"node_id": nodeID, "image_source_name": imageSourceName.String,
+		"private_ipv4": privateIPv4.String, "mac": mac.String,
+		"desired_version": desiredVersion, "observed_version": observedVersion,
+		"capabilities": vmCapabilities(state),
+		"active_task_id": activeTask.String, // nullable
+	}
+	if deletedAt.Valid {
+		item["deleted_at"] = deletedAt.Time
+	}
+	if purgeAfter.Valid {
+		item["purge_after"] = purgeAfter.Time // 回收站剩余保留期（控制台/集成方展示）
+		item["restore_target"] = preState.String
+	}
+	c.JSON(http.StatusOK, item)
 }
 
 // ListVMAddresses GET /api/v1/vms/{id}/addresses：开通后 IP 视图。
@@ -460,6 +588,15 @@ func (a *API) ListTasks(c *gin.Context) {
 	if s := c.Query("state"); s != "" {
 		b = b.Where(sq.Eq{"state": s})
 	}
+	// 按实例对账：集成方查询"这台机发生过什么"。
+	if vmParam := c.Query("vm_id"); vmParam != "" {
+		vmID, err := uuid.Parse(vmParam)
+		if err != nil || vmID == uuid.Nil {
+			fail(c, http.StatusBadRequest, "invalid_vm_id")
+			return
+		}
+		b = b.Where(sq.Eq{"vm_id": vmID.String()})
+	}
 	rowsJSONList(c, a, p, b, []string{"id", "kind", "state", "progress", "error_code",
 		"vm_id", "volume_id", "created_at", "updated_at"})
 }
@@ -476,8 +613,9 @@ func parseUUIDParam(c *gin.Context, name string) (uuid.UUID, bool) {
 	return id, true
 }
 
-// rowsJSONList 执行 SELECT（每列需 json.RawMessage 化的列表扫描样板）。
-func rowsJSONList(c *gin.Context, a *API, p Principal, b sq.SelectBuilder, cols []string) {
+// rowsJSONList 执行 SELECT 的列表扫描样板；enrich 可选地按行加工（如 capabilities）。
+func rowsJSONList(c *gin.Context, a *API, p Principal, b sq.SelectBuilder, cols []string,
+	enrich ...func(map[string]any)) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 	defer cancel()
 	tx, err := beginTenant(ctx, a.DB, p.TenantID)
@@ -511,6 +649,9 @@ func rowsJSONList(c *gin.Context, a *API, p Principal, b sq.SelectBuilder, cols 
 		item := make(map[string]any, len(cols))
 		for i, col := range cols {
 			item[col] = normalizeCell(values[i])
+		}
+		for _, fn := range enrich {
+			fn(item)
 		}
 		items = append(items, item)
 	}

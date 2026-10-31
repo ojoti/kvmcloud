@@ -74,11 +74,12 @@ CREATE INDEX local_images_poll ON local_images(updated_at) WHERE pull_state NOT 
 -- VM 追溯：创建时使用的镜像源规范名。
 ALTER TABLE vms ADD COLUMN image_source_name varchar(128);
 
--- 任务种类扩展：镜像按需拉取走任务表 + outbox（与 VM 任务同一套幂等/租约模型）。
+-- 任务种类扩展：镜像按需拉取走任务表 + outbox（与 VM 任务同一套幂等/租约模型）；
+-- 任务全集以本处为准（含 001 的电源/密码/重装与镜像两类）。
 ALTER TABLE tasks DROP CONSTRAINT tasks_kind_check;
 ALTER TABLE tasks ADD CONSTRAINT tasks_kind_check CHECK (kind IN ('vm.create','vm.bandwidth','vm.nat',
     'vm.security','vm.resize','vm.adopt','vm.scan','vm.migrate','vm.recycle','vm.restore','vm.purge',
-    'volume.snapshot','image.pull','image.source.sync'));
+    'volume.snapshot','image.pull','image.source.sync','vm.power','vm.reset_password','vm.reinstall'));
 
 -- ---------- 预置平台级第三方镜像源（仅新装生效：必须在 RLS 启用前写入） ----------
 -- 免责声明：以下均为第三方公开镜像站/官方发布站，镜像内容、完整性与可用性

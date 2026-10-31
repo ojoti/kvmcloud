@@ -51,7 +51,16 @@ func (a *API) CreatePortForwarding(c *gin.Context) {
 		return
 	}
 	if !request.valid() {
-		fail(c, http.StatusUnprocessableEntity, "invalid_port_forwarding")
+		details := gin.H{"field": "protocol", "reason": "must_be_tcp_or_udp"}
+		if request.Protocol == "tcp" || request.Protocol == "udp" {
+			switch {
+			case request.ExternalPort < 1 || request.ExternalPort > 65535:
+				details = gin.H{"field": "external_port", "reason": "out_of_range"}
+			case request.InternalPort < 1 || request.InternalPort > 65535:
+				details = gin.H{"field": "internal_port", "reason": "out_of_range"}
+			}
+		}
+		failWithDetails(c, http.StatusUnprocessableEntity, "invalid_port_forwarding", details)
 		return
 	}
 	_, hash, err := digestJSON(request)

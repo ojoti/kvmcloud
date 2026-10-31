@@ -10,6 +10,29 @@
 - 其余模块交付 API、表结构、事务/状态机约束，不假称已有完整 Agent 实现。
 - 旧 `internal/api`、`internal/service` 及旧 OpenAPI 中的密码、SSH、公网免鉴权等行为不属于此安全基线；正式切换前必须关停旧入口。
 
+## 契约要点（对接模块）
+
+- **凭据通道**：创建请求禁止携带 password/私钥（`DisallowUnknownFields` 直接 400）；
+  初始凭据由客户在来宾系统或 ssh_public_keys（公钥非机密，Cloud-Init 注入）交付；
+  重置密码为独立端点，新口令一次性返回（幂等重放同值），审计不含凭据。
+- **电源控制**：`POST /vms/{id}/actions/{start|stop|reboot}?hard=` 类型化枚举指令；
+  202 时 VM 状态不变，完成条件 = Agent 侧 qemu 状态回报收敛（回报通道落地前由
+  `desired_version` 标记意图）。
+- **capabilities**：`GET /vms` 列表项与 `GET /vms/{id}` 详情返回状态驱动能力位
+  （power/reset_password/reinstall/resize/migrate/bandwidth/delete/restore），
+  客户区据此自动隐藏按钮。
+- **状态同步**：`GET /vms?ids=a,b,c`（≤100）按已知 ID 精确批查，绕开最近 200 条
+  列表窗口；列表外实例标记 unknown，不误判删除。
+- **回收站**：DELETE → recycling（purge_after 快照可见于详情）；恢复 `POST
+  /vms/{id}/restore` 回退到删除前状态（缺省 stopped），仅保留期内可用。
+- **带宽生效确认**：`GET /vms/{id}/bandwidth` 返回期望（账本）vs 已应用（Agent
+  回报通道落地前 applied=null、stale=true）。
+- **422 details**：声明式入参校验错误带字段级 `error.details`
+  （如 `{field:"bandwidth.min_kbps",reason:"must_be_lte_max_kbps"}`）；
+  5xx/数据库错误不携带。
+- **任务保留期**：任务表建议保留 ≥30 天（TASK_RETENTION_DAYS，清理 worker
+  后续版本）；幂等响应缓存 24h，过期后无法重放。
+
 ## 1. REST API 契约
 
 统一前缀 `/api/v1`；HTTPS；UUID 标识符。OIDC 验签或高熵 API Key 鉴权后注入 `Principal`，禁止信任请求体/请求头传入的租户身份。

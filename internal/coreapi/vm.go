@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"strings"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
@@ -44,10 +45,27 @@ type BandwidthSpec struct {
 }
 
 func (b BandwidthSpec) valid() bool {
+	return b.validateDetails() == nil
+}
+
+// validateDetails 带宽规格字段级校验（422 details）。
+func (b BandwidthSpec) validateDetails() map[string]any {
 	const maxKbpsLimit = 1_000_000_000_000
-	return b.MinKbps >= 0 && b.MaxKbps >= 1 && b.MaxKbps <= maxKbpsLimit &&
-		b.MinKbps <= b.MaxKbps && b.Priority >= 0 && b.Priority <= 100 &&
-		(b.SharedPoolID == nil || *b.SharedPoolID != uuid.Nil)
+	switch {
+	case b.MinKbps < 0:
+		return gin.H{"field": "bandwidth.min_kbps", "reason": "must_be_non_negative"}
+	case b.MaxKbps < 1:
+		return gin.H{"field": "bandwidth.max_kbps", "reason": "must_be_positive"}
+	case b.MaxKbps > maxKbpsLimit:
+		return gin.H{"field": "bandwidth.max_kbps", "reason": "exceeds_limit"}
+	case b.MinKbps > b.MaxKbps:
+		return gin.H{"field": "bandwidth.min_kbps", "reason": "must_be_lte_max_kbps"}
+	case b.Priority < 0 || b.Priority > 100:
+		return gin.H{"field": "bandwidth.priority", "reason": "out_of_range"}
+	case b.SharedPoolID != nil && *b.SharedPoolID == uuid.Nil:
+		return gin.H{"field": "bandwidth.shared_pool_id", "reason": "must_not_be_nil_uuid"}
+	}
+	return nil
 }
 
 type CreateVMRequest struct {
@@ -58,30 +76,65 @@ type CreateVMRequest struct {
 	ImageID         uuid.UUID `json:"image_id"`
 	ImageSourceName string    `json:"image_source_name,omitempty"`
 	ImageOSType     string    `json:"image_os_type,omitempty"` // linux | windows（注入路径分叉）
-	NetworkID       uuid.UUID `json:"network_id"`
-	VCPUs           int64     `json:"vcpus"`
-	MemoryMiB       int64     `json:"memory_mib"`
-	RootDiskGiB     int64     `json:"root_disk_gib"`
-	Bandwidth       BandwidthSpec `json:"bandwidth"`
+	// ssh_public_keys：公钥非机密（基线禁止的是私钥/密码），经 Cloud-Init seed
+	// 注入，为租户提供"开通即可登录"通道；创建请求仍禁止 password/私钥字段。
+	SSHPublicKeys []string      `json:"ssh_public_keys,omitempty"`
+	NetworkID     uuid.UUID     `json:"network_id"`
+	VCPUs         int64         `json:"vcpus"`
+	MemoryMiB     int64         `json:"memory_mib"`
+	RootDiskGiB   int64         `json:"root_disk_gib"`
+	Bandwidth     BandwidthSpec `json:"bandwidth"`
 }
 
 func (r CreateVMRequest) valid() bool {
-	if !vmName.MatchString(r.Name) || r.NetworkID == uuid.Nil {
+	return r.validateDetails() == nil
+}
+
+// validateDetails 声明式校验并返回字段级定位（422 details；仅入参校验面，无敏感信息）。
+func (r CreateVMRequest) validateDetails() map[string]any {
+	switch {
+	case !vmName.MatchString(r.Name):
+		return gin.H{"field": "name", "reason": "pattern_mismatch"}
+	case r.NetworkID == uuid.Nil:
+		return gin.H{"field": "network_id", "reason": "required"}
+	case r.ImageID != uuid.Nil && r.ImageSourceName != "":
+		return gin.H{"reason": "image_id 与 image_source_name 只能提供其一"}
+	case r.ImageID == uuid.Nil && r.ImageSourceName == "":
+		return gin.H{"reason": "image_id 与 image_source_name 必须提供其一"}
+	case r.ImageSourceName != "" &&
+		(len(r.ImageSourceName) > imageSourceNameMax || !imageRefName.MatchString(r.ImageSourceName)):
+		return gin.H{"field": "image_source_name", "reason": "pattern_mismatch"}
+	case r.ImageOSType != "" && r.ImageOSType != "linux" && r.ImageOSType != "windows":
+		return gin.H{"field": "image_os_type", "reason": "must_be_linux_or_windows"}
+	case r.VCPUs < 1 || r.VCPUs > 4096:
+		return gin.H{"field": "vcpus", "reason": "out_of_range"}
+	case r.MemoryMiB < 128 || r.MemoryMiB > 16_777_216:
+		return gin.H{"field": "memory_mib", "reason": "out_of_range"}
+	case r.RootDiskGiB < 1 || r.RootDiskGiB > 1_048_576:
+		return gin.H{"field": "root_disk_gib", "reason": "out_of_range"}
+	case len(r.SSHPublicKeys) > 20:
+		return gin.H{"field": "ssh_public_keys", "reason": "max_20_items"}
+	}
+	for i, k := range r.SSHPublicKeys {
+		if !validateSSHKey(k) {
+			return gin.H{"field": "ssh_public_keys", "index": i,
+				"reason": "must_be_valid_public_key (ssh-ed25519/rsa/ecdsa/sk)"}
+		}
+	}
+	return r.Bandwidth.validateDetails()
+}
+
+// validateSSHKey 公钥格式校验（公钥非机密，经 cloud-init seed 注入，不进命令行）。
+func validateSSHKey(k string) bool {
+	if len(k) == 0 || len(k) > 512 || strings.ContainsAny(k, "\n\r\t") {
 		return false
 	}
-	// image_id 与 image_source_name 恰好提供一种：两者同给或都不给均拒绝。
-	if (r.ImageID != uuid.Nil) == (r.ImageSourceName != "") {
-		return false
+	for _, prefix := range []string{"ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-", "sk-ssh-ed25519@", "sk-ssh-rsa@"} {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
 	}
-	if r.ImageSourceName != "" &&
-		(len(r.ImageSourceName) > imageSourceNameMax || !imageRefName.MatchString(r.ImageSourceName)) {
-		return false
-	}
-	if r.ImageOSType != "" && r.ImageOSType != "linux" && r.ImageOSType != "windows" {
-		return false
-	}
-	return r.VCPUs >= 1 && r.VCPUs <= 4096 && r.MemoryMiB >= 128 && r.MemoryMiB <= 16_777_216 &&
-		r.RootDiskGiB >= 1 && r.RootDiskGiB <= 1_048_576 && r.Bandwidth.valid()
+	return false
 }
 
 type Accepted struct {
@@ -107,8 +160,8 @@ func (a *API) CreateVM(c *gin.Context) {
 	if !strictJSON(c, &request) {
 		return
 	}
-	if !request.valid() {
-		fail(c, http.StatusUnprocessableEntity, "invalid_vm_spec")
+	if details := request.validateDetails(); details != nil {
+		failWithDetails(c, http.StatusUnprocessableEntity, "invalid_vm_spec", details)
 		return
 	}
 	// priority > 50 属抢占优待，需要独立授权。

@@ -178,6 +178,25 @@ curl -X PUT http://127.0.0.1:8080/api/v1/nodes/<node-id>/ratios \
 前端部署不变：`cd web && npm run build`，nginx 静态托管 `web/dist` 并反代 `/api`；
 开发态 `npm run dev`（5173 代理 8080）。
 
+### 对接模块行为（计费/客户区）
+
+- **暂停/解除暂停**：仅计费层暂停（Cron 正常流转），core API 不参与，上游跳过并提示——
+  回收站（recycling，7 天 purge）是删除语义，禁止当暂停用。
+- **客户区按钮**：按 `GET /vms` 列表项 / `GET /vms/{id}` 详情返回的 `capabilities`
+  自动隐藏（power/reset_password/reinstall/resize/migrate/bandwidth/delete/restore）。
+- **实例状态同步**：`GET /vms?ids=`（≤100）按已知 ID 精确批查；走列表时固定最近
+  200 条（`limit` 上限 500），列表外实例标记 unknown，不误判删除。
+- **电源**：`POST /vms/{id}/actions/{start|stop|reboot}?hard=`；202 时 VM 状态不变，
+  由 Agent qemu 状态回报收敛（回报通道落地前以 `desired_version` 标记意图）。
+- **重置密码**：`POST /vms/{id}/reset-password`（仅 running）——新口令响应一次性
+  展示；**创建请求禁止携带 password/SSH 凭据**（未知字段直接 400），初始凭据由
+  客户在来宾系统交付或用 `ssh_public_keys`（公钥非机密，Cloud-Init 注入）。
+- **重装**：`POST /vms/{id}/reinstall`（仅 stopped，保留 IP 与账本）。
+- **回收站**：DELETE → recycling（任务 `vm.recycle`）；保留期内 `POST
+  /vms/{id}/restore` 回退到删除前状态（缺省 stopped）。
+- **任务保留期**：建议 ≥30 天（TASK_RETENTION_DAYS，清理 worker 后续版本）；
+  任务查询 `GET /tasks?vm_id=` 按实例对账。
+
 ### 验收清单（Linux 主控）
 
 1. 主控日志出现 `kvmcloud_core baseline ready` 与 `core api mounted`；

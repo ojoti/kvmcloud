@@ -68,10 +68,20 @@
         <td><span class="tag" :class="stateClass(v.state)">{{ v.state }}</span></td>
         <td class="muted">{{ new Date(v.created_at).toLocaleString() }}</td>
         <td style="white-space:nowrap;">
-          <button class="btn ghost" @click="openResize(v)">变配</button>
-          <button class="btn ghost" @click="openMigrate(v)">迁移</button>
-          <button class="btn ghost" @click="openBandwidth(v)">带宽</button>
-          <button class="btn ghost" @click="del(v)">删除</button>
+          <template v-if="v.capabilities">
+            <template v-if="v.capabilities.power">
+              <button v-if="v.state === 'stopped'" class="btn ghost" @click="power(v, 'start')">开机</button>
+              <button v-if="v.state === 'running'" class="btn ghost" @click="power(v, 'stop')">关机</button>
+              <button v-if="v.state === 'running'" class="btn ghost" @click="power(v, 'reboot')">重启</button>
+            </template>
+            <button v-if="v.capabilities.reset_password" class="btn ghost" @click="resetPwd(v)">重置密码</button>
+            <button v-if="v.capabilities.reinstall" class="btn ghost" @click="openReinstall(v)">重装</button>
+            <button v-if="v.capabilities.resize" class="btn ghost" @click="openResize(v)">变配</button>
+            <button v-if="v.capabilities.migrate" class="btn ghost" @click="openMigrate(v)">迁移</button>
+            <button v-if="v.capabilities.bandwidth" class="btn ghost" @click="openBandwidth(v)">带宽</button>
+            <button v-if="v.capabilities.restore" class="btn ghost" @click="restore(v)">恢复</button>
+            <button v-if="v.capabilities.delete" class="btn ghost" @click="del(v)">删除</button>
+          </template>
         </td>
       </tr>
     </tbody>
@@ -98,6 +108,14 @@
       <input v-model.number="op.form.priority" type="number" min="0" max="100" placeholder="优先级" style="width:100px" />
     </div>
 
+    <div class="form-row" v-if="op.kind === 'reinstall'">
+      <select v-model="op.form.image_id" style="min-width:280px">
+        <option value="">选择本地镜像（available）</option>
+        <option v-for="l in localImages" :key="l.id" :value="l.id">{{ l.name }}</option>
+      </select>
+      <span class="muted">重装保留 IP 与账本；系统盘将被新镜像替换。</span>
+    </div>
+
     <div class="form-row">
       <button class="btn" :disabled="busy" @click="submit">提交</button>
       <button class="btn ghost" @click="op = null">取消</button>
@@ -105,6 +123,17 @@
     <p class="err" v-if="opErr">{{ opErr }}</p>
     <p class="muted" v-if="op.kind === 'resize'">变配由 Agent 热插拔执行；根盘缩不支持。失败自动回退账本。</p>
     <p class="muted" v-if="op.kind === 'migrate'">迁移为状态机任务；源节点账本即时释放，失败自动回滚。</p>
+    <p class="muted" v-if="op.kind === 'reinstall'">重装任务仅在 stopped 态可提交。</p>
+  </div>
+
+  <!-- 重置密码：一次性展示 -->
+  <div v-if="newPassword" class="card" style="margin-top:20px; max-width:560px; border-color: var(--warn);">
+    <div class="label">新密码（仅本次展示，请立即保存）— {{ newPassword.name }}</div>
+    <div class="form-row" style="align-items:center;">
+      <span class="mono" style="font-size:15px;">{{ newPassword.password }}</span>
+      <button class="btn ghost" @click="copyText(newPassword.password)">复制</button>
+    </div>
+    <p class="muted">注入完成前旧密码仍有效；任务完成后以新密码登录。</p>
   </div>
 
   <!-- ==================== 经典模式数据（public schema，只读） ==================== -->
@@ -128,7 +157,7 @@
 
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
-import { api, pollTask, fmtBytes, taskDone, short, DEFAULT_NETWORK_ID } from '../api.js'
+import { api, pollTask, fmtBytes, taskDone, short, copyText, DEFAULT_NETWORK_ID } from '../api.js'
 
 const vms = ref([]), localImages = ref([]), remoteImages = ref([]), legacyVms = ref([])
 const imageMode = ref('local')
@@ -136,6 +165,7 @@ const creating = ref(false), busy = ref(false)
 const err = ref(''), opErr = ref('')
 const activeTask = ref(null)
 const op = ref(null)
+const newPassword = ref(null)
 const form = ref({
   name: '', vcpus: 2, memory_mib: 2048, root_disk_gib: 40,
   bandwidth: { min_kbps: 0, max_kbps: 10000, priority: 50 },
@@ -146,7 +176,38 @@ const form = ref({
 const stateClass = (s) => ({ running: 'ok', error: 'bad', creating: 'gray',
   resizing: 'warn', migrating: 'warn', recycling: 'warn', adopting: 'info' }[s] || 'gray')
 
-const opTitle = () => ({ resize: '在线变配', migrate: '热迁移', bandwidth: '端口带宽调整' }[op.value.kind] || '')
+const opTitle = () => ({ resize: '在线变配', migrate: '热迁移', bandwidth: '端口带宽调整', reinstall: '重装系统' }[op.value.kind] || '')
+
+// ---- 电源 / 重置密码 / 重装 / 回收站恢复（capabilities 驱动） ----
+async function power(v, action) {
+  err.value = ''
+  try {
+    const resp = await api.post(`/api/v1/vms/${v.id}/actions/${action}`, {})
+    pollTask(resp.task_id).then(() => load()).catch(() => {})
+  } catch (e) { err.value = e.message }
+}
+async function resetPwd(v) {
+  if (!confirm(`重置 ${v.name} 的 root 密码？新密码仅展示一次。`)) return
+  err.value = ''
+  try {
+    const resp = await api.post(`/api/v1/vms/${v.id}/reset-password`, {})
+    newPassword.value = { name: v.name, password: resp.password }
+    pollTask(resp.task_id).then(() => load()).catch(() => {})
+  } catch (e) { err.value = e.message }
+}
+function openReinstall(v) {
+  op.value = { kind: 'reinstall', vm: v, form: { image_id: '' } }
+  opErr.value = ''
+}
+async function restore(v) {
+  if (!confirm(`从回收站恢复 ${v.name}？恢复后回到删除前状态（缺省停机）。`)) return
+  err.value = ''
+  try {
+    const resp = await api.post(`/api/v1/vms/${v.id}/restore`, {})
+    pollTask(resp.task_id).then(() => load()).catch(() => {})
+    await load()
+  } catch (e) { err.value = e.message }
+}
 
 async function load() {
   const [vs, li, ri, lv] = await Promise.all([
@@ -214,6 +275,10 @@ async function submit() {
       resp = await api.post(`/api/v1/vms/${vmId}/migrate`, body)
     }
     if (op.value.kind === 'bandwidth') resp = await api.put(`/api/v1/vms/${vmId}/bandwidth`, { bandwidth: op.value.form })
+    if (op.value.kind === 'reinstall') {
+      if (!op.value.form.image_id) { opErr.value = '请选择镜像'; busy.value = false; return }
+      resp = await api.post(`/api/v1/vms/${vmId}/reinstall`, { image_id: op.value.form.image_id })
+    }
     op.value = null
     if (resp && resp.task_id) pollTask(resp.task_id).then(() => load()).catch(() => {})
     await load()
