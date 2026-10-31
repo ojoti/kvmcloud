@@ -1,712 +1,1102 @@
 openapi: 3.0.3
 info:
   title: KVMCloud Secure Core API
-  version: 1.0.0
+  version: 2.0.0
   description: |
-    Declarative control plane. No SSH credentials, passwords, arbitrary
-    commands, paths or XML. Async mutations use a transactional outbox.
-    This contract is independent of the legacy router.
+    KVMCloud 新架构租户面（12 大业务模块 + 镜像模块）的声明式控制接口。
+
+    ## 安全模型
+    - **API First / 声明式**：所有 API 只存元数据、下事件（事务性 outbox），
+      绝不接收或传递 SSH 凭证 / Root 密码 / Shell 命令 / 任意 URL 与路径。
+    - **鉴权**：`Authorization: Bearer <token>`（控制台为 KVMCLOUD_CONSOLE_TOKEN；
+      生产可替换为 OIDC / API-Key 网关），身份只来自网关，绝不信任请求体。
+    - **幂等**：所有写操作必须携带 `Idempotency-Key`（16–128 个可见 ASCII 字符）。
+      同键同请求体重放已提交响应；同键不同请求体返回 409 idempotency_conflict。
+    - **异步语义**：变更类操作统一返回 `202 Accepted + task_id`，
+      `Location: /api/v1/tasks/{task_id}`；客户端轮询 GET /tasks/{task_id} 至终态
+      （succeeded / failed / cancelled / unknown）。
+    - **错误脱敏**：错误响应只含机器可读 `error.code` 与 `request_id`，
+      不泄漏 SQL / 驱动 / 主机信息。每个响应携带 `X-Request-ID`。
+    - **租户隔离**：RLS + 显式租户绑定；资源不存在与越权一律 404（不泄露存在性）。
+  contact:
+    name: kvmcloud
+    url: https://gitee.com/yuntianojo/kvmcloud
 servers:
-  - url: https://api.kvmcloud.example/api/v1
+  - url: http://127.0.0.1:8080/api/v1
 security:
   - bearerAuth: []
 tags:
   - name: VMs
+    description: 创建 / 列表 / 生命周期（变配、迁移、回收站、纳管）
   - name: Bandwidth
-  - name: Metrics
-  - name: Nodes
-  - name: Billing
+    description: 端口级带宽调度（保障/借用/抢占）与指标
   - name: Network
+    description: 单 IP NAT 端口转发与分布式安全组
   - name: Storage
-  - name: Audit
-  - name: Tasks
+    description: 云盘与快照
+  - name: Images
+    description: 镜像源管理、远端镜像同步、本地镜像按需拉取
+  - name: Nodes
+    description: 节点接入（Pull 模式）与资源指标
+  - name: Billing
+    description: 流量包与钱包
+  - name: Observability
+    description: 任务、审计、仪表盘聚合（只读）
 paths:
+  # ============================================================ VMs
   /vms:
     post:
       tags: [VMs]
       operationId: createVM
-      summary: Atomically reserve four dimensions and enqueue creation
+      summary: 创建虚拟机（四维超开事务 + 镜像按需拉取）
+      description: |
+        单事务内完成：租户配额五维原子扣减 → 共享池保障余量 → 节点四维
+        FOR UPDATE SKIP LOCKED 选型与预留 → VM/NIC/QoS/根卷元数据 →
+        task + outbox + 审计 → 幂等响应缓存 → COMMIT。
+
+        镜像指定二选一（同给或都不给均 422）：
+        - `image_id`：直选已就绪镜像；
+        - `image_source_name`：优先命中本地 available 镜像；未命中则解析可见
+          远端镜像并自动拉取（下载→SHA-256 校验→转换→注入），响应含
+          `image_pull_required: true`，虚拟机在镜像就绪后自动创建。
       parameters:
         - $ref: '#/components/parameters/Idempotency'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/CreateVM'}
+            schema: { $ref: '#/components/schemas/CreateVMRequest' }
       responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
+        '202':
+          description: 已受理（配额与容量预留成功，异步交付）
+          headers:
+            Location: { $ref: '#/components/headers/TaskLocation' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Accepted' }
+        default: { $ref: '#/components/responses/Error' }
+    get:
+      tags: [VMs]
+      operationId: listVMs
+      summary: 实例列表（新架构 kvmcloud_core）
+      parameters:
+        - { name: state, in: query, schema: { type: string }, description: 按状态过滤 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/VM' }
+        default: { $ref: '#/components/responses/Error' }
+  /vms/adopt:
+    post:
+      tags: [VMs]
+      operationId: adoptVMs
+      summary: 无缝纳管已有机器（发起扫描任务）
+      description: Agent 扫描本地 libvirt 域并上报 XML 元数据，控制面入库后补发 QoS。
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [node_id]
+              properties:
+                node_id: { $ref: '#/components/schemas/UUID' }
+      responses:
+        '202': { $ref: '#/components/responses/Accepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /vms/{id}/resize:
+    post:
+      tags: [VMs]
+      operationId: resizeVM
+      summary: 在线变配（至少一维；根盘只增不减）
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/VMID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                vcpus: { type: integer, minimum: 1, maximum: 4096 }
+                memory_mib: { type: integer, minimum: 128, maximum: 16777216 }
+                root_disk_gib: { type: integer, minimum: 1, description: 只允许扩容 }
+      responses:
+        '202': { $ref: '#/components/responses/Accepted' }
+        '422': { description: disk_shrink_unsupported / invalid_resize_spec, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /vms/{id}/migrate:
+    post:
+      tags: [VMs]
+      operationId: migrateVM
+      summary: 热迁移（目标节点缺省时集群内自动调度）
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/VMID'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_node_id: { $ref: '#/components/schemas/UUID' }
+      responses:
+        '202': { $ref: '#/components/responses/Accepted' }
+        '422': { description: invalid_target_node（跨集群或不存在）, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /vms/{id}:
+    delete:
+      tags: [VMs]
+      operationId: deleteVM
+      summary: 删除 → 回收站（软删除，默认 7 天后物理清理，可恢复）
+      parameters:
+        - $ref: '#/components/parameters/VMID'
+      responses:
+        '202':
+          description: 已进入回收站
+          headers:
+            Location: { $ref: '#/components/headers/TaskLocation' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Accepted' }
+        '204': { description: 已在回收站/终态（幂等重删） }
+        default: { $ref: '#/components/responses/Error' }
+  # ============================================================ Bandwidth
   /vms/{id}/bandwidth:
-    parameters:
-      - $ref: '#/components/parameters/ID'
     put:
       tags: [Bandwidth]
       operationId: setVMBandwidth
-      summary: Replace the primary NIC egress policy
-      parameters:
-        - $ref: '#/components/parameters/Idempotency'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/BandwidthPolicy'}
-      responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
-  /nodes/{id}/metrics:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-    get:
-      tags: [Metrics]
-      operationId: getNodeMetrics
-      summary: Platform-only aggregated node metrics; no Agent call
-      responses:
-        '200':
-          description: Cached physical and allocated resource samples
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/NodeMetrics'}
-        default: {$ref: '#/components/responses/Error'}
-  /tenants/{id}/quotas:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-    get:
-      tags: [Metrics]
-      operationId: getTenantQuotas
-      summary: Current tenant only; cached quota projection
-      responses:
-        '200':
-          description: Aggregated limits and reservations
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/QuotaSnapshot'}
-        default: {$ref: '#/components/responses/Error'}
-  /vms/{id}/bandwidth-metrics:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-    get:
-      tags: [Metrics]
-      operationId: getVMBandwidthMetrics
-      summary: Authorize ownership, then read Redis only
-      responses:
-        '200':
-          description: kbps time series; absent data is not zero
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/BandwidthMetrics'}
-        default: {$ref: '#/components/responses/Error'}
-  /dashboard/summary:
-    get:
-      tags: [Metrics]
-      operationId: getDashboardSummary
-      summary: Current-tenant aggregate read model
-      responses:
-        '200':
-          description: No host operations are initiated
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/Dashboard'}
-        default: {$ref: '#/components/responses/Error'}
-  /nodes/install-token:
-    post:
-      tags: [Nodes]
-      operationId: generateInstallToken
-      summary: Platform administrator only; 256-bit, single-use, 10-minute token
+      summary: 端口级带宽调度（仅声明式配置；Agent 侧执行 TC）
       description: |
-        Never accepts SSH credentials. Returns a fixed HTTPS installer command
-        with a pinned script hash. Do not log, persist or cache this response.
-        This secret-issuing operation does not support idempotent response replay.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [cluster_id]
-              properties:
-                cluster_id: {$ref: '#/components/schemas/UUID'}
-                expected_spki_sha256:
-                  type: string
-                  pattern: '^[0-9a-f]{64}$'
-      responses:
-        '201':
-          description: One-time enrollment credential
-          headers:
-            Cache-Control:
-              schema: {type: string, enum: [no-store]}
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required: [issuance_id, node_id, cluster_id, expires_at, install_command]
-                properties:
-                  issuance_id: {$ref: '#/components/schemas/UUID'}
-                  node_id: {$ref: '#/components/schemas/UUID'}
-                  cluster_id: {$ref: '#/components/schemas/UUID'}
-                  expires_at: {type: string, format: date-time}
-                  install_command: {type: string, readOnly: true}
-        default: {$ref: '#/components/responses/Error'}
-  /tenants/{id}/traffic-packages:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-    post:
-      tags: [Billing]
-      operationId: purchaseTrafficPackages
-      summary: Server-side pricing and atomic wallet debit
+        池余量账本变更在租户事务内完成（同池净额 / 异池一还一借 / 池与裸端口互转）。
+        借用授予与抢占压回由 internal/bandwidth.Decide 仲裁（优先级数值大者优先保留，
+        永不低于其 min）。priority > 50 需 bandwidth:priority:high 授权。
       parameters:
         - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/VMID'
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              additionalProperties: false
-              required: [product_id, quantity]
+              required: [bandwidth]
               properties:
-                product_id: {$ref: '#/components/schemas/UUID'}
-                quantity: {type: integer, minimum: 1, maximum: 1000}
+                bandwidth: { $ref: '#/components/schemas/BandwidthSpec' }
       responses:
-        '201':
-          description: Order, package and immutable ledger committed
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [order_id, amount_minor, currency, packages]
-                properties:
-                  order_id: {$ref: '#/components/schemas/UUID'}
-                  amount_minor: {$ref: '#/components/schemas/UnsignedDecimal'}
-                  currency: {type: string, pattern: '^[A-Z]{3}$'}
-                  packages:
-                    type: array
-                    items: {$ref: '#/components/schemas/TrafficPackage'}
-        default: {$ref: '#/components/responses/Error'}
+        '202': { $ref: '#/components/responses/Accepted' }
+        '409': { description: pool_unavailable / vm_state_conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /vms/{id}/bandwidth-metrics:
     get:
-      tags: [Billing]
-      operationId: listTrafficPackages
-      summary: Same-tenant package balances, FIFO purchase order
+      tags: [Bandwidth]
+      operationId: getVMBandwidthMetrics
+      summary: VM 带宽指标（Redis 聚合，只读；先鉴权后读缓存）
       parameters:
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/VMID'
       responses:
         '200':
-          description: Package balances
+          description: OK
           content:
             application/json:
-              schema:
-                type: object
-                required: [items, total_remaining_bytes]
-                properties:
-                  total_remaining_bytes: {$ref: '#/components/schemas/UnsignedDecimal'}
-                  next_cursor: {type: string, nullable: true}
-                  items:
-                    type: array
-                    items: {$ref: '#/components/schemas/TrafficPackage'}
-        default: {$ref: '#/components/responses/Error'}
+              schema: { $ref: '#/components/schemas/BandwidthMetrics' }
+        '503': { description: metrics_unavailable, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  # ============================================================ Network
   /vms/{id}/port-forwardings:
-    parameters:
-      - $ref: '#/components/parameters/ID'
     post:
       tags: [Network]
       operationId: createPortForwarding
-      summary: Reserve a public socket and enqueue declarative DNAT
+      summary: 单 IP NAT 端口转发（Agent 侧 nftables 全量收敛，不破坏 TC 限速）
       parameters:
         - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/VMID'
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/PortForwardingInput'}
+            schema: { $ref: '#/components/schemas/PortForwardingRequest' }
       responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
+        '202': { $ref: '#/components/responses/Accepted' }
+        '404': { description: public_ip_not_found / vm_not_found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: resource_conflict（端口占用）/ nic_address_missing, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        default: { $ref: '#/components/responses/Error' }
     get:
       tags: [Network]
-      operationId: listPortForwardings
+      operationId: listVMPortForwardings
+      summary: 该 VM 的端口转发映射
       parameters:
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/VMID'
       responses:
         '200':
-          description: Forwarding states, not raw nftables rules
+          description: OK
           content:
             application/json:
               schema:
                 type: object
-                required: [items]
                 properties:
-                  next_cursor: {type: string, nullable: true}
                   items:
                     type: array
                     items:
                       type: object
-                      additionalProperties: false
-                      required: [id, state, public_ip_id, protocol, external_port, internal_port]
                       properties:
-                        id: {$ref: '#/components/schemas/UUID'}
-                        public_ip_id: {$ref: '#/components/schemas/UUID'}
-                        protocol: {type: string, enum: [tcp, udp]}
-                        external_port: {type: integer, minimum: 1, maximum: 65535}
-                        internal_port: {type: integer, minimum: 1, maximum: 65535}
-                        state:
-                          type: string
-                          enum: [pending, active, deleting, deleted, error]
-        default: {$ref: '#/components/responses/Error'}
-  /vms/{id}/port-forwardings/{forwarding_id}:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-      - name: forwarding_id
-        in: path
-        required: true
-        schema: {$ref: '#/components/schemas/UUID'}
-    delete:
-      tags: [Network]
-      operationId: deletePortForwarding
-      parameters:
-        - $ref: '#/components/parameters/Idempotency'
-      responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
-  /vms/{id}/resize:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-    post:
-      tags: [VMs]
-      operationId: resizeVM
-      summary: Reserve positive deltas; never shrink disks or silently power off
-      parameters:
-        - $ref: '#/components/parameters/Idempotency'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [vcpus, memory_mib, root_disk_gib, allow_shutdown]
-              properties:
-                vcpus: {type: integer, minimum: 1, maximum: 4096}
-                memory_mib: {type: integer, minimum: 128, maximum: 16777216}
-                root_disk_gib: {type: integer, minimum: 1, maximum: 1048576}
-                allow_shutdown: {type: boolean, default: false}
-      responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
-  /nodes/{id}/adoption-scans:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-    post:
-      tags: [Nodes]
-      operationId: scanAdoptableVMs
-      summary: Platform-only scan in an authorized target tenant context
-      parameters:
-        - $ref: '#/components/parameters/Idempotency'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {type: object, additionalProperties: false}
-      responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
-  /vms/adopt:
-    post:
-      tags: [VMs]
-      operationId: adoptVM
-      summary: Adopt a scanned domain; never accept caller-supplied XML
-      parameters:
-        - $ref: '#/components/parameters/Idempotency'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [node_id, scan_task_id, domain_uuid, network_id, name, bandwidth]
-              properties:
-                node_id: {$ref: '#/components/schemas/UUID'}
-                scan_task_id: {$ref: '#/components/schemas/UUID'}
-                domain_uuid: {$ref: '#/components/schemas/UUID'}
-                network_id: {$ref: '#/components/schemas/UUID'}
-                name: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'}
-                bandwidth: {$ref: '#/components/schemas/BandwidthPolicy'}
-      responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
+                        id: { $ref: '#/components/schemas/UUID' }
+                        protocol: { type: string, enum: [tcp, udp] }
+                        external_port: { type: integer }
+                        internal_port: { type: integer }
+                        state: { type: string }
+                        public_address: { type: string, nullable: true }
+        default: { $ref: '#/components/responses/Error' }
   /vms/{id}/security-groups:
-    parameters:
-      - $ref: '#/components/parameters/ID'
     put:
       tags: [Network]
-      operationId: replaceVMSecurityGroups
-      summary: Atomically replace allow-rule groups; default deny
+      operationId: setVMSecurityGroups
+      summary: 绑定安全组（全量替换；规则集全量下发 Agent）
       parameters:
         - $ref: '#/components/parameters/Idempotency'
+        - $ref: '#/components/parameters/VMID'
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              additionalProperties: false
-              required: [groups]
+              required: [security_group_ids]
               properties:
-                groups:
+                security_group_ids:
                   type: array
-                  maxItems: 16
-                  items:
-                    type: object
-                    additionalProperties: false
-                    required: [name, rules]
-                    properties:
-                      id: {$ref: '#/components/schemas/UUID'}
-                      name: {type: string, minLength: 1, maxLength: 128}
-                      rules:
-                        type: array
-                        maxItems: 256
-                        items: {$ref: '#/components/schemas/SecurityRule'}
+                  maxItems: 50
+                  items: { $ref: '#/components/schemas/UUID' }
       responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
-  /volumes/{id}/snapshots:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-    post:
-      tags: [Storage]
-      operationId: createVolumeSnapshot
-      summary: Create metadata and enqueue an Agent snapshot
-      parameters:
-        - $ref: '#/components/parameters/Idempotency'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [name, consistency]
-              properties:
-                name: {type: string, minLength: 1, maxLength: 128}
-                consistency: {type: string, enum: [crash, filesystem]}
-      responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
-  /vms/{id}/migrate:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-    post:
-      tags: [VMs]
-      operationId: migrateVM
-      summary: Reserve destination capacity before fenced live migration
-      parameters:
-        - $ref: '#/components/parameters/Idempotency'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [target_node_id, mode]
-              properties:
-                target_node_id: {$ref: '#/components/schemas/UUID'}
-                mode: {type: string, enum: [live]}
-      responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
-  /vms/{id}:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-    delete:
-      tags: [VMs]
-      operationId: recycleVM
-      summary: Soft delete; do not release reserved capacity until confirmed purge
-      parameters:
-        - $ref: '#/components/parameters/Idempotency'
-      responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
-  /vms/{id}/restore:
-    parameters:
-      - $ref: '#/components/parameters/ID'
-    post:
-      tags: [VMs]
-      operationId: restoreVM
-      summary: Restore within retention period before purge starts
-      parameters:
-        - $ref: '#/components/parameters/Idempotency'
-      responses:
-        '202': {$ref: '#/components/responses/Accepted'}
-        default: {$ref: '#/components/responses/Error'}
-  /audit-logs:
+        '202': { $ref: '#/components/responses/Accepted' }
+        '404': { description: security_group_not_found（含部分越权）, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: too_many_rules（>200）/ invalid_security_groups, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        default: { $ref: '#/components/responses/Error' }
     get:
-      tags: [Audit]
-      operationId: listAuditLogs
-      summary: Tenant-isolated append-only audit projection
+      tags: [Network]
+      operationId: listVMSecurityGroups
+      summary: 当前绑定的安全组
       parameters:
-        - $ref: '#/components/parameters/Limit'
-        - $ref: '#/components/parameters/Cursor'
-        - name: from
-          in: query
-          schema: {type: string, format: date-time}
-        - name: to
-          in: query
-          schema: {type: string, format: date-time}
-        - name: action
-          in: query
-          schema: {type: string, maxLength: 128}
-        - name: resource_id
-          in: query
-          schema: {$ref: '#/components/schemas/UUID'}
+        - $ref: '#/components/parameters/VMID'
       responses:
         '200':
-          description: Safe allowlisted audit metadata only
+          description: OK
           content:
             application/json:
               schema:
                 type: object
-                required: [items]
                 properties:
-                  next_cursor: {type: string, nullable: true}
                   items:
                     type: array
-                    items: {$ref: '#/components/schemas/AuditLog'}
-        default: {$ref: '#/components/responses/Error'}
-  /tasks/{id}:
-    parameters:
-      - $ref: '#/components/parameters/ID'
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        name: { type: string }
+        default: { $ref: '#/components/responses/Error' }
+  /security-groups:
     get:
-      tags: [Tasks]
-      operationId: getTask
-      summary: Current tenant only; never returns command payloads
+      tags: [Network]
+      operationId: listSecurityGroups
+      summary: 安全组列表 + 规则（≤400 条）
       responses:
         '200':
-          description: Task state
+          description: OK
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Task'}
-        default: {$ref: '#/components/responses/Error'}
+              schema:
+                type: object
+                properties:
+                  groups:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        name: { type: string }
+                        rules: { type: integer }
+                  rules:
+                    type: array
+                    items: { $ref: '#/components/schemas/SecurityGroupRule' }
+        default: { $ref: '#/components/responses/Error' }
+  # ============================================================ Storage
+  /volumes:
+    get:
+      tags: [Storage]
+      operationId: listVolumes
+      summary: 云盘列表
+      parameters:
+        - { name: state, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        name: { type: string }
+                        backend: { type: string, enum: [qcow2, rbd] }
+                        role: { type: string, enum: [root, data] }
+                        size_gib: { type: integer }
+                        state: { type: string }
+                        node_id: { $ref: '#/components/schemas/UUID' }
+                        vm_id: { $ref: '#/components/schemas/UUID', nullable: true }
+                        created_at: { type: string, format: date-time }
+        default: { $ref: '#/components/responses/Error' }
+  /volumes/{id}/snapshots:
+    post:
+      tags: [Storage]
+      operationId: createSnapshot
+      summary: 创建快照（crash 一致性；Agent 执行 qemu-img/RBD）
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' }, description: 卷 ID }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' }
+      responses:
+        '202':
+          description: 已受理
+          headers:
+            Location: { $ref: '#/components/headers/TaskLocation' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  volume_id: { $ref: '#/components/schemas/UUID' }
+                  snapshot_id: { $ref: '#/components/schemas/UUID' }
+                  task_id: { $ref: '#/components/schemas/UUID' }
+                  state: { type: string }
+        default: { $ref: '#/components/responses/Error' }
+    get:
+      tags: [Storage]
+      operationId: listVolumeSnapshots
+      summary: 该卷的快照列表
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        name: { type: string }
+                        consistency: { type: string, enum: [crash, filesystem] }
+                        state: { type: string }
+                        retained_bytes: { type: string, description: 十进制字符串，防 JS 精度丢失 }
+                        created_at: { type: string, format: date-time }
+        default: { $ref: '#/components/responses/Error' }
+  # ============================================================ Images
+  /image-sources:
+    get:
+      tags: [Images]
+      operationId: listImageSources
+      summary: 镜像源列表（平台源 + 本租户源；不含下载地址与白名单）
+      parameters:
+        - { name: kind, in: query, schema: { type: string, enum: [domestic, overseas, custom] } }
+        - { name: state, in: query, schema: { type: string, enum: [active, disabled] } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/ImageSource' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Images]
+      operationId: createImageSource
+      summary: 添加镜像源（custom 源必须声明域名白名单）
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ImageSourceRequest' }
+      responses:
+        '201':
+          description: 已创建
+          headers:
+            Location: { $ref: '#/components/headers/SourceLocation' }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { $ref: '#/components/schemas/UUID' }
+        default: { $ref: '#/components/responses/Error' }
+  /image-sources/{id}:
+    put:
+      tags: [Images]
+      operationId: updateImageSource
+      summary: 更新源（优先级 / 状态 / 域名白名单；仅本租户源）
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                priority: { type: integer, minimum: 0, maximum: 1000 }
+                state: { type: string, enum: [active, disabled] }
+                domain_allowlist:
+                  type: array
+                  items: { type: string, pattern: '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$' }
+      responses:
+        '204': { description: 已更新 }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Images]
+      operationId: deleteImageSource
+      summary: 删除源（软禁用，保留缓存与审计）
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '204': { description: 已禁用 }
+        default: { $ref: '#/components/responses/Error' }
+  /image-sources/{id}/sync:
+    post:
+      tags: [Images]
+      operationId: syncImageSource
+      summary: 同步远端镜像目录（异步任务；扫描 + upsert，SHA-256 来自源 CHECKSUM）
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '202': { $ref: '#/components/responses/Accepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /remote-images:
+    get:
+      tags: [Images]
+      operationId: listRemoteImages
+      summary: 远端镜像缓存（同步所得；download_url 不经 API 下发）
+      parameters:
+        - { name: source_id, in: query, schema: { $ref: '#/components/schemas/UUID' } }
+        - { name: name, in: query, schema: { type: string }, description: 前缀匹配 }
+        - { name: arch, in: query, schema: { type: string, enum: [x86_64, aarch64] } }
+        - { name: format, in: query, schema: { type: string, enum: [qcow2, raw, iso, vhd] } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/RemoteImage' }
+        default: { $ref: '#/components/responses/Error' }
+  /local-images/pull:
+    post:
+      tags: [Images]
+      operationId: pullLocalImage
+      summary: 按需拉取远端镜像到本地池（状态机异步推进）
+      description: |
+        状态机：pending → downloading → verifying → converting → injecting → available
+        / failed / retired。同名活跃拉取幂等返回既有任务。
+        os_type 决定注入路径：linux = Cloud-Init seed.iso；windows = virtio 驱动 ISO。
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [remote_image_id, os_type]
+              properties:
+                remote_image_id: { $ref: '#/components/schemas/UUID' }
+                os_type: { type: string, enum: [linux, windows] }
+                platform: { type: boolean, default: false, description: true = 产出平台公共镜像 }
+      responses:
+        '202': { $ref: '#/components/responses/Accepted' }
+        default: { $ref: '#/components/responses/Error' }
+  /local-images:
+    get:
+      tags: [Images]
+      operationId: listLocalImages
+      summary: 本地镜像库（不含 storage_ref 本地路径）
+      parameters:
+        - { name: state, in: query, schema: { type: string }, description: pull_state 过滤 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/LocalImage' }
+        default: { $ref: '#/components/responses/Error' }
+  # ============================================================ Nodes
+  /nodes/install-token:
+    post:
+      tags: [Nodes]
+      operationId: generateInstallToken
+      summary: 生成节点接入 Join Token（一次性、10 分钟、Redis 原子消费）
+      description: |
+        返回标准安装命令（固定 https 安装器 + SHA-256 钉死校验 + 一次性 token），
+        到目标机 root 执行即可完成注册。API 绝不接收 SSH 凭证 / 密码 / 命令。
+        主控未配置 INSTALLER_URL/INSTALLER_SHA256 时返回 503 installer_not_configured。
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cluster_id]
+              properties:
+                cluster_id: { $ref: '#/components/schemas/UUID' }
+                expected_spki_sha256:
+                  type: string
+                  pattern: '^[0-9a-f]{64}$'
+                  description: 可选；绑定 Agent 证书 SPKI 指纹
+      responses:
+        '201':
+          description: 已签发（DB 留痕 + Redis SETNX 成功后才返回）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [issuance_id, node_id, cluster_id, expires_at, install_command]
+                properties:
+                  issuance_id: { $ref: '#/components/schemas/UUID' }
+                  node_id: { $ref: '#/components/schemas/UUID' }
+                  cluster_id: { $ref: '#/components/schemas/UUID' }
+                  expires_at: { type: string, format: date-time }
+                  install_command:
+                    type: string
+                    description: 两步式安装命令（下载 → 校验 → 执行；仅展示一次）
+        default: { $ref: '#/components/responses/Error' }
+  /nodes/{id}/metrics:
+    get:
+      tags: [Nodes]
+      operationId: getNodeMetrics
+      summary: 节点四维水位与心跳新鲜度（只读，不触发底层操作）
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NodeMetrics' }
+        default: { $ref: '#/components/responses/Error' }
+  # ============================================================ Billing
+  /tenants/{id}/quotas:
+    get:
+      tags: [Billing]
+      operationId: getTenantQuotas
+      summary: 租户配额（仅本租户；其余 404 不泄露存在性）
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tenant_id: { $ref: '#/components/schemas/UUID' }
+                  quota:
+                    type: object
+                    description: 五维 {vms, vcpus, memory_mib, disk_gib, min_kbps}
+                    additionalProperties:
+                      type: object
+                      properties:
+                        max: { type: integer }
+                        used: { type: integer }
+        default: { $ref: '#/components/responses/Error' }
+  /tenants/{id}/traffic-packages:
+    get:
+      tags: [Billing]
+      operationId: getTrafficPackages
+      summary: 钱包余额 + 活跃流量包（FIFO 抵扣序）
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  wallets:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        currency: { type: string }
+                        balance_minor: { type: string }
+                  packages:
+                    type: array
+                    items: { $ref: '#/components/schemas/TrafficPackage' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Billing]
+      operationId: buyTrafficPackage
+      summary: 购买流量包（钱包守卫扣减 + 订单 + 包裹 + 台账，单事务）
+      parameters:
+        - $ref: '#/components/parameters/Idempotency'
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [product_id, quantity]
+              properties:
+                product_id: { $ref: '#/components/schemas/UUID' }
+                quantity: { type: integer, minimum: 1, maximum: 1000 }
+      responses:
+        '201':
+          description: 已购买
+          headers:
+            Location:
+              description: /api/v1/tenants/{tid}/traffic-packages/{package_id}
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrafficPackage' }
+        '409': { description: insufficient_balance, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        default: { $ref: '#/components/responses/Error' }
+  /traffic-products:
+    get:
+      tags: [Billing]
+      operationId: listTrafficProducts
+      summary: 在售商品
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/TrafficProduct' }
+        default: { $ref: '#/components/responses/Error' }
+  # ============================================================ Observability
+  /tasks:
+    get:
+      tags: [Observability]
+      operationId: listTasks
+      summary: 最近任务列表（控制台轮询数据源）
+      parameters:
+        - { name: kind, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/TaskListItem' }
+        default: { $ref: '#/components/responses/Error' }
+  /tasks/{id}:
+    get:
+      tags: [Observability]
+      operationId: getTask
+      summary: 任务详情（所有 202 响应的轮询出口；result 仅声明式元数据）
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskView' }
+        default: { $ref: '#/components/responses/Error' }
+  /dashboard/summary:
+    get:
+      tags: [Observability]
+      operationId: getDashboardSummary
+      summary: 仪表盘聚合（本租户 VM 计数 / 在线节点 / 流量余量）
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vms:
+                    type: object
+                    properties:
+                      active: { type: integer }
+                      total: { type: integer }
+                      error: { type: integer }
+                  nodes_online: { type: integer }
+                  traffic:
+                    type: object
+                    properties:
+                      remaining_bytes: { type: string }
+        default: { $ref: '#/components/responses/Error' }
+  /audit-logs:
+    get:
+      tags: [Observability]
+      operationId: listAuditLogs
+      summary: 审计日志（append-only；keyset 分页）
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: before, in: query, schema: { type: string, format: date-time }, description: RFC3339 游标，取更早记录 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        actor_id: { $ref: '#/components/schemas/UUID' }
+                        request_id: { $ref: '#/components/schemas/UUID' }
+                        action: { type: string, example: vms.create }
+                        resource_type: { type: string, example: vm }
+                        resource_id: { $ref: '#/components/schemas/UUID' }
+                        outcome: { type: string, enum: [accepted, denied, failed, completed] }
+                        metadata: { type: object, description: safe_metadata（脱敏） }
+                        created_at: { type: string, format: date-time }
+        default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
+      description: 控制台为 KVMCLOUD_CONSOLE_TOKEN；生产替换为 OIDC / API-Key 网关验签。
   parameters:
-    ID:
-      name: id
-      in: path
-      required: true
-      schema: {$ref: '#/components/schemas/UUID'}
     Idempotency:
       name: Idempotency-Key
       in: header
       required: true
-      schema: {type: string, pattern: '^[A-Za-z0-9._:-]{16,128}$'}
-    Limit:
-      name: limit
-      in: query
-      schema: {type: integer, minimum: 1, maximum: 200, default: 50}
-    Cursor:
-      name: cursor
-      in: query
-      schema: {type: string, maxLength: 512}
+      schema: { type: string, minLength: 16, maxLength: 128, pattern: '^[\x21-\x7e]+$' }
+      description: |
+        幂等键：同键同请求体重放已提交响应（含崩溃后）；同键不同请求体 → 409
+        idempotency_conflict。GET 请求不需要。
+    VMID:
+      name: id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/UUID' }
+  headers:
+    TaskLocation:
+      description: 任务轮询地址 /api/v1/tasks/{task_id}
+      schema: { type: string }
+    SourceLocation:
+      description: /api/v1/image-sources/{id}
+      schema: { type: string }
   responses:
     Accepted:
-      description: Transaction committed; Agent execution is asynchronous
+      description: 已受理（异步任务交付）
       headers:
-        Location:
-          schema: {type: string}
+        Location: { $ref: '#/components/headers/TaskLocation' }
       content:
         application/json:
-          schema:
-            type: object
-            required: [task_id, state]
-            additionalProperties: false
-            properties:
-              vm_id: {$ref: '#/components/schemas/UUID'}
-              task_id: {$ref: '#/components/schemas/UUID'}
-              state: {type: string, enum: [pending]}
+          schema: { $ref: '#/components/schemas/Accepted' }
     Error:
       description: |
-        400 malformed JSON/UUID/idempotency key; 401 unauthenticated;
-        403 missing scope; 404 absent or different-tenant resource;
-        409 quota/capacity/state/port/idempotency conflict; 415 media type;
-        422 invalid specification; 429 rate limit; 502 invalid cached metrics;
-        503 unavailable dependency or ambiguous commit (retry same key).
-      headers:
-        X-Request-ID:
-          schema: {$ref: '#/components/schemas/UUID'}
-        Retry-After:
-          schema: {type: string}
+        统一脱敏错误：{"error":{"code":"...","request_id":"..."}}。
+        常见 code：unauthorized(401) forbidden(403) not_found(404)
+        resource_conflict / quota_exceeded / pool_unavailable / capacity_unavailable /
+        vm_state_conflict / insufficient_balance / idempotency_conflict(409)
+        invalid_*(422) transaction_retry / metrics_unavailable / installer_not_configured(503)。
       content:
         application/json:
-          schema:
-            type: object
-            required: [error]
-            properties:
-              error:
-                type: object
-                required: [code, request_id]
-                additionalProperties: false
-                properties:
-                  code: {type: string, maxLength: 64}
-                  request_id: {$ref: '#/components/schemas/UUID'}
+          schema: { $ref: '#/components/schemas/Error' }
   schemas:
     UUID:
       type: string
       format: uuid
-    UnsignedDecimal:
-      type: string
-      pattern: '^(0|[1-9][0-9]{0,19})$'
-      description: Exact integer bytes or minor currency units; never float.
-    BandwidthPolicy:
+    Error:
       type: object
-      additionalProperties: false
-      required: [max_kbps]
       properties:
-        min_kbps: {type: integer, format: int64, minimum: 0, maximum: 1000000000000, default: 0}
-        max_kbps: {type: integer, format: int64, minimum: 1, maximum: 1000000000000}
-        shared_pool_id: {type: string, format: uuid, nullable: true}
-        priority: {type: integer, minimum: 0, maximum: 100, default: 0}
-      description: |
-        min <= max. An omitted pool is null. Priority increases with preference;
-        priority above 50 requires bandwidth:priority:high.
-    CreateVM:
+        error:
+          type: object
+          required: [code, request_id]
+          properties:
+            code: { type: string }
+            request_id: { type: string, format: uuid }
+    Accepted:
       type: object
-      additionalProperties: false
-      required: [name, image_id, network_id, vcpus, memory_mib, root_disk_gib, bandwidth]
+      required: [task_id, state]
       properties:
-        name: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'}
-        image_id: {$ref: '#/components/schemas/UUID'}
-        network_id: {$ref: '#/components/schemas/UUID'}
-        vcpus: {type: integer, minimum: 1, maximum: 4096}
-        memory_mib: {type: integer, minimum: 128, maximum: 16777216}
-        root_disk_gib: {type: integer, minimum: 1, maximum: 1048576}
-        bandwidth: {$ref: '#/components/schemas/BandwidthPolicy'}
+        vm_id: { $ref: '#/components/schemas/UUID' }
+        task_id: { $ref: '#/components/schemas/UUID' }
+        state: { type: string, example: pending }
+        image_pull_required:
+          type: boolean
+          description: true = 本请求触发了镜像自动拉取
+    CreateVMRequest:
+      type: object
+      required: [name, network_id, vcpus, memory_mib, root_disk_gib, bandwidth]
+      properties:
+        name:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
+        image_id:
+          allOf: [{ $ref: '#/components/schemas/UUID' }]
+          description: 与 image_source_name 二选一
+        image_source_name:
+          type: string
+          maxLength: 128
+          description: 镜像规范名（ubuntu-24.04-lts）；本地未命中时自动拉取
+        image_os_type:
+          type: string
+          enum: [linux, windows]
+          default: linux
+          description: 仅 image_source_name 路径有效（注入路径分叉）
+        network_id: { $ref: '#/components/schemas/UUID' }
+        vcpus: { type: integer, minimum: 1, maximum: 4096 }
+        memory_mib: { type: integer, minimum: 128, maximum: 16777216 }
+        root_disk_gib: { type: integer, minimum: 1, maximum: 1048576 }
+        bandwidth: { $ref: '#/components/schemas/BandwidthSpec' }
+    BandwidthSpec:
+      type: object
+      required: [min_kbps, max_kbps, priority]
+      properties:
+        min_kbps: { type: integer, minimum: 0, description: 保障带宽（HTB rate） }
+        max_kbps: { type: integer, minimum: 1, maximum: 1000000000000, description: 上限（HTB ceil 初值） }
+        shared_pool_id: { $ref: '#/components/schemas/UUID' }
+        priority: { type: integer, minimum: 0, maximum: 100, description: 抢占优先级；>50 需独立授权 }
+    VM:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        state:
+          type: string
+          enum: [creating, running, stopped, resizing, adopting, migrating, recycling, recycled, deleting, deleted, error]
+        vcpus: { type: integer }
+        memory_mib: { type: integer }
+        root_disk_gib: { type: integer }
+        node_id: { $ref: '#/components/schemas/UUID' }
+        image_source_name: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+    PortForwardingRequest:
+      type: object
+      required: [public_ip_id, protocol, external_port, internal_port]
+      properties:
+        public_ip_id: { $ref: '#/components/schemas/UUID' }
+        protocol: { type: string, enum: [tcp, udp] }
+        external_port: { type: integer, minimum: 1, maximum: 65535 }
+        internal_port: { type: integer, minimum: 1, maximum: 65535 }
+    SecurityGroupRule:
+      type: object
+      properties:
+        group_id: { $ref: '#/components/schemas/UUID' }
+        direction: { type: string, enum: [ingress, egress] }
+        ethertype: { type: integer, enum: [4, 6] }
+        protocol: { type: string, enum: [any, tcp, udp, icmp, icmpv6] }
+        remote_cidr: { type: string, example: 10.0.0.0/8 }
+        port_from: { type: integer, nullable: true }
+        port_to: { type: integer, nullable: true }
+    ImageSourceRequest:
+      type: object
+      required: [name, kind, base_url]
+      properties:
+        name: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$' }
+        kind: { type: string, enum: [domestic, overseas, custom] }
+        base_url:
+          type: string
+          pattern: '^https://[A-Za-z0-9.:\[\]-]+(/[A-Za-z0-9/_.-]*)$'
+          description: https 目录地址
+        domain_allowlist:
+          type: array
+          description: Agent 下载 DNS 白名单；custom 源必须非空
+          items: { type: string, pattern: '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$' }
+        egress_bytes_limit:
+          type: integer
+          minimum: 1
+          maximum: 1125899906842624
+          description: 单文件下载上限
+        priority: { type: integer, minimum: 0, maximum: 1000 }
+    ImageSource:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        kind: { type: string, enum: [domestic, overseas, custom] }
+        state: { type: string, enum: [active, disabled] }
+        priority: { type: integer }
+        last_synced_at: { type: string, format: date-time, nullable: true }
+    RemoteImage:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string, example: ubuntu-24.04-lts }
+        version: { type: string }
+        arch: { type: string, enum: [x86_64, aarch64] }
+        format: { type: string, enum: [qcow2, raw, iso, vhd] }
+        size_bytes: { type: integer, nullable: true }
+        sha256: { type: string, nullable: true, pattern: '^[0-9a-f]{64}$' }
+    LocalImage:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        os_type: { type: string, enum: [linux, windows] }
+        pull_state:
+          type: string
+          enum: [pending, downloading, verifying, converting, injecting, available, failed, retired]
+        size_bytes: { type: integer, nullable: true }
+        error_code: { type: string, nullable: true }
+        updated_at: { type: string, format: date-time }
+    NodeMetrics:
+      type: object
+      properties:
+        node_id: { $ref: '#/components/schemas/UUID' }
+        hostname: { type: string }
+        state: { type: string, enum: [joining, online, draining, offline, quarantined] }
+        schedulable: { type: boolean }
+        physical:
+          type: object
+          properties:
+            vcpus: { type: integer }
+            memory_mib: { type: integer }
+            disk_gib: { type: integer }
+            nic_kbps: { type: integer }
+        overcommit:
+          type: object
+          properties:
+            cpu: { type: number }
+            memory: { type: number }
+            disk: { type: number }
+            bandwidth: { type: number }
+        allocated:
+          type: object
+          properties:
+            vcpus: { type: integer }
+            memory_mib: { type: integer }
+            disk_gib: { type: integer }
+            min_kbps: { type: integer }
+        utilization:
+          type: object
+          description: allocated / (physical × ratio)
+          properties:
+            cpu: { type: number }
+            memory: { type: number }
+            disk: { type: number }
+            bandwidth: { type: number }
+        last_seen_at: { type: string, format: date-time }
+        stale: { type: boolean, description: 心跳超过 90s }
+    TrafficProduct:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        name: { type: string }
+        bytes: { type: string, description: 十进制字符串 }
+        price_minor: { type: integer }
+        currency: { type: string, pattern: '^[A-Z]{3}$' }
+        validity_seconds: { type: integer }
+    TrafficPackage:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        order_id: { $ref: '#/components/schemas/UUID' }
+        product_id: { $ref: '#/components/schemas/UUID' }
+        quantity: { type: integer }
+        total_bytes: { type: string }
+        remaining_bytes: { type: string }
+        amount_minor: { type: integer }
+        currency: { type: string }
+        expires_at: { type: string, format: date-time }
+    TaskListItem:
+      type: object
+      properties:
+        id: { $ref: '#/components/schemas/UUID' }
+        kind: { type: string }
+        state: { type: string, enum: [pending, running, succeeded, failed, unknown, cancelled] }
+        progress: { type: integer, minimum: 0, maximum: 100 }
+        error_code: { type: string, nullable: true }
+        vm_id: { $ref: '#/components/schemas/UUID', nullable: true }
+        volume_id: { $ref: '#/components/schemas/UUID', nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    TaskView:
+      allOf:
+        - $ref: '#/components/schemas/TaskListItem'
+        - type: object
+          properties:
+            result:
+              type: object
+              description: safe_result（仅声明式元数据，无凭证/本地路径）
+              nullable: true
     BandwidthMetrics:
       type: object
-      additionalProperties: false
-      required: [collected_at, stale, samples]
+      required: [collected_at, samples, stale]
       properties:
-        collected_at: {type: string, format: date-time}
-        stale: {type: boolean}
+        collected_at: { type: string, format: date-time }
+        stale: { type: boolean, description: 采集时间超过 30s }
         samples:
           type: array
-          minItems: 1
           maxItems: 720
           items:
             type: object
-            additionalProperties: false
             required: [at, ingress_kbps, egress_kbps, egress_bytes]
             properties:
-              at: {type: string, format: date-time}
-              ingress_kbps: {type: number, minimum: 0}
-              egress_kbps: {type: number, minimum: 0}
-              egress_bytes: {$ref: '#/components/schemas/UnsignedDecimal'}
-    ResourceTotals:
-      type: object
-      required: [vcpus, memory_mib, disk_gib, min_kbps]
-      properties:
-        vms: {$ref: '#/components/schemas/UnsignedDecimal'}
-        vcpus: {$ref: '#/components/schemas/UnsignedDecimal'}
-        memory_mib: {$ref: '#/components/schemas/UnsignedDecimal'}
-        disk_gib: {$ref: '#/components/schemas/UnsignedDecimal'}
-        min_kbps: {$ref: '#/components/schemas/UnsignedDecimal'}
-    NodeMetrics:
-      type: object
-      required: [collected_at, stale, physical, reserved, cpu_usage_percent, memory_used_bytes, disk_used_bytes]
-      properties:
-        collected_at: {type: string, format: date-time}
-        stale: {type: boolean}
-        physical: {$ref: '#/components/schemas/ResourceTotals'}
-        reserved: {$ref: '#/components/schemas/ResourceTotals'}
-        cpu_usage_percent: {type: number, minimum: 0, maximum: 100}
-        memory_used_bytes: {$ref: '#/components/schemas/UnsignedDecimal'}
-        disk_used_bytes: {$ref: '#/components/schemas/UnsignedDecimal'}
-    QuotaSnapshot:
-      type: object
-      required: [collected_at, stale, limits, reserved]
-      properties:
-        collected_at: {type: string, format: date-time}
-        stale: {type: boolean}
-        limits: {$ref: '#/components/schemas/ResourceTotals'}
-        reserved: {$ref: '#/components/schemas/ResourceTotals'}
-    Dashboard:
-      type: object
-      required: [collected_at, stale, vm_counts, quotas, remaining_traffic_bytes, pending_tasks]
-      properties:
-        collected_at: {type: string, format: date-time}
-        stale: {type: boolean}
-        vm_counts:
-          type: object
-          additionalProperties: {type: integer, minimum: 0}
-        quotas: {$ref: '#/components/schemas/QuotaSnapshot'}
-        remaining_traffic_bytes: {$ref: '#/components/schemas/UnsignedDecimal'}
-        pending_tasks: {type: integer, minimum: 0}
-    TrafficPackage:
-      type: object
-      required: [id, order_id, total_bytes, remaining_bytes, purchased_at, expires_at]
-      properties:
-        id: {$ref: '#/components/schemas/UUID'}
-        order_id: {$ref: '#/components/schemas/UUID'}
-        total_bytes: {$ref: '#/components/schemas/UnsignedDecimal'}
-        remaining_bytes: {$ref: '#/components/schemas/UnsignedDecimal'}
-        purchased_at: {type: string, format: date-time}
-        expires_at: {type: string, format: date-time}
-    PortForwardingInput:
-      type: object
-      additionalProperties: false
-      required: [public_ip_id, protocol, external_port, internal_port]
-      properties:
-        public_ip_id: {$ref: '#/components/schemas/UUID'}
-        protocol: {type: string, enum: [tcp, udp]}
-        external_port: {type: integer, minimum: 1, maximum: 65535}
-        internal_port: {type: integer, minimum: 1, maximum: 65535}
-    SecurityRule:
-      type: object
-      additionalProperties: false
-      required: [direction, ethertype, protocol, remote_cidr]
-      properties:
-        direction: {type: string, enum: [ingress, egress]}
-        ethertype: {type: integer, enum: [4, 6]}
-        protocol: {type: string, enum: [any, tcp, udp, icmp, icmpv6]}
-        remote_cidr: {type: string, maxLength: 43}
-        port_from: {type: integer, minimum: 1, maximum: 65535}
-        port_to: {type: integer, minimum: 1, maximum: 65535}
-        icmp_type: {type: integer, minimum: 0, maximum: 255}
-        icmp_code: {type: integer, minimum: 0, maximum: 255}
-      description: |
-        Validate CIDR with netip; family must match ethertype.
-        TCP/UDP require both ports, port_from <= port_to, no ICMP fields.
-        Other protocols forbid ports; only ICMP protocols allow ICMP fields.
-        ICMP is IPv4, ICMPv6 is IPv6. All rules are allow; default deny.
-    Task:
-      type: object
-      additionalProperties: false
-      required: [id, state, kind, progress, safe_result]
-      properties:
-        id: {$ref: '#/components/schemas/UUID'}
-        state: {type: string, enum: [pending, running, succeeded, failed, unknown, cancelled]}
-        kind: {type: string}
-        progress: {type: integer, minimum: 0, maximum: 100}
-        error_code: {type: string, nullable: true}
-        safe_result:
-          type: object
-          description: Kind-specific allowlisted identifiers/status; never payloads or secrets.
-    AuditLog:
-      type: object
-      additionalProperties: false
-      required: [id, actor_id, request_id, action, resource_type, resource_id, outcome, created_at]
-      properties:
-        id: {$ref: '#/components/schemas/UUID'}
-        actor_id: {$ref: '#/components/schemas/UUID'}
-        request_id: {$ref: '#/components/schemas/UUID'}
-        action: {type: string}
-        resource_type: {type: string}
-        resource_id: {$ref: '#/components/schemas/UUID'}
-        outcome: {type: string, enum: [accepted, denied, failed, completed]}
-        created_at: {type: string, format: date-time}
+              at: { type: string, format: date-time }
+              ingress_kbps: { type: number, minimum: 0 }
+              egress_kbps: { type: number, minimum: 0 }
+              egress_bytes:
+                type: string
+                description: 十进制字符串（累计出向字节），防 JS 精度丢失
+                pattern: '^(0|[1-9][0-9]{0,19})$'
