@@ -107,6 +107,7 @@ func (a *API) Register(parent *gin.RouterGroup) {
 	v1.GET("/tasks/:id", a.GetTask)
 	v1.POST("/vms", a.CreateVM)
 	v1.GET("/vms", a.ListVMs)
+	v1.GET("/vms/:id/addresses", a.ListVMAddresses)
 	v1.POST("/vms/adopt", a.AdoptVMs)
 	v1.PUT("/vms/:id/bandwidth", a.SetVMBandwidth)
 	v1.GET("/vms/:id/bandwidth-metrics", a.GetVMBandwidthMetrics)

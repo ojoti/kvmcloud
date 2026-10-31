@@ -256,7 +256,9 @@ func creationSteps() []sqlStep {
 	steps := append(preflight(),
 		sqlStep{contains: "UPDATE kvmcloud_core.tenant_quotas", affected: 1},
 		sqlStep{query: true, contains: "FOR UPDATE SKIP LOCKED", rows: [][]driver.Value{{testNode.String()}}},
-		sqlStep{contains: "UPDATE kvmcloud_core.nodes", affected: 1})
+		sqlStep{contains: "UPDATE kvmcloud_core.nodes", affected: 1},
+		// 声明式 IPAM：读取网络 CIDR 与已用地址（脚本返回 NULL → 无 CIDR，跳过分配）
+		sqlStep{query: true, contains: "ipv4_cidr", rows: [][]driver.Value{{nil}}})
 	for _, relation := range []string{"vms", "vm_nics", "bandwidth_policies",
 		"resource_reservations", "volumes", "tasks", "outbox_events", "audit_logs"} {
 		steps = append(steps, sqlStep{contains: "INSERT INTO kvmcloud_core." + relation, affected: 1})
@@ -288,8 +290,8 @@ func TestCreateVMQuotaFailureRollsBack(t *testing.T) {
 }
 
 func TestCreateVMMetadataFailureRollsBackReservation(t *testing.T) {
-	steps := creationSteps()[:9]
-	steps[8].err = errors.New("private SQL failure test-secret")
+	steps := creationSteps()[:10] // 至 INSERT kvmcloud_core.vms（含新增的 IPAM 查询步）
+	steps[9].err = errors.New("private SQL failure test-secret")
 	a, script, _ := testAPI(t, steps, "vms:write")
 	response := requestAPI(a, http.MethodPost, "/api/v1/vms", vmBody(), "create-vm-test-003")
 	if response.Code != http.StatusServiceUnavailable || script.commits != 0 || script.aborts != 1 ||

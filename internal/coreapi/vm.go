@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"time"
 
@@ -279,6 +280,13 @@ func (a *API) CreateVM(c *gin.Context) {
 		return
 	}
 
+	// 声明式 IPAM：主 NIC 私网地址在开通事务内分配（产品内页无需手工修正）。
+	privateIPv4, err := allocatePrivateIPv4(ctx, tx, p.TenantID, request.NetworkID)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+
 	vmID, nicID, volumeID := uuid.New(), uuid.New(), uuid.New()
 	taskID, eventID, reservationID := uuid.New(), uuid.New(), uuid.New()
 	mac, err := randomMAC()
@@ -298,8 +306,9 @@ func (a *API) CreateVM(c *gin.Context) {
 				nullableText(imageID), imageSourceName, vmID.String(), request.NetworkID.String(),
 				request.VCPUs, request.MemoryMiB, request.RootDiskGiB, "creating"),
 		query.Insert("kvmcloud_core.vm_nics").Columns(
-			"id", "tenant_id", "vm_id", "network_id", "mac").
-			Values(nicID.String(), p.TenantID.String(), vmID.String(), request.NetworkID.String(), mac),
+			"id", "tenant_id", "vm_id", "network_id", "mac", "private_ipv4").
+			Values(nicID.String(), p.TenantID.String(), vmID.String(), request.NetworkID.String(), mac,
+				nullableText(privateIPv4)),
 		query.Insert("kvmcloud_core.bandwidth_policies").Columns(
 			"id", "tenant_id", "nic_id", "min_kbps", "max_kbps", "shared_pool_id", "priority").
 			Values(uuid.NewString(), p.TenantID.String(), nicID.String(),
@@ -367,6 +376,65 @@ func (a *API) CreateVM(c *gin.Context) {
 	}
 	c.Header("Location", location)
 	c.Data(http.StatusAccepted, "application/json", response)
+}
+
+// allocatePrivateIPv4 从网络 CIDR 内声明式分配首个未占用地址（.10 起，.1 惯例
+// 留作网关，.250+ 预留）。网络未配置 CIDR 时返回空串（NIC 无地址，addresses
+// 端点相应为空，建机走 DHCP）。并发分配由 vm_nics_ipv4 唯一索引兜底：冲突方
+// 收到 23505 → resource_conflict，客户端用原幂等键重试。
+// 骨架边界：仅按末字节顺序分配（/24 内 240 地址）；更大池与跨字节进位后续版本。
+func allocatePrivateIPv4(ctx context.Context, tx *sql.Tx, tenantID, networkID uuid.UUID) (string, error) {
+	var cidr sql.NullString
+	err := row(ctx, tx, query.Select("ipv4_cidr::text").From("kvmcloud_core.networks").
+		Where(sq.Eq{"id": networkID.String(), "tenant_id": tenantID.String()}), &cidr)
+	if err != nil {
+		return "", err
+	}
+	if !cidr.Valid || cidr.String == "" {
+		return "", nil
+	}
+	prefix, err := netip.ParsePrefix(cidr.String)
+	if err != nil || !prefix.Addr().Is4() || prefix.Addr().Zone() != "" {
+		return "", fmt.Errorf("network cidr invalid: %q", cidr.String)
+	}
+	usedSQL, usedArgs, err := query.Select("private_ipv4::text").
+		From("kvmcloud_core.vm_nics").
+		Where(sq.Eq{"network_id": networkID.String()}).
+		Where("private_ipv4 IS NOT NULL").ToSql()
+	if err != nil {
+		return "", err
+	}
+	rows, err := tx.QueryContext(ctx, usedSQL, usedArgs...)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	used := make(map[string]bool, 64)
+	for rows.Next() {
+		var ip string
+		if err = rows.Scan(&ip); err != nil {
+			return "", err
+		}
+		used[ip] = true
+	}
+	if err = rows.Err(); err != nil {
+		return "", err
+	}
+	o4 := prefix.Masked().Addr().As4()
+	maxHost := 250 - 10 // .10 .. .249
+	if bits := prefix.Bits(); bits > 24 {
+		maxHost = (1 << (32 - bits)) - 6
+		if maxHost < 1 {
+			return "", nil
+		}
+	}
+	for i := 10; i <= 10+maxHost; i++ {
+		candidate := netip.AddrFrom4([4]byte{o4[0], o4[1], o4[2], o4[3] + byte(i)}).String()
+		if !used[candidate] {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("network %s address pool exhausted", networkID)
 }
 
 // claimIdempotency 先 INSERT 占位（ON CONFLICT DO NOTHING）；命中已有键时锁定

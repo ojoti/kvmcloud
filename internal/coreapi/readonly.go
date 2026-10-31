@@ -18,23 +18,118 @@ import (
 
 const readLimit = 200
 
-// ListVMs GET /api/v1/vms?state=&limit=：新架构（kvmcloud_core）VM 列表。
+// ListVMs GET /api/v1/vms?state=&limit=：新架构（kvmcloud_core）VM 列表（含主 NIC 私网 IP）。
 func (a *API) ListVMs(c *gin.Context) {
 	p, ok := principal(c, "vms:read", true)
 	if !ok {
 		return
 	}
-	b := query.Select("id", "name", "state", "vcpus", "memory_mib", "root_disk_gib",
-		"node_id", "image_source_name", "created_at").
-		From("kvmcloud_core.vms").
-		Where(sq.Eq{"tenant_id": p.TenantID.String()}).
-		Where(sq.NotEq{"state": "deleted"}).
-		OrderBy("created_at DESC, id DESC").Limit(readLimit)
+	b := query.Select("v.id", "v.name", "v.state", "v.vcpus", "v.memory_mib", "v.root_disk_gib",
+		"v.node_id", "v.image_source_name", "v.created_at", "n.private_ipv4::text AS private_ipv4").
+		From("kvmcloud_core.vms v").
+		LeftJoin("kvmcloud_core.vm_nics n ON n.vm_id = v.id AND n.primary_nic").
+		Where(sq.Eq{"v.tenant_id": p.TenantID.String()}).
+		Where(sq.NotEq{"v.state": "deleted"}).
+		OrderBy("v.created_at DESC, v.id DESC").Limit(readLimit)
 	if s := c.Query("state"); s != "" {
-		b = b.Where(sq.Eq{"state": s})
+		b = b.Where(sq.Eq{"v.state": s})
 	}
 	rowsJSONList(c, a, p, b, []string{"id", "name", "state", "vcpus", "memory_mib",
-		"root_disk_gib", "node_id", "image_source_name", "created_at"})
+		"root_disk_gib", "node_id", "image_source_name", "created_at", "private_ipv4"})
+}
+
+// ListVMAddresses GET /api/v1/vms/{id}/addresses：开通后 IP 视图。
+// private = 主/副 NIC 的私网地址（声明式 IPAM 分配）；
+// public = 经公网 IP + 端口转发的可达视角（NAT 模块数据聚合）。
+func (a *API) ListVMAddresses(c *gin.Context) {
+	p, ok := principal(c, "vms:read", true)
+	if !ok {
+		return
+	}
+	vmID, ok := parseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	defer cancel()
+	tx, err := beginTenant(ctx, a.DB, p.TenantID)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	defer tx.Rollback()
+	nicSQL, nicArgs, err := query.Select("n.id", "n.mac::text", "n.private_ipv4::text").
+		From("kvmcloud_core.vm_nics n").
+		Where(sq.Eq{"n.vm_id": vmID, "n.tenant_id": p.TenantID.String()}).
+		OrderBy("n.primary_nic DESC", "n.id").ToSql()
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	nicRows, err := tx.QueryContext(ctx, nicSQL, nicArgs...)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	defer nicRows.Close()
+	type nicAddress struct {
+		NICID       string `json:"nic_id"`
+		MAC         string `json:"mac"`
+		PrivateIPv4 string `json:"private_ipv4,omitempty"`
+	}
+	private := []nicAddress{}
+	for nicRows.Next() {
+		var n nicAddress
+		var ipv4 sql.NullString
+		if err = nicRows.Scan(&n.NICID, &n.MAC, &ipv4); err != nil {
+			databaseError(c, err)
+			return
+		}
+		n.PrivateIPv4 = ipv4.String
+		private = append(private, n)
+	}
+	if err = nicRows.Err(); err != nil {
+		databaseError(c, err)
+		return
+	}
+	pubSQL, pubArgs, err := query.Select("p.address::text", "pf.protocol",
+		"pf.external_port", "pf.internal_port", "pf.state").
+		From("kvmcloud_core.port_forwardings pf").
+		Join("kvmcloud_core.public_ips p ON p.id = pf.public_ip_id").
+		Join("kvmcloud_core.vm_nics n ON n.id = pf.nic_id").
+		Where(sq.Eq{"n.vm_id": vmID, "pf.tenant_id": p.TenantID.String()}).
+		Where(sq.NotEq{"pf.state": "deleted"}).
+		OrderBy("p.address", "pf.external_port").ToSql()
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	pubRows, err := tx.QueryContext(ctx, pubSQL, pubArgs...)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	defer pubRows.Close()
+	public := []map[string]any{}
+	for pubRows.Next() {
+		var address, protocol, state string
+		var external, internal int
+		if err = pubRows.Scan(&address, &protocol, &external, &internal, &state); err != nil {
+			databaseError(c, err)
+			return
+		}
+		public = append(public, map[string]any{"address": address, "protocol": protocol,
+			"external_port": external, "internal_port": internal, "state": state})
+	}
+	if err = pubRows.Err(); err != nil {
+		databaseError(c, err)
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		databaseError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"vm_id": vmID, "private": private, "public": public})
 }
 
 // ListVMPortForwardings GET /api/v1/vms/{id}/port-forwardings

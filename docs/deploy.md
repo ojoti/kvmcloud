@@ -205,7 +205,10 @@ curl -X PUT http://127.0.0.1:8080/api/v1/nodes/<node-id>/ratios \
 `internal/coredb/003_images.sql` 中的"预置段"。
 
 已知边界：VM 带宽指标图依赖 Agent 指标上报管道（本版本接口与图表就绪、数据为空态）；
-端口转发的公网 IP 需运维在 `public_ips` 登记；钱包充值接口待后续版本（购买前需余额）。
+端口转发的公网 IP 需运维在 `public_ips` 登记；钱包充值接口待后续版本（购买前需余额）；
+IP 获取已闭环——开通事务内声明式 IPAM 分配私网地址（默认网络 192.168.124.0/24，
+`GET /vms/{id}/addresses` 聚合私网与公网转发视角），与 guest 内 DHCP 实际分配的
+对齐校正通道（virsh domifaddr 回报）为后续版本。
 
 ---
 

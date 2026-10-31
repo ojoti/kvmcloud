@@ -172,6 +172,44 @@ paths:
               schema: { $ref: '#/components/schemas/Accepted' }
         '204': { description: 已在回收站/终态（幂等重删） }
         default: { $ref: '#/components/responses/Error' }
+  /vms/{id}/addresses:
+    get:
+      tags: [VMs]
+      operationId: listVMAddresses
+      summary: 开通后 IP 视图（私网 + 公网转发视角聚合）
+      description: |
+        private：NIC 的声明式 IPAM 地址（开通事务内分配，无需手工修正）；
+        public：经公网 IP + 端口转发（NAT 模块）的可达视角。
+      parameters:
+        - $ref: '#/components/parameters/VMID'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vm_id: { $ref: '#/components/schemas/UUID' }
+                  private:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        nic_id: { $ref: '#/components/schemas/UUID' }
+                        mac: { type: string }
+                        private_ipv4: { type: string }
+                  public:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        address: { type: string }
+                        protocol: { type: string, enum: [tcp, udp] }
+                        external_port: { type: integer }
+                        internal_port: { type: integer }
+                        state: { type: string }
+        default: { $ref: '#/components/responses/Error' }
   # ============================================================ Bandwidth
   /vms/{id}/bandwidth:
     put:
@@ -930,6 +968,10 @@ components:
         root_disk_gib: { type: integer }
         node_id: { $ref: '#/components/schemas/UUID' }
         image_source_name: { type: string, nullable: true }
+        private_ipv4:
+          type: string
+          nullable: true
+          description: 主 NIC 私网地址（声明式 IPAM；网络未配置 CIDR 时为 null）
         created_at: { type: string, format: date-time }
     PortForwardingRequest:
       type: object

@@ -104,8 +104,9 @@ func seed(ctx context.Context, db *sql.DB) error {
 		"INSERT INTO kvmcloud_core.nodes (id, cluster_id, hostname, state, schedulable, agent_spki_sha256, physical_vcpus, physical_memory_mib, physical_disk_gib, physical_nic_kbps) VALUES (" +
 			q(ControlNodeID) + ", " + q(ControlClusterID) + ", 'control-plane', 'online', false, " +
 			"decode(repeat('0', 64), 'hex'), 1, 1024, 10, 1000) ON CONFLICT (id) DO NOTHING",
-		"INSERT INTO kvmcloud_core.networks (id, tenant_id, cluster_id, name) VALUES (" +
-			q(DefaultNetworkID) + ", " + q(PlatformTenantID) + ", " + q(ControlClusterID) + ", 'default') ON CONFLICT DO NOTHING",
+		// 默认网络：与 libvirt virbr0 缺省网段一致，供声明式 IPAM 分配私网地址。
+		"INSERT INTO kvmcloud_core.networks (id, tenant_id, cluster_id, name, ipv4_cidr) VALUES (" +
+			q(DefaultNetworkID) + ", " + q(PlatformTenantID) + ", " + q(ControlClusterID) + ", 'default', '192.168.124.0/24') ON CONFLICT DO NOTHING",
 	}
 	for _, s := range statements {
 		if _, err = tx.ExecContext(ctx, s); err != nil {

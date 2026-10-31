@@ -56,12 +56,13 @@
   <h2>实例列表</h2>
   <table v-if="vms.length">
     <thead><tr>
-      <th>名称</th><th>规格</th><th>节点</th><th>镜像</th><th>状态</th><th>创建时间</th><th>操作</th>
+      <th>名称</th><th>规格</th><th>IP</th><th>节点</th><th>镜像</th><th>状态</th><th>创建时间</th><th>操作</th>
     </tr></thead>
     <tbody>
       <tr v-for="v in vms" :key="v.id">
         <td>{{ v.name }} <span class="mono muted">{{ short(v.id) }}</span></td>
         <td class="mono">{{ v.vcpus }}c / {{ (v.memory_mib / 1024).toFixed(0) }}G / {{ v.root_disk_gib }}G</td>
+        <td class="mono">{{ v.private_ipv4 || '—' }}</td>
         <td class="mono muted">{{ short(v.node_id) }}</td>
         <td class="mono muted">{{ v.image_source_name || '—' }}</td>
         <td><span class="tag" :class="stateClass(v.state)">{{ v.state }}</span></td>
