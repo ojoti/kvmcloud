@@ -52,6 +52,12 @@ fetch "$RAW/install.sh"          "$ROOT/install.sh"
 fetch "$RAW/install-overseas.sh" "$ROOT/install-overseas.sh"
 for f in kvmcloud-control_linux_amd64.tar.gz kvmcloud-control_linux_arm64.tar.gz \
          kvmcloud-agent_linux_amd64.tar.gz kvmcloud-agent_linux_arm64.tar.gz; do
+    # 离线优先：/tmp 预传包（SFTP/内网拷贝）直接使用
+    if [[ -s "/tmp/kc-pkg-$f" ]]; then
+        mv "/tmp/kc-pkg-$f" "$ROOT/dist/$V/$f"
+        info "使用预传包 $f"
+        continue
+    fi
     info "拉取 $f"
     fetch "${API}/releases/${V}/attach_files?filename=${f}" "$ROOT/dist/$V/$f" \
         || fetch "https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/download/${V}/${f}" "$ROOT/dist/$V/$f" \
