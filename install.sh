@@ -34,7 +34,7 @@ die()   { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 # ---------------- 默认值 ----------------
 ROLE="menu"
 VERSION="${KC_VERSION:-v0.3.0}"
-KC_MIRROR="${KC_MIRROR:-auto}"           # auto | gitee | github
+KC_MIRROR="${KC_MIRROR:-auto}"           # auto | gitee | github | cdn
 SWAP_MIRRORS=true
 CONTROL_ADDR=""; JOIN_TOKEN=""; NODE_NAME="$(hostname 2>/dev/null || echo node)"; NO_DEPS=false
 CPU_RATIO="4"; MEM_RATIO="1.5"; DISK_RATIO="2"; BW_RATIO="1"
@@ -59,7 +59,7 @@ usage() {
   --control-addr ADDR   主控 gRPC 地址（agent 必填）
   --token TOKEN         节点注册令牌（agent 必填；主控上 cat /etc/cloud/join-token）
   --node-name NAME      节点名（默认 $(hostname)）
-  --mirror SRC          下载通道：gitee | github（默认 auto 探测）
+  --mirror SRC          下载通道：gitee | github | cdn（默认 auto 探测；海外入口 install-overseas.sh 默认 cdn）
   --version VER         发行版本（默认 v0.3.0）
   --no-deps             路过系统依赖安装
   --no-mirror-swap      不替换国内镜像源
@@ -92,7 +92,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "版本号非法: $VERSION"
-case "$KC_MIRROR" in auto|gitee|github) ;; *) die "mirror 只支持 auto|gitee|github" ;; esac
+case "$KC_MIRROR" in auto|gitee|github|cdn) ;; *) die "mirror 只支持 auto|gitee|github|cdn" ;; esac
 [[ "$(id -u)" -eq 0 ]] || die "请以 root 运行：curl -fsSL <url> -o /tmp/kvmcloud-install.sh && sudo bash /tmp/kvmcloud-install.sh ${ROLE}"
 
 # ---------------- 基础探测 ----------------
@@ -111,13 +111,13 @@ fetch() { # $1=url $2=dest（仅 https，由调用方保证主机白名单）
     fi
 }
 
-# 下载通道：gitee（国内快）优先探测，不通回退 github；固定 https 主机白名单。
+# 下载通道：gitee（国内快）/ github / cdn（海外自建分发站）；auto 优先探测 gitee，不通回退 github。
 detect_channel() {
     [[ "$KC_MIRROR" != "auto" ]] && { echo "$KC_MIRROR"; return; }
     if http_probe "https://gitee.com"; then echo "gitee"; else echo "github"; fi
 }
 CHANNEL=$(detect_channel)
-case "$CHANNEL" in gitee|github) ;; *) CHANNEL="gitee" ;; esac
+case "$CHANNEL" in gitee|github|cdn) ;; *) CHANNEL="gitee" ;; esac
 
 detect_pkg() {
     if command -v apt-get >/dev/null; then echo "apt";
@@ -268,6 +268,7 @@ provision_database() {
 release_asset_url() { # $1=name $2=channel → 固定 https 主机 + 已校验版本号
     case "$2" in
         github) echo "https://github.com/yuntianojo/kvmcloud/releases/download/${VERSION}/kvmcloud-${1}_linux_${ARCH}.tar.gz" ;;
+        cdn)    echo "https://cdn.kvm.mianyun.cloud/dist/${VERSION}/kvmcloud-${1}_linux_${ARCH}.tar.gz" ;;
         *)      echo "https://gitee.com/yuntianojo/kvmcloud/releases/download/${VERSION}/kvmcloud-${1}_linux_${ARCH}.tar.gz" ;;
     esac
 }
@@ -277,6 +278,7 @@ verify_checksum() { # $1=tarball路径 $2=通道 → 0=校验通过或无清单
     local url
     case "$2" in
         github) url="https://github.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
+        cdn)    url="https://cdn.kvm.mianyun.cloud/dist/${VERSION}/checksums.txt" ;;
         *)      url="https://gitee.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
     esac
     fetch "$url" "$sums" || { warn "checksums.txt 不可用，跳过校验（建议使用带清单的发行版）"; return 0; }

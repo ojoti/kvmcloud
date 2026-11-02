@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# ============================================================================
+# kvmcloud 海外一键安装入口（海外 CDN 分发站）
+#
+# 两步式（下载安装器 → sha256 校验 → 执行，与主安装器同一安全约束）：
+#   curl -fsSL https://cdn.kvm.mianyun.cloud/install-overseas.sh -o /tmp/kc-os.sh \
+#     && sudo bash /tmp/kc-os.sh all-in-one
+#
+# 行为:
+#   1) 从 CDN 站点下载 install.sh（主安装器，与仓库 main 同源）
+#   2) 对照 dist/<版本>/checksums.txt 校验安装器 sha256（安装器被计入清单）
+#   3) exec 执行，默认 --mirror cdn（二进制走本站 dist/），可用 --mirror 覆盖
+#
+# 安全约束: 仅 https 白名单主机；校验失败即拒绝执行（fail closed）。
+# ============================================================================
+set -euo pipefail
+
+RED=$'\e[31m'; GREEN=$'\e[32m'; NC=$'\e[0m'
+die()  { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
+info() { echo "${GREEN}[INFO]${NC} $*"; }
+
+BASE="${KC_CDN_BASE:-https://cdn.kvm.mianyun.cloud}"
+VERSION="${KC_VERSION:-v0.3.0}"
+[[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "版本号非法: $VERSION"
+
+command -v curl >/dev/null || command -v wget >/dev/null || die "需要 curl 或 wget"
+command -v sha256sum >/dev/null || die "需要 sha256sum"
+
+TMP="$(mktemp /tmp/kvmcloud-install.XXXXXX.sh)"
+SUMS="$(mktemp /tmp/kvmcloud-sums.XXXXXX.txt)"
+trap 'rm -f "$TMP" "$SUMS"' EXIT
+
+fetch() { # $1=url $2=dest（仅 https 白名单主机，本文件固定 BASE）
+    if command -v curl >/dev/null; then
+        curl -fsSL --proto '=https' --retry 3 --connect-timeout 10 -o "$2" "$1"
+    else
+        wget -q -T 20 -t 3 -O "$2" "$1"
+    fi
+}
+
+info "下载安装器 ${BASE}/install.sh（${VERSION}）"
+fetch "${BASE}/install.sh" "$TMP" || die "安装器下载失败（检查站点可用性）"
+fetch "${BASE}/dist/${VERSION}/checksums.txt" "$SUMS" || die "校验清单下载失败"
+
+expected="$(grep -E '[[:space:]]install\.sh$' "$SUMS" | awk '{print $1}' | head -1)"
+[[ -n "$expected" ]] || die "checksums.txt 缺少 install.sh 条目（站点清单过期）"
+actual="$(sha256sum "$TMP" | awk '{print $1}')"
+[[ "$actual" == "$expected" ]] || die "安装器 sha256 校验失败（站点内容与清单不一致）"
+info "安装器 sha256 校验通过"
+
+# --mirror cdn 放在用户参数前：用户显式传 --mirror 时后者生效（覆盖）
+exec bash "$TMP" --mirror cdn "$@"
