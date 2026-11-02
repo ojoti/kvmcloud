@@ -95,8 +95,8 @@ for p in install.sh install-overseas.sh; do
     code=$(curl -s -o /dev/null -w '%{http_code}' -m 8 --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/$p")
     [[ "$code" == 200 ]] || { log "ERROR: https /$p → $code"; fail=1; }
 done
-http_code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1/install.sh")
-[[ "$http_code" == 301 || "$http_code" == 200 ]] || { log "ERROR: http /install.sh → $http_code"; fail=1; }
+http_code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Host: $DOMAIN" "http://127.0.0.1/install.sh")
+[[ "$http_code" == 301 ]] || { log "ERROR: http /install.sh → $http_code"; fail=1; }
 for d in "$ROOT"/dist/v*; do
     v="$(basename "$d")"
     for p in "dist/$v/checksums.txt" "dist/$v/kvmcloud-agent_linux_amd64.tar.gz" "dist/$v/kvmcloud-control_linux_amd64.tar.gz"; do
