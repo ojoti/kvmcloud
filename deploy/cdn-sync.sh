@@ -88,17 +88,20 @@ mv "$ROOT/checksums.tmp" "$ROOT/checksums.txt"
 chmod 0644 "$ROOT/checksums.txt" "$ROOT"/dist/v*/checksums.txt
 
 # ---- 自检 ----
+# 80 端口在 TLS 启用后是 301 跳转；业务自检一律走 https（--resolve 钉到本机回环）
 fail=0
 systemctl is-active nginx >/dev/null || { log "ERROR: nginx down"; fail=1; }
 for p in install.sh install-overseas.sh; do
-    code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1/$p")
-    [[ "$code" == 200 ]] || { log "ERROR: /$p → $code"; fail=1; }
+    code=$(curl -s -o /dev/null -w '%{http_code}' -m 8 --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/$p")
+    [[ "$code" == 200 ]] || { log "ERROR: https /$p → $code"; fail=1; }
 done
+http_code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1/install.sh")
+[[ "$http_code" == 301 || "$http_code" == 200 ]] || { log "ERROR: http /install.sh → $http_code"; fail=1; }
 for d in "$ROOT"/dist/v*; do
     v="$(basename "$d")"
     for p in "dist/$v/checksums.txt" "dist/$v/kvmcloud-agent_linux_amd64.tar.gz" "dist/$v/kvmcloud-control_linux_amd64.tar.gz"; do
-        code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1/$p")
-        [[ "$code" == 200 ]] || { log "ERROR: /$p → $code"; fail=1; }
+        code=$(curl -s -o /dev/null -w '%{http_code}' -m 8 --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/$p")
+        [[ "$code" == 200 ]] || { log "ERROR: https /$p → $code"; fail=1; }
     done
 done
 [[ $fail -eq 0 ]] && log "=== sync OK ($cur) ===" || log "=== sync FAILED ==="
