@@ -55,7 +55,25 @@ sudo ./install.sh agent --control-addr 10.0.0.10:9443 --token <JOIN_TOKEN> --nod
 
 可选令牌策略（`/etc/cloud/control.env`）：`CONTROL_JOIN_TOKEN_TTL_HOURS=24`、`CONTROL_JOIN_TOKEN_SINGLE_USE=true`。
 
-### 2.3 卸载
+### 2.3 海外分发（CDN，德国节点）
+
+海外用户使用专用入口，二进制与安装器经 **https://cdn.kvm.mianyun.cloud**（德国分发节点）分发：
+
+```bash
+curl -fsSL https://cdn.kvm.mianyun.cloud/install-overseas.sh -o /tmp/kc-os.sh \
+  && sudo bash /tmp/kc-os.sh all-in-one      # 或 control / agent
+```
+
+- **两个安装入口**：国内用 `install.sh`（Gitee 通道），海外用 `install-overseas.sh`（自建 CDN 通道，
+  默认 `--mirror cdn`）；两者角色/参数完全一致，可用 `--mirror gitee|github|cdn` 互相覆盖。
+- **fail-closed 校验**：入口脚本下载主安装器后对照站点 `dist/<版本>/checksums.txt` 校验 sha256
+  （安装器自身也在清单内），不一致即拒绝执行。
+- **自动更新**：分发站内置 `kvmcloud-cdn-sync.timer`（每小时）——自动跟踪 Gitee 最新 release
+  同步发行包（只升不降，失败回滚）、即时同步 main 分支安装器修复、重算全站清单并自检
+  （磁盘水位 / nginx / 回环下载逐文件 200）。
+- **TLS**：Let's Encrypt 自动签发与续期（certbot --nginx）。
+
+### 2.4 卸载
 
 ```bash
 sudo ./install.sh uninstall all    # 或 control / agent；数据库保留，需手动 drop

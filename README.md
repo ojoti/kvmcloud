@@ -48,6 +48,13 @@ curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kvm
   && sudo bash /tmp/kvmcloud-install.sh all-in-one      # 或 control / agent --control-addr IP:9443 --token TOKEN
 ```
 
+海外用户走自建德国 CDN 分发（默认 `--mirror cdn`，二进制与安装器均从 CDN 分发并 sha256 校验）：
+
+```bash
+curl -fsSL https://cdn.kvm.mianyun.cloud/install-overseas.sh -o /tmp/kc-os.sh \
+  && sudo bash /tmp/kc-os.sh all-in-one
+```
+
 经典方式：
 
 ```bash
