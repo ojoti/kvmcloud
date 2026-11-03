@@ -1,0 +1,4 @@
+# Shell 脚本必须 LF：远端 bash 不容忍 CRLF（分发站/安装器场景）
+*.sh text eol=lf
+*.py text eol=lf
+install-overseas.sh text eol=lf
