@@ -138,10 +138,18 @@ else
     # RHEL 系无 sites-enabled：用 conf.d 单文件
     SITES_DIR="/etc/nginx/conf.d"; ENABLED=""
 fi
+# default_server 冲突检测：已有任意其它 server 块声明 default_server 时不重复声明
+if grep -qs "listen[^;]*default_server" /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf 2>/dev/null \
+    && ! grep -qs "kvmcloud.conf" <(grep -l "listen[^;]*default_server" /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf 2>/dev/null); then
+    DEFAULT_OPT=""
+    warn "已有其它 default_server 站点：kvmcloud 以 server_name 匹配，IP 直访会到旧站点"
+else
+    DEFAULT_OPT="default_server"
+fi
 cat > "${SITES_DIR}/kvmcloud.conf" <<CONF
 server {
-    listen 80 default_server;
-    server_name _;
+    listen 80 ${DEFAULT_OPT};
+    server_name _ kvmcloud.local;
     root ${WEB_ROOT};
     index index.html;
     access_log /var/log/nginx/kvmcloud.access.log;
@@ -160,6 +168,7 @@ server {
 }
 CONF
 if [[ -n "$ENABLED" ]]; then
+    # 仅移除发行版默认示例站（Debian default）；用户自建站点不动
     rm -f "$ENABLED/default"
     ln -sf "${SITES_DIR}/kvmcloud.conf" "$ENABLED/kvmcloud.conf"
 fi
