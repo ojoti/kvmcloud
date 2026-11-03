@@ -274,7 +274,10 @@ release_asset_url() { # $1=name $2=channel → 固定 https 主机 + 已校验�
 }
 
 verify_checksum() { # $1=tarball路径 $2=通道 → 0=校验通过或无清单
+    local tarball="$1"
     local sums="/tmp/kvmcloud-checksums-${VERSION}.txt"
+    local fname
+    fname="$(basename "$tarball")"    # 归档名 kvmcloud-<name>_linux_<arch>.tar.gz
     local url
     case "$2" in
         github) url="https://github.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
@@ -283,11 +286,11 @@ verify_checksum() { # $1=tarball路径 $2=通道 → 0=校验通过或无清单
     esac
     fetch "$url" "$sums" || { warn "checksums.txt 不可用，跳过校验（建议使用带清单的发行版）"; return 0; }
     local expected
-    expected="$(grep "kvmcloud-${1}_linux_${ARCH}.tar.gz" "$sums" | awk '{print $1}' | head -1)"
+    expected="$(grep -E "[[:space:]]${fname}\$" "$sums" | awk '{print $1}' | head -1)"
     [[ -n "$expected" ]] || { warn "checksums.txt 无该文件条目，跳过校验"; return 0; }
     local actual
-    actual="$(sha256sum "$1" | awk '{print $1}')"
-    [[ "$actual" == "$expected" ]] || die "二进制 sha256 校验失败：${1}"
+    actual="$(sha256sum "$tarball" | awk '{print $1}')"
+    [[ "$actual" == "$expected" ]] || die "二进制 sha256 校验失败：${fname}"
     info "sha256 校验通过"
 }
 
@@ -305,7 +308,7 @@ fetch_binary() {
     for ch in "$CHANNEL" "$other"; do
         info "下载 kvmcloud-${name}（${ch}）"
         if fetch "$(release_asset_url "$name" "$ch")" "$tmp" \
-            && verify_checksum "$name" "$ch" \
+            && verify_checksum "$tmp" "$ch" \
             && tar -xzf "$tmp" -C /usr/local/bin/; then
             chmod 0755 "/usr/local/bin/kvmcloud-${name}"
             return 0
