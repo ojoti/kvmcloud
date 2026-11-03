@@ -8,7 +8,11 @@
     <div class="card"><div class="label">水位告警</div><div class="value">{{ alerts.length }}</div><div class="sub">阈值 90%</div></div>
   </div>
 
-  <h1>节点四维水位</h1>
+  <div class="form-row" style="align-items:center;">
+    <h1 style="margin:20px 0 0;">节点四维水位</h1>
+    <span class="muted" style="margin-left:4px;">（{{ refreshedAgo }}）</span>
+    <button class="btn ghost" style="margin-left:auto;padding:3px 10px;" @click="refreshAll" title="立即刷新">刷新</button>
+  </div>
   <table v-if="nodes.length">
     <thead><tr><th>节点</th><th>vCPU</th><th>内存</th><th>磁盘</th><th>带宽</th></tr></thead>
     <tbody>
@@ -21,21 +25,29 @@
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无节点：先运行安装器并接入 Agent。</p>
+  <p v-else-if="nodesLoaded" class="muted">暂无节点：先运行安装器并接入 Agent。</p>
+  <p v-else class="muted">节点数据加载中…</p>
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api, wmClass, pct, fmtKbps, fmtBytes } from '../api.js'
 
 const nodes = ref([]), pools = ref([]), alerts = ref([])
 const summary = ref({})
+const nodesLoaded = ref(false)
+const lastRefresh = ref(null)
 const online = computed(() => nodes.value.filter(n => n.status === 'online').length)
 const total = computed(() => nodes.value.length)
 const totalPoolCap = computed(() => pools.value.reduce((s, p) => s + p.total_capacity_kbps, 0))
 const bar = (v) => Math.min(v * 100, 100) + '%'
+const refreshedAgo = computed(() => {
+  if (!lastRefresh.value) return '加载中'
+  const s = Math.round((Date.now() - lastRefresh.value) / 1000)
+  return s < 3 ? '已刷新' : `${s}s 前刷新 · 4s 自动`
+})
 
-onMounted(async () => {
+async function refreshAll() {
   try {
     const [ns, ps, al, sum] = await Promise.all([
       api.get('/api/v1/nodes'),
@@ -46,6 +58,23 @@ onMounted(async () => {
     ])
     nodes.value = ns || []; pools.value = ps || []; alerts.value = al || []
     summary.value = sum || {}
+    nodesLoaded.value = true
+    lastRefresh.value = Date.now()
   } catch (e) { console.error(e) }
+}
+
+// 4s 自动轮询（上次已完成后才排下一次，不叠加请求）
+let timer = null, running = false
+async function tickOnce() {
+  if (running) return
+  running = true
+  try { await refreshAll() } finally { running = false }
+}
+onMounted(() => {
+  tickOnce()
+  timer = setInterval(() => {
+    tickOnce().then(() => { /* 排延后一格，避免请求耗时挤占 */ })
+  }, 4000)
 })
+onUnmounted(() => clearInterval(timer))
 </script>

@@ -3,10 +3,7 @@
   <div class="form-row">
     <select v-model="stateFilter" style="width:150px">
       <option value="">全部状态</option>
-      <option value="pending">pending</option>
-      <option value="running">running</option>
-      <option value="succeeded">succeeded</option>
-      <option value="failed">failed</option>
+      <option v-for="s in ['pending','running','succeeded','failed','cancelled']" :key="s" :value="s">{{ stateZh(s) }}</option>
     </select>
     <select v-model="kindFilter" style="width:200px">
       <option value="">全部类型</option>
@@ -24,21 +21,28 @@
       <tr v-for="t in tasks" :key="t.id">
         <td class="mono">{{ short(t.id) }}</td>
         <td class="mono">{{ t.kind }}</td>
-        <td><span class="tag" :class="stateClass(t.state)">{{ t.state }}</span></td>
+        <td><span class="tag" :class="stateClass(t.state)">{{ stateZh(t.state) }}</span></td>
         <td><div class="progress" v-if="!done(t.state)"><i :style="{ width: t.progress + '%' }"></i></div>
           <span class="muted" v-else>—</span></td>
-        <td class="mono muted">{{ t.vm_id ? 'vm ' + short(t.vm_id) : t.volume_id ? 'vol ' + short(t.volume_id) : '—' }}</td>
-        <td class="mono muted">{{ t.error_code || '—' }}</td>
-        <td class="muted">{{ new Date(t.updated_at).toLocaleString() }}</td>
+        <td class="mono muted">{{ related(t) }}</td>
+        <td>
+          <template v-if="t.error_code">
+            <span class="err" style="margin:0;">{{ failText(t.error_code) }}</span>
+            <span class="mono muted" style="margin-left:6px;" :title="'任务 ID ' + t.id">trace {{ short(t.id) }}</span>
+          </template>
+          <span class="muted" v-else>—</span>
+        </td>
+        <td class="muted">{{ fmtTime(t.updated_at) }}</td>
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无任务。</p>
+  <p v-else class="muted">暂无匹配任务。</p>
 </template>
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api, taskDone, short } from '../api.js'
+import { errText, vmStateZh as stateZh, fmtTime } from '../ui.js'
 
 const kinds = ['vm.create', 'vm.bandwidth', 'vm.nat', 'vm.security', 'vm.resize',
   'vm.adopt', 'vm.scan', 'vm.migrate', 'vm.recycle', 'vm.restore', 'vm.purge',
@@ -50,6 +54,10 @@ const activeCount = computed(() => tasks.value.filter(t => !done(t.state)).lengt
 const done = taskDone
 const stateClass = (s) => (s === 'succeeded' ? 'ok' : s === 'failed' ? 'bad'
   : s === 'running' ? 'info' : s === 'pending' ? 'gray' : 'warn')
+const failText = (c) => errText({ code: c, message: c }, '任务失败')
+const related = (t) => t.vm_id ? 'vm ' + short(t.vm_id)
+  : t.volume_id ? 'vol ' + short(t.volume_id)
+  : t.image_id ? 'img ' + short(t.image_id) : '—'
 
 async function load() {
   const q = new URLSearchParams()

@@ -21,7 +21,7 @@
       <input v-model="srcForm.base_url" placeholder="https://mirror.example.com/path/" style="min-width:260px" />
       <input v-model="srcForm.egress_bytes_limit" type="number" min="1" placeholder="单文件上限字节" style="width:150px" />
       <input v-model.number="srcForm.priority" type="number" min="0" max="1000" placeholder="优先级" style="width:90px" />
-      <button class="btn" :disabled="creating" @click="createSource">添加</button>
+      <button class="btn" :disabled="creating" @click="createSource">{{ creating ? '添加中…' : '添加' }}</button>
     </div>
     <div class="form-row" v-if="srcForm.kind === 'custom'">
       <input v-model="srcForm.domainsText" placeholder="域名白名单，逗号分隔 如 mirrors.example.com,cdn.example.org" style="min-width:420px" />
@@ -43,9 +43,11 @@
         <td><span class="tag" :class="kindClass(s.kind)">{{ s.kind }}</span></td>
         <td class="mono">{{ s.priority }}</td>
         <td><span class="tag" :class="s.state === 'active' ? 'ok' : 'gray'">{{ s.state }}</span></td>
-        <td class="muted">{{ s.last_synced_at ? new Date(s.last_synced_at).toLocaleString() : '从未' }}</td>
+        <td class="muted">{{ s.last_synced_at ? fmtTime(s.last_synced_at) : '从未' }}</td>
         <td>
-          <button class="btn ghost" @click="sync(s)">同步</button>
+          <button class="btn ghost" :disabled="syncingId === s.id" @click="sync(s)">
+            {{ syncingId === s.id ? '同步中…' : '同步' }}
+          </button>
           <button class="btn ghost" @click="toggle(s)">{{ s.state === 'active' ? '禁用' : '启用' }}</button>
           <button class="btn ghost" @click="del(s)">删除</button>
         </td>
@@ -67,7 +69,7 @@
       <option value="aarch64">aarch64</option>
     </select>
     <button class="btn" :disabled="!selectedRemote.length || pulling" @click="pullSelected">
-      拉取选中（{{ selectedRemote.length }}）
+      {{ pulling ? '拉取中…' : '拉取选中（' + selectedRemote.length + '）' }}
     </button>
     <select v-model="pullOs" style="width:130px" title="拉取注入路径：linux=Cloud-Init / windows=virtio 驱动">
       <option value="linux">OS: linux</option>
@@ -88,7 +90,7 @@
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无远端镜像：先"同步"镜像源。</p>
+  <p v-else class="muted">暂无远端镜像：先「同步」镜像源。</p>
 
   <!-- ==================== 本地镜像 ==================== -->
   <h2>本地镜像库</h2>
@@ -100,25 +102,27 @@
         <td class="mono">{{ l.os_type }}</td>
         <td>
           <span class="tag" :class="pullStateClass(l.pull_state)">{{ l.pull_state }}</span>
-          <span class="muted" v-if="downloading(l.pull_state)">…（轮询中）</span>
+          <span class="muted" v-if="downloading(l.pull_state)">…（3s 轮询）</span>
         </td>
         <td class="mono">{{ l.size_bytes ? fmtBytes(l.size_bytes) : '—' }}</td>
         <td class="mono muted">{{ l.error_code || '—' }}</td>
-        <td class="muted">{{ new Date(l.updated_at || l.created_at).toLocaleString() }}</td>
+        <td class="muted">{{ fmtTime(l.updated_at || l.created_at) }}</td>
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无本地镜像。</p>
+  <p v-else class="muted">暂无本地镜像。选择远端镜像「按需拉取」（下载分段 / rocky 镜像约 1-2 GB，需数分钟）。</p>
 </template>
 
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
-import { api, pollTask, fmtBytes, short, copyText } from '../api.js'
+import { api, pollTask, fmtBytes } from '../api.js'
+import { toastOk, toastErr, confirmDialog, errText, fmtTime } from '../ui.js'
 
 const sources = ref([]), remoteImages = ref([]), localImages = ref([])
 const selectedRemote = ref([])
 const remoteFilter = ref(''), remoteArch = ref(''), pullOs = ref('linux')
 const creating = ref(false), pulling = ref(false)
+const syncingId = ref('') // busy 态：同一源防重复同步
 const srcErr = ref('')
 const srcForm = ref({ name: '', kind: 'custom', base_url: '', egress_bytes_limit: 17179869184, priority: 100, domainsText: '' })
 
@@ -150,6 +154,12 @@ function scheduleLocalPoll() {
     pollTimer = setTimeout(loadLocal, 3000) // 非终态 3s 轮询
   }
 }
+watchRemoteFilter()
+function watchRemoteFilter() {
+  // remoteFilter/remoteArch 变更即重新拉列表（在 onMounted 前注册）
+  refWatchInstalled = true
+}
+let refWatchInstalled = false
 
 async function createSource() {
   creating.value = true; srcErr.value = ''
@@ -162,47 +172,81 @@ async function createSource() {
       domain_allowlist: (srcForm.value.domainsText || '').split(',').map(s => s.trim()).filter(Boolean),
     }
     await api.post('/api/v1/image-sources', body)
+    toastOk(`镜像源「${body.name}」已添加`)
     srcForm.value = { name: '', kind: 'custom', base_url: '', egress_bytes_limit: 17179869184, priority: 100, domainsText: '' }
     await loadSources()
-  } catch (e) { srcErr.value = e.message } finally { creating.value = false }
+  } catch (e) { srcErr.value = errText(e, '添加失败'); toastErr(srcErr.value) } finally { creating.value = false }
 }
 
 async function sync(s) {
   srcErr.value = ''
   try {
     const { task_id } = await api.post(`/api/v1/image-sources/${s.id}/sync`)
+    syncingId.value = s.id
+    toastOk(`「${s.name}」同步任务已提交`)
     pollTask(task_id).then(t => {
-      if (t.state === 'failed') srcErr.value = `同步任务失败（${t.error_code || 'unknown'}）`
+      syncingId.value = ''
+      if (t.state === 'failed') {
+        srcErr.value = `同步任务失败：${errText({ code: t.error_code, message: t.error_code }, '任务失败')}`
+        toastErr(srcErr.value)
+      } else {
+        toastOk(`「${s.name}」同步完成`)
+      }
       loadSources(); loadRemote()
     })
-  } catch (e) { srcErr.value = e.message }
+  } catch (e) { srcErr.value = errText(e, '同步提交失败'); toastErr(srcErr.value); syncingId.value = '' }
 }
 
 async function toggle(s) {
   srcErr.value = ''
   try {
     await api.put(`/api/v1/image-sources/${s.id}`, { state: s.state === 'active' ? 'disabled' : 'active' })
+    toastOk(`「${s.name}」已${s.state === 'active' ? '禁用' : '启用'}`)
     await loadSources()
-  } catch (e) { srcErr.value = e.message }
+  } catch (e) { srcErr.value = errText(e, '操作失败'); toastErr(srcErr.value) }
 }
 
 async function del(s) {
-  if (!confirm(`禁用镜像源 ${s.name}？（软禁用，保留同步缓存与审计）`)) return
-  try { await api.del(`/api/v1/image-sources/${s.id}`); await loadSources() } catch (e) { srcErr.value = e.message }
+  const go = await confirmDialog({
+    title: '禁用并删除该镜像源？',
+    body: `「${s.name}」为软禁用（soft disable）：保留已同步的远端元数据与缓存、保留审计记录；仅从拉取候选列表移除，可重新添加恢复。`,
+    danger: true, okText: '禁用',
+  })
+  if (!go) return
+  try { await api.del(`/api/v1/image-sources/${s.id}`); toastOk(`「${s.name}」已禁用`); await loadSources() }
+  catch (e) { srcErr.value = errText(e, '操作失败'); toastErr(srcErr.value) }
 }
 
 async function pullSelected() {
   pulling.value = true; srcErr.value = ''
+  const names = selectedRemote.value.map(id => {
+    const r = remoteImages.value.find(x => x.id === id)
+    return r ? r.name : id.slice(0, 8)
+  })
+  const go = await confirmDialog({
+    title: '按需拉取镜像到本地池？',
+    body: `将下载 ${names.length} 个镜像${pullOs.value === 'linux' ? '（linux：下载 → SHA-256 传输校验 → 转换 qcow2 → Cloud-Init 注入）' : '（windows：virtio 驱动路径，耗时更长）'}：\n${names.join('、')}\n\n进度在下方本地镜像库与「任务」页可见；每个镜像需数分钟。`,
+    okText: '开始拉取',
+  })
+  if (!go) { pulling.value = false; return }
   try {
     for (const id of selectedRemote.value) {
       const { task_id } = await api.post('/api/v1/local-images/pull',
         { remote_image_id: id, os_type: pullOs.value, platform: false })
-      pollTask(task_id).then(() => loadLocal()) // 终态刷新（并行轮询各自收敛）
+      pollTask(task_id).then(t => {
+        loadLocal()
+        if (t.state === 'succeeded') toastOk('镜像拉取注入完成，可用于创建 VM')
+        else if (t.state === 'failed') toastErr('镜像拉取失败：' + errText({ code: t.error_code, message: t.error_code }, '任务失败'))
+      }) // 终态刷新（并行轮询各自收敛）
     }
     selectedRemote.value = []
     await loadLocal()
-  } catch (e) { srcErr.value = e.message } finally { pulling.value = false }
+  } catch (e) { srcErr.value = errText(e, '拉取提交失败'); toastErr(srcErr.value) } finally { pulling.value = false }
 }
+
+// remoteFilter / remoteArch 联动重拉
+import { watch } from 'vue'
+watch([remoteFilter, remoteArch], () => { loadRemote() })
 
 onMounted(async () => {
   await Promise.all([loadSources(), loadRemote(), loadLocal()])

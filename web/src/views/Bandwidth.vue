@@ -22,13 +22,14 @@
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无策略：创建 VM 时带 min_kbps/shared_pool_id 自动生成。</p>
+  <p v-else-if="policiesLoaded" class="muted">暂无策略：创建 VM 时带 min_kbps/shared_pool_id 自动生成。</p>
+  <p v-else class="muted">策略数据加载中…</p>
 
   <div v-if="borrowing" class="card" style="margin-top:20px; max-width:480px;">
     <div class="label">借用请求 — {{ short(borrowing.id) }}（池余量不足时自动抢占低优先级）</div>
     <div class="form-row">
       <input v-model.number="borrowKbps" type="number" min="1" placeholder="请求 Kbps" />
-      <button class="btn" :disabled="busy" @click="doBorrow">提交</button>
+      <button class="btn" :disabled="busy" @click="doBorrow">{{ busy ? '提交中…' : '提交' }}</button>
     </div>
     <p class="err" v-if="error">{{ error }}</p>
   </div>
@@ -38,7 +39,7 @@
     <thead><tr><th>时间</th><th>策略</th><th>请求</th><th>授予</th><th>结果</th></tr></thead>
     <tbody>
       <tr v-for="e in events" :key="e.id">
-        <td class="muted">{{ new Date(e.created_at).toLocaleString() }}</td>
+        <td class="muted">{{ fmtTime(e.created_at) }}</td>
         <td class="mono">{{ short(e.policy_id) }}</td>
         <td class="mono">{{ fmtKbps(e.requested_kbps) }}</td>
         <td class="mono">{{ fmtKbps(e.granted_kbps) }}</td>
@@ -53,10 +54,11 @@
   <div class="form-row">
     <select v-model="metricVm" style="min-width:260px">
       <option value="">选择虚拟机</option>
-      <option v-for="v in vmOptions" :key="v.id" :value="v.id">{{ v.name }}（{{ v.state }}）</option>
+      <option v-for="v in vmOptions" :key="v.id" :value="v.id">{{ v.name }}（{{ stateZh(v.state) }}）</option>
     </select>
     <span class="tag warn" v-if="metrics && metrics.stale">数据延迟（stale）</span>
-    <span class="muted" v-if="metrics">采集于 {{ new Date(metrics.collected_at).toLocaleString() }}</span>
+    <span class="muted" v-if="metrics">采集于 {{ fmtTime(metrics.collected_at) }} · 10s 自动刷新</span>
+    <span class="muted" v-if="metricsVmName">实例：{{ metricsVmName }}</span>
   </div>
   <div v-if="metricVm && metrics && metrics.samples && metrics.samples.length" class="card" style="max-width:720px;">
     <svg class="sparkline" width="100%" height="140" viewBox="0 0 640 140" preserveAspectRatio="none">
@@ -79,18 +81,30 @@
 </template>
 
 <script setup>
-import { ref, watch, onMounted } from 'vue'
-import { api, fmtKbps } from '../api.js'
+import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
+import { api, fmtKbps, short } from '../api.js'
+import { toastErr, errText, vmStateZh as stateZh, fmtTime } from '../ui.js'
 
 const policies = ref([]), events = ref([])
+const policiesLoaded = ref(false)
 const borrowing = ref(null), borrowKbps = ref(0), busy = ref(false), error = ref('')
 const vmOptions = ref([]), metricVm = ref(''), metrics = ref(null)
 
-const short = (id) => (id || '').slice(0, 8)
+// 曲线自动刷新（10s；无指标时空转，不请求）
+let metricTimer = null
+const metricsVmName = computed(() => {
+  const v = vmOptions.value.find(x => x.id === metricVm.value)
+  return v ? v.name : ''
+})
 
 async function load() {
-  const [ps, es] = await Promise.all([api.get('/api/v1/policies'), api.get('/api/v1/events')])
-  policies.value = ps || []; events.value = es || []
+  try {
+    const [ps, es] = await Promise.all([api.get('/api/v1/policies'), api.get('/api/v1/events')])
+    policies.value = ps || []; events.value = es || []
+    policiesLoaded.value = true
+  } catch (e) {
+    toastErr('带宽策略加载失败：' + errText(e))
+  }
 }
 
 // ---- 带宽指标 ----
@@ -103,7 +117,7 @@ async function loadMetrics() {
     metrics.value = await api.get(`/api/v1/vms/${metricVm.value}/bandwidth-metrics`)
   } catch { metrics.value = null } // metrics_unavailable → 空态
 }
-watch(metricVm, loadMetrics)
+watch(metricVm, () => { loadMetrics() })
 function peak(key) {
   const s = (metrics.value && metrics.value.samples) || []
   return s.reduce((m, x) => Math.max(m, Number(x[key]) || 0), 0)
@@ -137,13 +151,20 @@ async function doBorrow() {
   try {
     await api.post(`/api/v1/policies/${borrowing.value.id}/borrow`, { requested_kbps: borrowKbps.value })
     borrowing.value = null
+    toastOk('借用请求已受理')
     await load()
   } catch (e) {
-    error.value = e.data && e.data.code === 'insufficient_bandwidth' ? `抢占后仍不足：${e.message}` : e.message
+    error.value = e.data && e.data.code === 'insufficient_bandwidth' ? `抢占后仍不足：${e.message}` : errText(e, '借用失败')
+    toastErr(error.value)
   } finally { busy.value = false }
 }
 async function release(p) {
-  try { await api.post(`/api/v1/policies/${p.id}/release`); await load() } catch (e) { error.value = e.message }
+  try { await api.post(`/api/v1/policies/${p.id}/release`); toastOk('已回收借用'); await load() }
+  catch (e) { error.value = errText(e, '回收失败'); toastErr(error.value) }
 }
-onMounted(() => { load(); loadVmOptions() })
+onMounted(() => {
+  load(); loadVmOptions()
+  metricTimer = setInterval(() => { if (metricVm.value) loadMetrics() }, 10000)
+})
+onUnmounted(() => clearInterval(metricTimer))
 </script>

@@ -14,15 +14,20 @@
       <tr v-for="n in nodes" :key="n.id">
         <td class="mono">{{ n.hostname }}</td>
         <td><span class="tag" :class="n.status === 'online' ? 'ok' : 'bad'">{{ n.status }}</span></td>
-        <td class="mono">{{ n.physical_vcpus }}c / {{ gb(n.physical_mem_mb) }}G / {{ n.physical_disk_gb }}G / {{ fmtKbps(n.physical_nic_bandwidth_kbps) }}</td>
-        <td class="mono">{{ n.allocated_vcpus }}c / {{ gb(n.allocated_mem_mb) }}G / {{ n.allocated_disk_gb }}G / {{ fmtKbps(n.allocated_min_kbps) }}</td>
+        <td class="mono">{{ n.physical_vcpus }}c / {{ mibToGib(n.physical_mem_mb) }}GiB / {{ n.physical_disk_gb }}GiB / {{ fmtKbps(n.physical_nic_bandwidth_kbps) }}</td>
+        <td class="mono">{{ n.allocated_vcpus }}c / {{ mibToGib(n.allocated_mem_mb) }}GiB / {{ n.allocated_disk_gb }}GiB / {{ fmtKbps(n.allocated_min_kbps) }}</td>
         <td class="mono">{{ n.cpu_overcommit_ratio }}/{{ n.mem_overcommit_ratio }}/{{ n.disk_overcommit_ratio }}/{{ n.bw_overcommit_ratio }}</td>
         <td><span class="mono">{{ pct(n.watermarks.cpu) }} · {{ pct(n.watermarks.mem) }} · {{ pct(n.watermarks.disk) }} · {{ pct(n.watermarks.bw) }}</span></td>
         <td><button class="btn ghost" @click="edit(n)">调优</button></td>
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">加载中或无节点。</p>
+  <p v-else-if="loadFailed" class="err">节点列表加载失败：控制面不可达或令牌失效，请检查后「刷新」。</p>
+  <p v-else-if="nodesLoaded" class="muted">尚未接入任何节点：点击「接入新节点」，把生成的安装命令在目标机上以 root 执行即可自动注册。</p>
+  <p v-else class="muted">节点数据加载中…</p>
+  <div class="form-row" v-if="nodes.length">
+    <button class="btn ghost" style="padding:3px 10px;" @click="load">刷新</button>
+  </div>
 
   <!-- ==================== 接入向导 ==================== -->
   <div v-if="enroll" class="card" style="margin-top:20px; max-width:760px;">
@@ -31,7 +36,7 @@
       <div class="form-row">
         <input v-model="enrollCluster" placeholder="集群 ID（uuid）" style="width:300px" />
         <input v-model="enrollSpki" placeholder="期望 Agent 证书 SPKI SHA-256（可选）" style="width:300px" />
-        <button class="btn" :disabled="enrolling || !enrollCluster" @click="generate">生成安装命令</button>
+        <button class="btn" :disabled="enrolling || !enrollCluster" @click="generate">{{ enrolling ? '生成中…' : '生成安装命令' }}</button>
         <button class="btn ghost" @click="enroll = false">关闭</button>
       </div>
       <p class="muted">集群 ID 见主控数据库 kvmcloud_core.clusters；单机部署可填控制面占位集群。</p>
@@ -64,7 +69,7 @@
       <input v-model.number="form.mem" type="number" step="0.1" min="1" placeholder="内存比" />
       <input v-model.number="form.disk" type="number" step="0.1" min="1" placeholder="磁盘比" />
       <input v-model.number="form.bw" type="number" step="0.1" min="1" placeholder="带宽比" />
-      <button class="btn" :disabled="saving" @click="save">保存</button>
+      <button class="btn" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
     </div>
     <p class="err" v-if="error">{{ error }}</p>
     <p class="muted">调整后立即影响新放置校验；已分配量不回溯。</p>
@@ -74,8 +79,10 @@
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
 import { api, pct, fmtKbps, copyText, secondsLeft, hhmmss } from '../api.js'
+import { toastOk, toastErr, errText, mibToGib } from '../ui.js'
 
 const nodes = ref([])
+const nodesLoaded = ref(false), loadFailed = ref(false)
 const editing = ref(null)
 const form = ref({ cpu: 4, mem: 1.5, disk: 2, bw: 1 })
 const saving = ref(false)
@@ -87,10 +94,15 @@ const enrollResult = ref(null)
 const left = ref(0), copied = ref(false)
 let enrollTimer = null
 
-const gb = (mb) => (mb / 1024).toFixed(0)
-
 async function load() {
-  nodes.value = await api.get('/api/v1/nodes') || []
+  loadFailed.value = false
+  try {
+    nodes.value = await api.get('/api/v1/nodes') || []
+    nodesLoaded.value = true
+  } catch (e) {
+    loadFailed.value = true
+    error.value = errText(e, '节点列表加载失败')
+  }
 }
 function edit(n) {
   editing.value = n
@@ -105,9 +117,13 @@ async function save() {
       disk_overcommit_ratio: form.value.disk,
       bw_overcommit_ratio: form.value.bw,
     })
+    toastOk(`${editing.value.hostname} 超开比已更新`)
     editing.value = null
     await load()
-  } catch (e) { error.value = e.message } finally { saving.value = false }
+  } catch (e) {
+    error.value = errText(e, '保存失败')
+    toastErr(error.value)
+  } finally { saving.value = false }
 }
 
 // ---- 接入向导 ----
@@ -126,7 +142,11 @@ async function generate() {
       left.value = secondsLeft(enrollResult.value.expires_at)
       if (left.value <= 0) clearInterval(enrollTimer)
     }, 1000)
-  } catch (e) { enrollErr.value = e.message } finally { enrolling.value = false }
+  } catch (e) {
+    enrollErr.value = errText(e, '生成失败')
+    enrollErr.value += e.message || ''
+    toastErr(enrollErr.value)
+  } finally { enrolling.value = false }
 }
 
 function regenerate() { generate() }
@@ -135,7 +155,11 @@ async function copyCmd() {
   try {
     await copyText(enrollResult.value.install_command)
     copied.value = true
-  } catch { enrollErr.value = '复制失败：请手动选择命令复制（浏览器剪贴板权限受限）' }
+    toastOk('安装命令已复制到剪贴板')
+  } catch {
+    enrollErr.value = '复制失败：请手动选择命令复制（浏览器剪贴板权限受限）'
+    toastErr(enrollErr.value)
+  }
 }
 
 onMounted(load)
