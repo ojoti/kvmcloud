@@ -82,7 +82,9 @@ fi
 for d in "$ROOT"/dist/v*; do
     [[ -d "$d" ]] || continue
     v="$(basename "$d")"
-    ( cd "$ROOT" && grep "dist/$v/" "$ROOT/checksums.tmp" ) > "$d/checksums.txt"
+    # 每版本清单 = 该版本发行包 + 站点根的 install.sh / install-overseas.sh
+    # install-overseas.sh fail-closed 校验要求清单里有以 install.sh 结尾的条目
+    ( cd "$ROOT" && grep -E "dist/$v/|[[:space:]]install(\.sh|-overseas\.sh)$" "$ROOT/checksums.tmp" ) > "$d/checksums.txt"
 done
 mv "$ROOT/checksums.tmp" "$ROOT/checksums.txt"
 chmod 0644 "$ROOT/checksums.txt" "$ROOT"/dist/v*/checksums.txt
