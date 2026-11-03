@@ -57,7 +57,8 @@ done
 
 [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "版本号非法: $VERSION"
 case "$KC_MIRROR" in cdn|gitee|github) ;; *) die "mirror 只支持 cdn|gitee|github" ;; esac
-[[ "$API_ADDR" =~ ^https?://[A-Za-z0-9.\[\]:-]+(:[0-9]+)?$ ]] || die "api-addr 非法: $API_ADDR"
+# 反代目标限制协议 + 主机字符集，杜绝 Location 头注入；path 不允许（后缀拼接语义）
+[[ "$API_ADDR" =~ ^https?://[A-Za-z0-9._-]+(\[[0-9A-Fa-f:]+\])?(:[0-9]+)?$ ]] || die "api-addr 非法: $API_ADDR（仅允许 http(s)://host[:port]，不带路径）"
 [[ "$(id -u)" -eq 0 ]] || die "请以 root 运行：sudo bash /tmp/kc-web.sh"
 
 command -v curl >/dev/null || command -v wget >/dev/null || die "需要 curl 或 wget"
@@ -83,7 +84,7 @@ verify_checksum() { # $1=文件路径 $2=文件名 → fail-closed
     local sums="/tmp/kvmcloud-web-checksums-${VERSION}.txt"
     fetch "$(asset_url checksums.txt)" "$sums" || die "checksums.txt 下载失败（fail-closed，不安装未校验的前端包）"
     local expected
-    expected="$(grep -E "[[:space:]]${2}\$" "$sums" | awk '{print $1}' | head -1)"
+    expected="$(grep -E "(/|[[:space:]])${2}\$" "$sums" | awk '{print $1}' | head -1)"
     [[ -n "$expected" ]] || die "checksums.txt 无 $2 条目（fail-closed）"
     local actual
     actual="$(sha256sum "$1" | awk '{print $1}')"

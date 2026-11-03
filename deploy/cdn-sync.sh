@@ -110,9 +110,9 @@ fi
 for d in "$ROOT"/dist/v*; do
     [[ -d "$d" ]] || continue
     v="$(basename "$d")"
-    # 每版本清单 = 该版本发行包（含 web-dist.tar.gz）+ 站点根的三个安装器
-    # install-overseas.sh fail-closed 校验要求清单里有以 install.sh 结尾的条目
-    ( cd "$ROOT" && grep -E "dist/$v/|[[:space:]]install(\.sh|-overseas\.sh|\.sh|-overseas\.sh)$|frontend-install\.sh$" "$ROOT/checksums.tmp" | grep -E "dist/$v/|[[:space:]](install\.sh|install-overseas\.sh|frontend-install\.sh)$" ) > "$d/checksums.txt"
+    # 每版本清单 = 该版本全部发行包（control/agent/web-dist）+ 站点根的三个安装器
+    # 注意 sha256sum 行以哈希开头，dist 路径在行中，不能用 ^ 锚定
+    ( cd "$ROOT" && grep -E "dist/$v/|[[:space:]](install\.sh|install-overseas\.sh|frontend-install\.sh)$" "$ROOT/checksums.tmp" ) > "$d/checksums.txt"
 done
 mv "$ROOT/checksums.tmp" "$ROOT/checksums.txt"
 chmod 0644 "$ROOT/checksums.txt" "$ROOT"/dist/v*/checksums.txt
