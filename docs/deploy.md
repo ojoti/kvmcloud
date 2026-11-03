@@ -175,8 +175,28 @@ curl -X PUT http://127.0.0.1:8080/api/v1/nodes/<node-id>/ratios \
 端口转发 / 流量包（购买+余量）/ 节点（接入向导：安装命令+复制+Token 倒计时）/ 带宽策略（+VM 指标图）/
 共享池 / 任务中心 / 审计日志（keyset 分页）/ 水位告警。
 
-前端部署不变：`cd web && npm run build`，nginx 静态托管 `web/dist` 并反代 `/api`；
-开发态 `npm run dev`（5173 代理 8080）。
+### 控制台安装（frontend-install.sh）
+
+前端用独立安装器（两步式：下载后执行；nginx 未装则自动装；包从发行通道下载并按
+`checksums.txt` 做 sha256 校验，**fail-closed**）：
+
+```bash
+curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh \
+  && sudo bash /tmp/kc-web.sh
+```
+
+- 落地 `/var/www/kvmcloud`，站点配置 `/etc/nginx/sites-available/kvmcloud.conf`
+  （静态托管 + `/api/` 反代 `--api-addr`，默认 `http://127.0.0.1:8080`；SPA 路由回退 index.html）；
+- 自动处理 `default_server` 冲突（已有其它 default 站点时改用 server_name 匹配并告警）、
+  Debian/RHEL 站点目录差异；只清理发行版示例站与历史遗留同名 vhost，用户自建站点不动；
+- 验活输出 index/SPA/API 状态码；API 为 502 时提示先装主控（all-in-one/control）；
+- 重新执行脚本即覆盖升级；断网环境可预先把 `web-dist.tar.gz` 放到目标机
+  `/tmp/kvmcloud-web-<版本>.tar.gz`，脚本优先使用本地包；
+- 下载通道：默认 CDN（`cdn.kvm.mianyun.cloud`），`--mirror gitee|github` 切换，
+  `--version` / `KC_VERSION` 指定版本（默认脚本内置的当前发行版）。
+
+开发态仍是 `npm run dev`（5173 代理 8080）；本地打包 `npm run build` +
+`tar -czf web-dist.tar.gz -C dist .`。
 
 ### 对接模块行为（计费/客户区）
 
@@ -262,7 +282,22 @@ KC_UPDATE_JITTER=30m       # 首检随机延迟（防全节点雷群）
 
 ---
 
-## 8. 卸载
+## 8. 发新版本清单（维护者）
+
+1. `make build && make test`；`cd web && npm ci && npm run build`
+   && `tar -czf web-dist.tar.gz -C dist .`；
+2. 打 tag（`vX.Y.Z` 严格格式，CDN sync 会校验）并提交推送；
+3. **Gitee Release 附件必须包含**：`kvmcloud-control_linux_amd64/arm64.tar.gz`、
+   `kvmcloud-agent_linux_amd64/arm64.tar.gz`、`web-dist.tar.gz`、各安装器
+   （`install.sh` / `install-overseas.sh` / `frontend-install.sh`）——
+   **缺 `web-dist.tar.gz` 时 CDN 对该版本不发布前端包**（日志 WARN，安装器会报
+   checksums 无条目）；
+4. 德国分发站 `kvmcloud-cdn-sync` 定时同步（Gitee 拉取 → 落地 dist/<tag>/ →
+   重算每版本 checksums → https 自检）；`web-dist.tar.gz` 不存在时其余资产照常同步。
+
+---
+
+## 9. 卸载
 
 ```bash
 sudo ./uninstall.sh agent    # 仅计算节点
@@ -272,7 +307,7 @@ sudo ./uninstall.sh all      # 全部
 
 ---
 
-## 9. 故障排查
+## 10. 故障排查
 
 | 现象 | 排查 |
 | --- | --- |
@@ -282,3 +317,6 @@ sudo ./uninstall.sh all      # 全部
 | 借用 409 | 抢占后仍不足（`denied`），查看 `/api/v1/events` |
 | 心跳断、节点 offline | 看门狗 90s 无心跳自动置 offline；恢复心跳自动回 online |
 | 自更新未生效 | 确认版本非 `dev`（本地构建不更新）；`journalctl -u cloud-control \| -u cloud-agent` 查 `auto update` 日志；Gitee 不可达时确认 `KC_UPDATE_CHANNEL` |
+| 前端安装器报 `checksums.txt 无 web-dist.tar.gz 条目` | 该版本 Release 缺 `web-dist.tar.gz` 附件（见 §8），补传后等 CDN sync；或 `--mirror gitee/github` 换通道 |
+| 页面 200 但 `/api/*` 502 | 主控未运行：`systemctl status cloud-control`，或用 `--api-addr` 指向正确主控 |
+| nginx -t 报 duplicate default server | 旧版安装器遗留双 vhost；新版已自动清理 `/etc/nginx/sites-enabled/kvmcloud`（无后缀），手工删一份即可 |

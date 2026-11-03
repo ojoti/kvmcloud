@@ -51,6 +51,16 @@ curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kvm
 curl -fsSL https://cdn.kvm.mianyun.cloud/install-overseas.sh -o /tmp/kc-os.sh && sudo bash /tmp/kc-os.sh all-in-one
 ```
 
+**控制台（Web 前端）**单独安装/升级（装好 nginx、fail-closed sha256 校验、`/api/` 反代主控 8080；装完页面 http://<IP>/ 即可登录）：
+
+```bash
+curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh \
+  && sudo bash /tmp/kc-web.sh
+# 控制面在其它机器时：sudo bash /tmp/kc-web.sh --api-addr http://<主控IP>:8080
+```
+
+控制面没装时会提示先跑主控安装；重新执行脚本即覆盖升级。
+
 **经典方式**：
 
 ```bash
@@ -75,6 +85,7 @@ make build     # bin/kvmcloud-control + bin/kvmcloud-agent
 make test      # 单元测试（调度/仲裁/水位/QoS 命令生成）
 make coverage  # 覆盖率
 cd web && npm ci && npm run build   # 控制台（Vue3 + Vite）
+# 发版时：tar -czf web-dist.tar.gz -C web/dist . ，随 release 附件上传（CDN 自动同步）
 ```
 
 控制台 13 个页面：仪表盘（水位总览 + 新架构聚合）/ 虚拟机（创建 + 变配/迁移/回收站 + 任务轮询）/ 镜像市场（源同步 + 远端多选拉取 + 本地状态轮询）/ 云盘快照 / 安全组 / 端口转发 / 流量包 / 节点（超开比调优 + Pull 式接入向导）/ 带宽策略（借用/抢占 + VM 指标图）/ 共享池 / 任务 / 审计 / 水位告警。
