@@ -134,15 +134,23 @@ info "写入 nginx 站点（反代控制面 ${API_ADDR}）"
 mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled 2>/dev/null || true
 if [[ -d /etc/nginx/sites-enabled ]]; then
     SITES_DIR="/etc/nginx/sites-available"; ENABLED="/etc/nginx/sites-enabled"
+    # 清掉本安装器历史版本可能的旧文件名（kvmcloud 无后缀），避免与 kvmcloud.conf 双份冲突
+    rm -f "$ENABLED/kvmcloud" "${SITES_DIR}/kvmcloud"
 else
     # RHEL 系无 sites-enabled：用 conf.d 单文件
     SITES_DIR="/etc/nginx/conf.d"; ENABLED=""
 fi
-# default_server 冲突检测：已有任意其它 server 块声明 default_server 时不重复声明
-if grep -qs "listen[^;]*default_server" /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf 2>/dev/null \
-    && ! grep -qs "kvmcloud.conf" <(grep -l "listen[^;]*default_server" /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf 2>/dev/null); then
+# default_server 冲突检测：排除自身 kvmcloud.conf 后，若已有其它 server 块声明则不重复声明
+OTHER_DEFAULT=0
+for f in "$ENABLED"/* "${SITES_DIR}"/*.conf; do
+    [[ -f "$f" ]] || continue
+    base="$(basename "$f")"
+    [[ "$base" == "kvmcloud.conf" ]] && continue
+    if grep -qs "listen[^;]*default_server" "$f"; then OTHER_DEFAULT=1; fi
+done
+if [[ $OTHER_DEFAULT -eq 1 ]]; then
     DEFAULT_OPT=""
-    warn "已有其它 default_server 站点：kvmcloud 以 server_name 匹配，IP 直访会到旧站点"
+    warn "已有其它 default_server 站点：kvmcloud 以 server_name 匹配"
 else
     DEFAULT_OPT="default_server"
 fi
