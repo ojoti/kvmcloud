@@ -54,8 +54,7 @@ curl -fsSL https://cdn.kvm.mianyun.cloud/install-overseas.sh -o /tmp/kc-os.sh &&
 **控制台（Web 前端）**单独安装/升级（装好 nginx、fail-closed sha256 校验、`/api/` 反代主控 8080；装完页面 http://<IP>/ 即可登录）：
 
 ```bash
-curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh \
-  && sudo bash /tmp/kc-web.sh
+curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh && sudo bash /tmp/kc-web.sh
 # 控制面在其它机器时：sudo bash /tmp/kc-web.sh --api-addr http://<主控IP>:8080
 ```
 
