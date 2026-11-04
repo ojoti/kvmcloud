@@ -1,0 +1,221 @@
+// 命令任务循环：Agent 周期拉取本节点命令（outbox 投递通道）→ 分发执行 → 回报结果。
+// 与建机循环共享 agentMu 串行锁：qemu-img/virsh 操作不得并发争用。
+// 回报无论成败都到达终态（失败任务确定性 failed，不留 pending 悬挂）。
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/kvm-cloud/platform/internal/agentlib"
+)
+
+// agentMu 串行化 qemu-img/virsh：建机循环与命令循环共用一把锁。
+var agentMu sync.Mutex
+
+// agentCommand 对应控制面 GET /api/v1/agent/commands/pending 的条目。
+type agentCommand struct {
+	EventID string          `json:"event_id"`
+	TaskID  string          `json:"task_id"`
+	VMID    string          `json:"vm_id"`
+	Kind    string          `json:"kind"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+type commandClient struct {
+	http     *http.Client
+	baseURL  string
+	nodeID   string
+	hostname string
+}
+
+// runCommandLoop 命令主循环（串行执行，间隔同建机轮询）。
+func runCommandLoop(ctx context.Context, log *slog.Logger, cc *commandClient,
+	prov *agentlib.Provisioner, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			commands, err := cc.fetchPending(ctx)
+			if err != nil {
+				log.Warn("fetch pending commands", "err", err)
+				continue
+			}
+			for _, cmd := range commands {
+				cc.handleCommand(ctx, log, prov, cmd)
+			}
+		}
+	}
+}
+
+func (cc *commandClient) fetchPending(ctx context.Context) ([]agentCommand, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		cc.baseURL+"/api/v1/agent/commands/pending?hostname="+url.QueryEscape(cc.hostname), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := cc.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))
+	}
+	var out struct {
+		Commands []agentCommand `json:"commands"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode pending commands: %w", err)
+	}
+	return out.Commands, nil
+}
+
+// reinstallPayload 控制面富化后的重装事件负载（vm.reinstall）。
+type reinstallPayload struct {
+	EventID     string `json:"event_id"`
+	TaskID      string `json:"task_id"`
+	VMID        string `json:"vm_id"`
+	ImageID     string `json:"image_id"`
+	ImageSource string `json:"image_source_name"`
+	RootDiskGIB int64  `json:"root_disk_gib"`
+	Image       *struct {
+		URL          string   `json:"url"`
+		PoolRef      string   `json:"pool_ref"`
+		SHA256       string   `json:"sha256"`
+		Format       string   `json:"format"`
+		SizeBytes    int64    `json:"size_bytes"`
+		SizeLimit    int64    `json:"size_limit"`
+		AllowDomains []string `json:"allow_domains"`
+		OSType       string   `json:"os_type"`
+	} `json:"image"`
+}
+
+// powerPayload 控制面电源事件负载（vm.power）。
+type powerPayload struct {
+	EventID string `json:"event_id"`
+	TaskID  string `json:"task_id"`
+	VMID    string `json:"vm_id"`
+	Action  string `json:"action"`
+	Hard    bool   `json:"hard"`
+}
+
+// handleCommand 分发执行单条命令并回报（成败都回报，含 unsupported_kind）。
+func (cc *commandClient) handleCommand(ctx context.Context, log *slog.Logger,
+	prov *agentlib.Provisioner, cmd agentCommand) {
+	ok, errMsg, vmState := cc.execute(ctx, log, prov, cmd)
+	cc.report(ctx, log, cmd, ok, errMsg, vmState)
+}
+
+// execute 按 kind 分发；返回 (ok, error, vmState)。
+func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
+	prov *agentlib.Provisioner, cmd agentCommand) (bool, string, string) {
+	switch cmd.Kind {
+	case "vm.reinstall":
+		var p reinstallPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "reinstall_payload_invalid", ""
+		}
+		vmID := p.VMID
+		if vmID == "" {
+			vmID = cmd.VMID
+		}
+		if vmID == "" {
+			return false, "reinstall_vm_missing", ""
+		}
+		src := agentlib.ReinstallImageSource{
+			SHA256:       p.Image.SHA256,
+			Format:       p.Image.Format,
+			SizeBytes:    p.Image.SizeBytes,
+			SizeLimit:    p.Image.SizeLimit,
+			AllowDomains: p.Image.AllowDomains,
+			OSType:       p.Image.OSType,
+		}
+		if p.Image != nil {
+			src.URL, src.PoolRef = p.Image.URL, p.Image.PoolRef
+		}
+		src.Ready = src.URL != "" || src.PoolRef != ""
+		agentMu.Lock()
+		defer agentMu.Unlock()
+		if err := prov.Reinstall(agentlib.ReinstallSpec{
+			VMID: vmID, Image: src, RootDiskGIB: p.RootDiskGIB,
+		}, &agentlib.ImagePipeline{
+			R:       agentlib.ExecRunner{},
+			DataDir: filepath.Join(prov.DataDir, "images"),
+		}); err != nil {
+			log.Warn("vm reinstall failed", "vm_id", vmID, "task_id", cmd.TaskID, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("vm reinstalled", "vm_id", vmID, "task_id", cmd.TaskID)
+		return true, "", "stopped"
+	case "vm.power":
+		var p powerPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "power_payload_invalid", ""
+		}
+		vmID := p.VMID
+		if vmID == "" {
+			vmID = cmd.VMID
+		}
+		agentMu.Lock()
+		defer agentMu.Unlock()
+		state, err := prov.PowerAction(vmID, p.Action, p.Hard)
+		if err != nil {
+			log.Warn("vm power failed", "vm_id", vmID, "action", p.Action, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("vm power applied", "vm_id", vmID, "action", p.Action, "state", state)
+		return true, "", state
+	default:
+		// 未支持的 kind（如 reset_password）：确定性失败，避免任务永久悬挂。
+		log.Warn("unsupported command kind", "kind", cmd.Kind, "task_id", cmd.TaskID)
+		return false, "unsupported_kind", ""
+	}
+}
+
+// report 回报执行结果；网络失败仅记日志（事件租约过期后控制面重投，执行器幂等）。
+func (cc *commandClient) report(ctx context.Context, log *slog.Logger,
+	cmd agentCommand, ok bool, errMsg, vmState string) {
+	payload, _ := json.Marshal(map[string]any{
+		"event_id": cmd.EventID,
+		"task_id":  cmd.TaskID,
+		"ok":       ok,
+		"error":    errMsg,
+		"vm_state": vmState,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		cc.baseURL+"/api/v1/agent/commands/report?hostname="+url.QueryEscape(cc.hostname),
+		bytes.NewReader(payload))
+	if err != nil {
+		log.Error("build command report request", "task_id", cmd.TaskID, "err", err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := cc.http.Do(req)
+	if err != nil {
+		log.Error("report command result", "task_id", cmd.TaskID, "err", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		log.Error("report command result rejected", "task_id", cmd.TaskID,
+			"status", resp.StatusCode, "body", string(b))
+	}
+}

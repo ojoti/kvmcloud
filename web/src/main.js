@@ -16,8 +16,12 @@ import Pools from './views/Pools.vue'
 import Alerts from './views/Alerts.vue'
 import './style.css'
 
+// 部署 base 运行时推导：安装器可能把控制台藏在随机后台路径（如 /u-1a2b3c4d/）下。
+// 取整页 URL 的目录部分作为路由 base（dev 态为 /，部署态自动带上前缀）；
+// API 调用始终用绝对 /api，不受前缀影响。
+const pageDir = window.location.pathname.replace(/[^/]*$/, '')
 const router = createRouter({
-  history: createWebHistory(),
+  history: createWebHistory(pageDir.endsWith('/') ? pageDir : pageDir + '/'),
   routes: [
     { path: '/', component: Dashboard },
     { path: '/nodes', component: Nodes },

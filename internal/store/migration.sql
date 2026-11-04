@@ -116,5 +116,8 @@ CREATE TABLE IF NOT EXISTS overcommit_alerts (
 
 CREATE INDEX IF NOT EXISTS idx_alerts_node ON overcommit_alerts(node_id, created_at DESC);
 
+-- v0.2.2: 节点位置标签（大概率国家/城市名，仪表盘地图定位；NULL=未设置）
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS region VARCHAR(64);
+
 -- v0.2.1: 建机任务回写与失败原因
 ALTER TABLE vms ADD COLUMN IF NOT EXISTS error TEXT NOT NULL DEFAULT '';

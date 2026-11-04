@@ -1,5 +1,8 @@
 <template>
   <h1>任务</h1>
+  <p class="muted" style="margin-bottom:10px;">
+    耗时的操作（如下载镜像、创建虚拟机）都在后台排队执行，这里能看到每一步的进度和失败原因，无需守着页面等。
+  </p>
   <div class="form-row">
     <select v-model="stateFilter" style="width:150px">
       <option value="">全部状态</option>
@@ -7,10 +10,10 @@
     </select>
     <select v-model="kindFilter" style="width:200px">
       <option value="">全部类型</option>
-      <option v-for="k in kinds" :key="k" :value="k">{{ k }}</option>
+      <option v-for="k in kinds" :key="k" :value="k">{{ kindZh(k) }}</option>
     </select>
     <button class="btn ghost" @click="load">刷新</button>
-    <span class="muted" v-if="activeCount">进行中 {{ activeCount }} 项（3s 自动轮询）</span>
+    <span class="muted" v-if="activeCount">进行中 {{ activeCount }} 项（每 3 秒自动刷新）</span>
   </div>
 
   <table v-if="tasks.length">
@@ -20,7 +23,7 @@
     <tbody>
       <tr v-for="t in tasks" :key="t.id">
         <td class="mono">{{ short(t.id) }}</td>
-        <td class="mono">{{ t.kind }}</td>
+        <td>{{ kindZh(t.kind) }}</td>
         <td><span class="tag" :class="stateClass(t.state)">{{ stateZh(t.state) }}</span></td>
         <td><div class="progress" v-if="!done(t.state)"><i :style="{ width: t.progress + '%' }"></i></div>
           <span class="muted" v-else>—</span></td>
@@ -28,7 +31,7 @@
         <td>
           <template v-if="t.error_code">
             <span class="err" style="margin:0;">{{ failText(t.error_code) }}</span>
-            <span class="mono muted" style="margin-left:6px;" :title="'任务 ID ' + t.id">trace {{ short(t.id) }}</span>
+            <span class="mono muted" style="margin-left:6px;" :title="'任务编号 ' + t.id">编号 {{ short(t.id) }}</span>
           </template>
           <span class="muted" v-else>—</span>
         </td>
@@ -36,13 +39,13 @@
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无匹配任务。</p>
+  <p v-else class="muted">暂无匹配任务。下载镜像、创建虚拟机等操作提交后，都会在这里出现。</p>
 </template>
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api, taskDone, short } from '../api.js'
-import { errText, vmStateZh as stateZh, fmtTime } from '../ui.js'
+import { errText, vmStateZh as stateZh, taskKindZh as kindZh, fmtTime } from '../ui.js'
 
 const kinds = ['vm.create', 'vm.bandwidth', 'vm.nat', 'vm.security', 'vm.resize',
   'vm.adopt', 'vm.scan', 'vm.migrate', 'vm.recycle', 'vm.restore', 'vm.purge',

@@ -3,47 +3,47 @@
 
   <!-- ==================== 创建 VM ==================== -->
   <div class="card" style="max-width:980px;">
-    <div class="label">创建 VM（四维超开事务：配额/池/节点原子校验扣减；异步任务交付）</div>
+    <div class="label">创建虚拟机（相当于在机房里瞬时装好一台服务器）</div>
     <div class="form-row">
       <input v-model="form.name" placeholder="名称 如 web-01" style="width:140px" />
-      <input v-model.number="form.vcpus" type="number" min="1" max="4096" placeholder="vCPU" style="width:80px" />
-      <input v-model.number="form.memory_mib" type="number" min="128" placeholder="内存 MiB" style="width:110px" />
-      <input v-model.number="form.root_disk_gib" type="number" min="1" placeholder="根盘 GiB" style="width:110px" />
-      <input v-model.number="form.bandwidth.min_kbps" type="number" min="0" placeholder="保障 Kbps" style="width:110px" />
-      <input v-model.number="form.bandwidth.max_kbps" type="number" min="1" placeholder="上限 Kbps" style="width:110px" />
-      <input v-model.number="form.bandwidth.priority" type="number" min="0" max="100" placeholder="优先级" style="width:90px" title=">50 需抢占优待授权" />
+      <input v-model.number="form.vcpus" type="number" min="1" max="4096" placeholder="vCPU 核数" style="width:80px" title="虚拟 CPU，普通网站 2 核够用" />
+      <input v-model.number="form.memory_mib" type="number" min="128" placeholder="内存（MiB）" style="width:110px" title="2048 MiB = 2 GB，Kbps 单位换算见带宽提示" />
+      <input v-model.number="form.root_disk_gib" type="number" min="1" placeholder="系统盘（GiB）" style="width:110px" />
+      <input v-model.number="form.bandwidth.min_kbps" type="number" min="0" placeholder="保障带宽 Kbps" style="width:110px" title="答应给它的最低网速，0 = 不保底" />
+      <input v-model.number="form.bandwidth.max_kbps" type="number" min="1" placeholder="上限 Kbps" style="width:110px" title="最多能跑多快。10000 Kbps = 10 Mbps ≈ 每秒 1.25 MB" />
+      <input v-model.number="form.bandwidth.priority" type="number" min="0" max="100" placeholder="优先级 0-100" style="width:90px" title="带宽紧张时谁先保；大于 50 需要平台授权" />
     </div>
     <div class="form-row">
       <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
         <input type="radio" value="local" v-model="imageMode" /> 本地已有镜像
       </label>
       <select v-model="form.image_id" :disabled="imageMode !== 'local'" style="min-width:260px">
-        <option value="">选择本地镜像（available）</option>
+        <option value="">选择本地镜像（已下载可用）</option>
         <option v-for="l in localImages" :key="l.id" :value="l.id">{{ l.name }}（{{ fmtBytes(l.size_bytes || 0) }}）</option>
       </select>
       <label style="font-size:13px;display:flex;align-items:center;gap:6px;">
-        <input type="radio" value="remote" v-model="imageMode" /> 远端按需拉取
+        <input type="radio" value="remote" v-model="imageMode" /> 从远端下载（按需）
       </label>
       <select v-model="form.image_source_name" :disabled="imageMode !== 'remote'" style="min-width:260px">
         <option value="">选择远端镜像</option>
         <option v-for="r in remoteImages" :key="r.id" :value="r.name">{{ r.name }}（{{ r.version }} · {{ r.arch }}）</option>
       </select>
       <select v-model="form.image_os_type" :disabled="imageMode !== 'remote'" style="width:120px">
-        <option value="linux">OS: linux</option>
-        <option value="windows">OS: windows</option>
+        <option value="linux">系统：Linux</option>
+        <option value="windows">系统：Windows</option>
       </select>
     </div>
     <div class="form-row">
       <input v-model="form.network_id" placeholder="网络 ID" style="width:300px"
         title="默认为安装器种子的平台网络" />
       <button class="btn" :disabled="creating" @click="create">{{ creating ? '创建中…' : '创建' }}</button>
-      <span class="muted">幂等键自动携带；重复提交安全。</span>
+      <span class="muted">重复点击不会创建多台，放心连点。</span>
     </div>
-    <div class="banner warn" v-if="imageMode === 'remote' && form.image_source_name"
-      style="margin:8px 0;padding:8px 12px;">
-      该镜像本地不存在时将<b>异步拉取</b>（下载 → SHA-256 校验 → 转换 → 注入），请求立即返回任务 ID，
-      虚拟机会在镜像就绪后自动创建。可在「镜像市场」或「任务」页跟踪进度。
-    </div>
+      <div class="banner warn" v-if="imageMode === 'remote' && form.image_source_name"
+        style="margin:8px 0;padding:8px 12px;">
+        该镜像本地还没有时会先<b>自动下载</b>（下载 → 校验 → 转换 → 注入），需要几分钟；创建请求先返回任务编号，
+        虚拟机会在镜像就绪后自动开装。可在「镜像市场」或「任务」页看进度。
+      </div>
     <p class="err" v-if="err">{{ err }}</p>
     <div v-if="activeTask" style="margin-top:8px;">
       <div class="label">任务 {{ short(activeTask.id) }} · {{ activeTask.kind }} · {{ stateZh(activeTask.state) }}</div>
@@ -73,7 +73,7 @@
     <tbody>
       <tr v-for="v in paged" :key="v.id">
         <td>{{ v.name }} <span class="mono muted">{{ short(v.id) }}</span></td>
-        <td class="mono">{{ v.vcpus }}c / {{ mibToGib(v.memory_mib) }}GiB / {{ v.root_disk_gib }}GiB</td>
+        <td class="mono">{{ v.vcpus }}核 / {{ mibToGib(v.memory_mib) }}GB / {{ v.root_disk_gib }}GB</td>
         <td class="mono">{{ v.private_ipv4 || '—' }}</td>
         <td class="mono muted">{{ short(v.node_id) }}</td>
         <td class="mono muted">{{ v.image_source_name || '—' }}</td>
@@ -100,8 +100,8 @@
       </tr>
     </tbody>
   </table>
-  <p v-else-if="loadFailed" class="err">列表加载失败，请检查控制面可达后点击「刷新」重试。</p>
-  <p v-else class="muted">暂无匹配实例。上方表单创建（202 异步交付）。</p>
+  <p v-else-if="loadFailed" class="err">列表加载失败，请检查控制台可达后点击「刷新」重试。</p>
+  <p v-else class="muted">暂无匹配实例。用上方表单创建，创建是后台进行的，可在下方进度条和「任务」页跟踪。</p>
   <div class="pager" v-if="filtered.length > PAGE">
     <button class="btn ghost" :disabled="page === 0" @click="page--">上一页</button>
     <span class="muted">第 {{ page + 1 }} / {{ Math.ceil(filtered.length / PAGE) }} 页</span>
@@ -113,29 +113,37 @@
     <div class="label">{{ opTitle }} — {{ op.vm.name }}</div>
 
     <div class="form-row" v-if="op.kind === 'resize'">
-      <input v-model.number="op.form.vcpus" type="number" min="1" placeholder="vCPU" style="width:90px" />
-      <input v-model.number="op.form.memory_mib" type="number" min="128" placeholder="内存 MiB" style="width:120px" />
-      <input v-model.number="op.form.root_disk_gib" type="number" min="1" placeholder="根盘 GiB（只增不减）" style="width:150px" />
-      <span class="muted">已回填当前规格；只改需要变的那一项即可。</span>
+      <input v-model.number="op.form.vcpus" type="number" min="1" placeholder="vCPU 核数" style="width:90px" />
+      <input v-model.number="op.form.memory_mib" type="number" min="128" placeholder="内存（MiB）" style="width:120px" />
+      <input v-model.number="op.form.root_disk_gib" type="number" min="1" placeholder="系统盘（GiB，只能扩不能缩）" style="width:170px" />
+      <span class="muted">已填入当前规格，只改想调的那一项即可。</span>
     </div>
 
     <div class="form-row" v-if="op.kind === 'migrate'">
-      <input v-model="op.form.target_node_id" placeholder="目标节点 ID（留空自动调度）" style="width:300px" />
+      <input v-model="op.form.target_node_id" placeholder="目标节点 ID（留空自动挑一台空闲的）" style="width:300px" />
     </div>
 
     <div class="form-row" v-if="op.kind === 'bandwidth'">
       <input v-model.number="op.form.min_kbps" type="number" min="0" placeholder="保障 Kbps" style="width:120px" />
       <input v-model.number="op.form.max_kbps" type="number" min="1" placeholder="上限 Kbps" style="width:120px" />
       <input v-model.number="op.form.priority" type="number" min="0" max="100" placeholder="优先级" style="width:100px" />
-      <span class="muted">已回填当前带宽。</span>
+      <span class="muted">已填入当前带宽，只改想调的那一项。</span>
     </div>
 
     <div class="form-row" v-if="op.kind === 'reinstall'">
-      <select v-model="op.form.image_id" style="min-width:280px">
-        <option value="">选择本地镜像（available）</option>
-        <option v-for="l in localImages" :key="l.id" :value="l.id">{{ l.name }}</option>
-      </select>
-      <span class="warn-text">重装保留 IP 与账本；系统盘将被新镜像<b>完全覆盖</b>（数据不可恢复）。</span>
+      <template v-if="op.vm.state === 'stopped'">
+        <select v-model="op.form.image_source_name" style="min-width:280px">
+          <option value="">选择本地镜像（已下载可用）</option>
+          <option v-for="l in localImages" :key="l.id" :value="l.name">{{ l.name }}</option>
+        </select>
+        <span class="warn-text">重装保留 IP 和套餐额度；系统盘将被新镜像<b>完全覆盖</b>（数据不可恢复）。</span>
+        <span class="muted" v-if="!localImages.length">暂无可用本地镜像：请先到「镜像市场」下载。</span>
+      </template>
+      <template v-else>
+        <span class="warn-text">重装仅允许在「已停止」状态下进行。</span>
+        <button class="btn ghost" :disabled="busy" @click="power(op.vm, 'stop')">先关机</button>
+        <span class="muted">关机完成后（列表状态变为「已停止」）再回到这里提交重装。</span>
+      </template>
     </div>
 
     <div class="form-row">
@@ -144,13 +152,13 @@
     </div>
     <p class="err" v-if="opErr">{{ opErr }}</p>
     <div v-if="opTask" style="margin-top:6px;">
-      <div class="label">任务 {{ short(opTask.id) }} · {{ opTask.kind }} · {{ stateZh(opTask.state) }}</div>
+      <div class="label">任务 {{ short(opTask.id) }} · {{ taskKindZh(opTask.kind) }} · {{ stateZh(opTask.state) }}</div>
       <div class="progress" style="max-width:380px;"><i :style="{ width: (opTask.progress || 5) + '%' }"></i></div>
       <p class="err" v-if="opTask.state === 'failed'">失败：{{ failText(opTask.error_code) }}<span class="mono" style="margin-left:8px;">{{ short(opTask.id) }}</span></p>
     </div>
-    <p class="muted" v-if="op.kind === 'resize'">变配由 Agent 热插拔执行；根盘缩不支持。失败自动回退账本。</p>
-    <p class="muted" v-if="op.kind === 'migrate'">迁移为状态机任务；源节点账本即时释放，失败自动回滚。</p>
-    <p class="muted" v-if="op.kind === 'reinstall'">重装任务仅在 stopped 态可提交。</p>
+    <p class="muted" v-if="op.kind === 'resize'">变配由后台自动完成（尽量不停机）；系统盘不支持缩容，计划失败会自动恢复原配置。</p>
+    <p class="muted" v-if="op.kind === 'migrate'">迁移期间虚拟机持续在线；失败会自动原路回迁，不影响使用。</p>
+    <p class="muted" v-if="op.kind === 'reinstall'">重装仅允许在「已停止」状态下提交。</p>
   </div>
 
   <!-- 重置密码：一次性展示 -->
@@ -163,15 +171,15 @@
     <p class="muted">注入完成前旧密码仍有效；任务完成后以新密码登录。</p>
   </div>
 
-  <!-- ==================== 经典模式数据（public schema，只读） ==================== -->
+  <!-- ==================== 旧版数据（兼容保留，只读） ==================== -->
   <details class="folding">
-    <summary>经典模式数据（旧版 public schema，只读保留）</summary>
+    <summary>旧版历史数据（只读保留，仅供参考）</summary>
     <table v-if="legacyVms.length">
       <thead><tr><th>名称</th><th>规格</th><th>节点</th><th>状态</th><th>创建时间</th></tr></thead>
       <tbody>
         <tr v-for="v in legacyVms" :key="v.id">
           <td>{{ v.name }}</td>
-          <td class="mono">{{ v.vcpus }}c / {{ mibToGib(v.mem_mb) }}GiB / {{ v.disk_gb }}GiB</td>
+          <td class="mono">{{ v.vcpus }}核 / {{ mibToGib(v.mem_mb) }}GB / {{ v.disk_gb }}GB</td>
           <td class="mono muted">{{ short(v.node_id) }}</td>
           <td><span class="tag" :class="v.status === 'running' ? 'ok' : v.status === 'error' ? 'bad' : 'gray'">{{ v.status }}</span></td>
           <td class="muted">{{ fmtTime(v.created_at) }}</td>
@@ -187,7 +195,7 @@ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { api, pollTask, fmtBytes, short, copyText, DEFAULT_NETWORK_ID } from '../api.js'
 import {
   toastOk, toastErr, confirmDialog, errText,
-  vmStateZh as stateZh, vmStateClass as stateClass, mibToGib, fmtTime,
+  vmStateZh as stateZh, vmStateClass as stateClass, mibToGib, fmtTime, taskKindZh,
 } from '../ui.js'
 
 const vms = ref([]), localImages = ref([]), remoteImages = ref([]), legacyVms = ref([])
@@ -315,7 +323,7 @@ async function create() {
     const resp = await api.post('/api/v1/vms', body)
     form.value.name = ''
     if (resp && resp.task_id) {
-      toastOk(resp.image_pull_required ? '镜像拉取 + 创建任务已提交，可在下方或任务页跟踪' : '创建任务已提交')
+      toastOk(resp.image_pull_required ? '镜像开始下载 + 创建任务已提交，可在下方或任务页跟踪' : '创建任务已提交，正在后台执行')
       pollTask(resp.task_id, (t) => { activeTask.value = t })
         .then((t) => {
           load()
@@ -346,7 +354,7 @@ function openBandwidth(v) {
   opErr.value = ''; opTask.value = null
 }
 function openReinstall(v) {
-  op.value = { kind: 'reinstall', vm: v, form: { image_id: '' } }
+  op.value = { kind: 'reinstall', vm: v, form: { image_source_name: '' } }
   opErr.value = ''; opTask.value = null
 }
 // 重装的二次确认在 submit 时弹出（danger 级）。
@@ -355,10 +363,11 @@ const opTitle = () => ({ resize: '在线变配', migrate: '热迁移', bandwidth
 
 async function submit() {
   if (op.value.kind === 'reinstall') {
-    if (!op.value.form.image_id) { opErr.value = '请选择镜像'; return }
+    if (op.value.vm.state !== 'stopped') { opErr.value = '请先关机再重装'; return }
+    if (!op.value.form.image_source_name) { opErr.value = '请选择镜像'; return }
     const go = await confirmDialog({
       title: '确认重装系统？（数据全部丢失）',
-      body: `${op.value.vm.name} 的系统盘将被镜像「${(localImages.value.find(i => i.id === op.value.form.image_id) || {}).name || op.value.form.image_id}」完全覆盖。\n所有系统盘数据不可恢复；重装期间实例停机；IP 与账本保留。`,
+      body: `${op.value.vm.name} 的系统盘将被镜像「${op.value.form.image_source_name}」完全覆盖。\n所有系统盘数据不可恢复；重装期间实例停机；IP 与套餐额度保留。`,
       danger: true, okText: '我知道风险，重装',
     })
     if (!go) return
@@ -374,7 +383,7 @@ async function submit() {
       resp = await api.post(`/api/v1/vms/${vmId}/migrate`, body)
     }
     if (op.value.kind === 'bandwidth') resp = await api.put(`/api/v1/vms/${vmId}/bandwidth`, { bandwidth: op.value.form })
-    if (op.value.kind === 'reinstall') resp = await api.post(`/api/v1/vms/${vmId}/reinstall`, { image_id: op.value.form.image_id })
+    if (op.value.kind === 'reinstall') resp = await api.post(`/api/v1/vms/${vmId}/reinstall`, { image_source_name: op.value.form.image_source_name })
     // 面板保持打开，跟随任务终态（失败时用户能直接看到原因，不再被甩到任务页找 error_code）。
     if (resp && resp.task_id) {
       opTask.value = resp

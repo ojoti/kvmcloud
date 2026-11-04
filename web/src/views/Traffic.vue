@@ -1,28 +1,31 @@
 <template>
   <h1>流量包与计费</h1>
-  <p class="muted">Agent 定时上报 Egress 用量，计费引擎按购买先后（FIFO）抵扣；余额不足部分计超额。</p>
+  <p class="muted">
+    流量按"往外发了多少字节"计费。买流量包 = 预存一批流量额度，系统按购买顺序自动扣（先买的先用）；
+    包里的流量用完或过期后，超出的部分按平台规则另行结算。
+  </p>
 
   <div class="cards">
     <div class="card" v-for="w in wallets" :key="w.currency">
       <div class="label">钱包余额</div>
       <div class="value">{{ fmtMinor(w.balance_minor, w.currency) }}</div>
-      <div class="sub">购买流量包将从此扣减</div>
+      <div class="sub">购买流量包时从这里扣钱</div>
     </div>
     <div class="card" v-if="!wallets.length">
       <div class="label">钱包余额</div>
       <div class="value">—</div>
-      <div class="sub">尚未开户（首次充值/购买时创建）</div>
+      <div class="sub">还没有钱包（首次充值或购买时自动开通）</div>
     </div>
   </div>
 
   <h2>购买流量包</h2>
   <div class="card" style="max-width:860px;">
-    <div class="label">选择商品与数量（购买 = 订单 + 钱包扣减 + 包裹入库，单事务）</div>
+    <div class="label">选好商品和数量，确认后从钱包余额扣款</div>
     <div class="form-row">
       <select v-model="productId" style="min-width:280px">
         <option value="">选择商品</option>
         <option v-for="p in products" :key="p.id" :value="p.id">
-          {{ p.name }} · {{ fmtBytes(p.bytes) }} · {{ fmtMinor(p.price_minor, p.currency) }} · {{ Math.round(p.validity_seconds / 86400) }}天
+          {{ p.name }} · {{ fmtBytes(p.bytes) }} · {{ fmtMinor(p.price_minor, p.currency) }} · 有效期 {{ Math.round(p.validity_seconds / 86400) }} 天
         </option>
       </select>
       <input v-model.number="quantity" type="number" min="1" max="1000" placeholder="数量" style="width:90px" />
@@ -33,10 +36,10 @@
       ，从上面钱包余额扣减。
     </p>
     <p class="err" v-if="err">{{ err }}</p>
-    <p class="muted" v-if="err && err.includes('insufficient_balance')">余额不足：请先联系平台充值（钱包充值接口后续版本提供）。</p>
+    <p class="muted" v-if="err && err.includes('insufficient_balance')">余额不足：请先联系平台充值（充值功能后续版本提供）。</p>
   </div>
 
-  <h2>流量包余量（FIFO 抵扣序）</h2>
+  <h2>我的流量包（先买的先扣）</h2>
   <table v-if="packages.length">
     <thead><tr><th>包裹</th><th>总量</th><th>余量</th><th>消耗进度</th><th>过期时间</th></tr></thead>
     <tbody>
@@ -54,7 +57,7 @@
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无有效流量包。上方购买后自动入账。</p>
+  <p v-else class="muted">暂无有效流量包。上方购买后立即到账。</p>
 </template>
 
 <script setup>
@@ -101,7 +104,7 @@ async function buy() {
   if (!p) return
   const go = await confirmDialog({
     title: '确认购买流量包？',
-    body: `${p.name} × ${quantity.value}，合计 ${totalText.value}，从钱包余额扣减；包裹按购买顺序 FIFO 抵扣 Egress，有效期 ${Math.round(p.validity_seconds / 86400)} 天（自购买起）。`,
+    body: `${p.name} × ${quantity.value}，合计 ${totalText.value}，从钱包余额扣款。\n流量用于扣减出向（上传）用量，按购买顺序先买先用；有效期 ${Math.round(p.validity_seconds / 86400)} 天（自购买起算）。`,
     okText: '购买',
   })
   if (!go) return

@@ -1,28 +1,46 @@
 <template>
   <h1>节点</h1>
+  <p class="muted" style="margin-bottom:12px;">
+    节点 = 安装了我们软件、用来跑虚拟机的物理服务器。「超开比」指允许分配出去的资源是实际物理量的多少倍
+    （例如 CPU 4 倍 = 每个物理核心可分给 4 个虚拟核心），数字越大能开的机器越多，但高峰期越可能"挤"。
+  </p>
 
   <div class="form-row">
     <button class="btn" @click="openEnroll">接入新节点</button>
-    <span class="muted">Pull 模式：生成一次性 Join Token，到目标机执行安装命令自动注册（API 不接收任何 SSH 凭证）。</span>
+    <span class="muted">生成一条安装命令，到目标服务器上执行即可自动接入（无需在网页里填 SSH 密码）。</span>
   </div>
 
   <table v-if="nodes.length">
     <thead><tr>
-      <th>主机名</th><th>状态</th><th>物理 (vCPU/内存/磁盘/带宽)</th><th>已分配</th><th>超开比</th><th>四维水位</th><th>调优</th>
+      <th>主机名</th><th>状态</th><th>位置</th><th>物理资源</th><th>已分配</th><th>超开比（CPU/内存/磁盘/带宽）</th><th>资源水位</th><th>操作</th>
     </tr></thead>
     <tbody>
       <tr v-for="n in nodes" :key="n.id">
         <td class="mono">{{ n.hostname }}</td>
-        <td><span class="tag" :class="n.status === 'online' ? 'ok' : 'bad'">{{ n.status }}</span></td>
-        <td class="mono">{{ n.physical_vcpus }}c / {{ mibToGib(n.physical_mem_mb) }}GiB / {{ n.physical_disk_gb }}GiB / {{ fmtKbps(n.physical_nic_bandwidth_kbps) }}</td>
-        <td class="mono">{{ n.allocated_vcpus }}c / {{ mibToGib(n.allocated_mem_mb) }}GiB / {{ n.allocated_disk_gb }}GiB / {{ fmtKbps(n.allocated_min_kbps) }}</td>
-        <td class="mono">{{ n.cpu_overcommit_ratio }}/{{ n.mem_overcommit_ratio }}/{{ n.disk_overcommit_ratio }}/{{ n.bw_overcommit_ratio }}</td>
-        <td><span class="mono">{{ pct(n.watermarks.cpu) }} · {{ pct(n.watermarks.mem) }} · {{ pct(n.watermarks.disk) }} · {{ pct(n.watermarks.bw) }}</span></td>
-        <td><button class="btn ghost" @click="edit(n)">调优</button></td>
+        <td><span class="tag" :class="n.status === 'online' ? 'ok' : 'bad'">{{ onlineStateZh(n.status) }}</span></td>
+        <td>
+          <select class="region-select" :value="n.region || ''" title="节点所在大概位置；仪表盘地图按此定位"
+                  @change="saveRegion(n, $event.target.value)">
+            <option value="">未设置</option>
+            <option v-for="r in REGION_OPTIONS" :key="r" :value="r">{{ regionZh(r) }}</option>
+          </select>
+        </td>
+        <td class="mono" title="CPU 核数 / 内存 / 磁盘 / 网卡带宽">{{ n.physical_vcpus }}核 / {{ mibToGib(n.physical_mem_mb) }}GB / {{ n.physical_disk_gb }}GB / {{ fmtKbps(n.physical_nic_bandwidth_kbps) }}</td>
+        <td class="mono" title="已分配给虚拟机的资源">{{ n.allocated_vcpus }}核 / {{ mibToGib(n.allocated_mem_mb) }}GB / {{ n.allocated_disk_gb }}GB / {{ fmtKbps(n.allocated_min_kbps) }}</td>
+        <td class="mono" title="允许分配出去的倍数，1 = 不超开">{{ n.cpu_overcommit_ratio }} / {{ n.mem_overcommit_ratio }} / {{ n.disk_overcommit_ratio }} / {{ n.bw_overcommit_ratio }}</td>
+        <td>
+          <div class="wm-line" v-for="m in nodeMeters(n)" :key="m.key"
+               :title="m.label + '：已分配 ' + m.allocated + ' / 物理×超开 ' + m.capacity">
+            <span class="k">{{ m.label }}</span>
+            <div class="wm-bar" :class="wmClass(m.v)"><i :style="{ width: bar(m.v) }"></i></div>
+            <span class="v mono">{{ pct(m.v) }}</span>
+          </div>
+        </td>
+        <td><button class="btn ghost" @click="edit(n)">调整超开比</button></td>
       </tr>
     </tbody>
   </table>
-  <p v-else-if="loadFailed" class="err">节点列表加载失败：控制面不可达或令牌失效，请检查后「刷新」。</p>
+  <p v-else-if="loadFailed" class="err">节点列表加载失败：平台暂时不可达或登录已过期，请检查后点击「刷新」。</p>
   <p v-else-if="nodesLoaded" class="muted">尚未接入任何节点：点击「接入新节点」，把生成的安装命令在目标机上以 root 执行即可自动注册。</p>
   <p v-else class="muted">节点数据加载中…</p>
   <div class="form-row" v-if="nodes.length">
@@ -32,56 +50,69 @@
   <!-- ==================== 接入向导 ==================== -->
   <div v-if="enroll" class="card" style="margin-top:20px; max-width:760px;">
     <template v-if="!enrollResult">
-      <div class="label">选择集群并生成一次性 Join Token（10 分钟有效、单次使用，可与 Agent 证书 SPKI 指纹绑定）</div>
+      <div class="label">第 1 步：生成安装命令（10 分钟内有效、只能用一次）</div>
       <div class="form-row">
         <input v-model="enrollCluster" placeholder="集群 ID（uuid）" style="width:300px" />
-        <input v-model="enrollSpki" placeholder="期望 Agent 证书 SPKI SHA-256（可选）" style="width:300px" />
+        <input v-model="enrollSpki" placeholder="Agent 证书指纹校验（可选，一般留空）" style="width:300px" />
         <button class="btn" :disabled="enrolling || !enrollCluster" @click="generate">{{ enrolling ? '生成中…' : '生成安装命令' }}</button>
         <button class="btn ghost" @click="enroll = false">关闭</button>
       </div>
-      <p class="muted">集群 ID 见主控数据库 kvmcloud_core.clusters；单机部署可填控制面占位集群。</p>
+      <p class="muted">集群 ID 可向管理员获取（或查主控数据库 kvmcloud_core.clusters 表）；单机部署直接填默认集群即可。</p>
       <p class="err" v-if="enrollErr">{{ enrollErr }}</p>
       <p class="muted" v-if="enrollErr && enrollErr.includes('installer_not_configured')">
-        主控未配置 INSTALLER_URL / INSTALLER_SHA256（见 control.env）。
+        主控未配置安装包下载地址（INSTALLER_URL / INSTALLER_SHA256，见 control.env）。
       </p>
     </template>
     <template v-else>
       <div class="label">
-        到目标机以 root 执行（两步式：下载 → sha256 校验 → 安装注册）·
-        Token 有效期 <span :class="left <= 120 ? 'countdown-red' : ''">{{ hhmmss(left) }}</span>
+        第 2 步：登录目标服务器（root），把下面整条命令粘贴执行 ·
+        剩余有效时间 <span :class="left <= 120 ? 'countdown-red' : ''">{{ hhmmss(left) }}</span>
       </div>
       <pre class="code">{{ enrollResult.install_command }}</pre>
       <div class="form-row">
         <button class="btn" @click="copyCmd">一键复制</button>
         <span class="muted" v-if="copied">已复制 ✓</span>
-        <span class="muted">node_id: <span class="mono">{{ enrollResult.node_id }}</span></span>
+        <span class="muted">节点 ID: <span class="mono">{{ enrollResult.node_id }}</span></span>
         <button class="btn ghost" @click="regenerate">重新生成</button>
       </div>
-      <p class="warn-text">令牌仅展示一次，关闭后不可找回；过期或已消费需重新生成。</p>
+      <p class="warn-text">命令只显示这一次，关闭后无法找回；过期或已执行成功后请重新生成。</p>
     </template>
   </div>
 
   <!-- ==================== 超开比调优 ==================== -->
   <div v-if="editing" class="card" style="margin-top:20px; max-width:560px;">
-    <div class="label">超开比调优 — {{ editing.hostname }}</div>
+    <div class="label">调整超开比 — {{ editing.hostname }}（1 = 不超开，数字越大可开的虚拟机越多）</div>
     <div class="form-row">
-      <input v-model.number="form.cpu" type="number" step="0.1" min="1" placeholder="CPU 比" />
-      <input v-model.number="form.mem" type="number" step="0.1" min="1" placeholder="内存比" />
+      <input v-model.number="form.cpu" type="number" step="0.1" min="1" placeholder="CPU 比" title="例如 4 表示每个物理核心分给 4 个虚拟核心" />
+      <input v-model.number="form.mem" type="number" step="0.1" min="1" placeholder="内存比" title="内存建议 1~1.5，超太多容易卡死" />
       <input v-model.number="form.disk" type="number" step="0.1" min="1" placeholder="磁盘比" />
       <input v-model.number="form.bw" type="number" step="0.1" min="1" placeholder="带宽比" />
       <button class="btn" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
     </div>
     <p class="err" v-if="error">{{ error }}</p>
-    <p class="muted">调整后立即影响新放置校验；已分配量不回溯。</p>
+    <p class="muted">保存后立即对新创建的虚拟机生效；已经分配出去的量不受影响。</p>
   </div>
 </template>
 
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
-import { api, pct, fmtKbps, copyText, secondsLeft, hhmmss } from '../api.js'
-import { toastOk, toastErr, errText, mibToGib } from '../ui.js'
+import { api, pct, fmtKbps, copyText, secondsLeft, hhmmss, wmClass } from '../api.js'
+import { toastOk, toastErr, errText, mibToGib, onlineStateZh, REGION_OPTIONS, regionZh } from '../ui.js'
 
 const nodes = ref([])
+
+// nodeMeters 四维水位计（数据 = legacy /nodes 的 watermarks，口径与仪表盘一致）。
+function nodeMeters(n) {
+  const w = n.watermarks || {}
+  const fmt = (v, unit) => (v == null ? '—' : v + unit)
+  return [
+    { key: 'cpu', label: 'vCPU', v: w.cpu || 0, allocated: fmt(n.allocated_vcpus, '核'), capacity: fmt(n.physical_vcpus, '核×' + n.cpu_overcommit_ratio) },
+    { key: 'mem', label: '内存', v: w.mem || 0, allocated: fmt(n.allocated_mem_mb, 'MB'), capacity: fmt(n.physical_mem_mb, 'MB×' + n.mem_overcommit_ratio) },
+    { key: 'disk', label: '磁盘', v: w.disk || 0, allocated: fmt(n.allocated_disk_gb, 'GB'), capacity: fmt(n.physical_disk_gb, 'GB×' + n.disk_overcommit_ratio) },
+    { key: 'bw', label: '带宽', v: w.bw || 0, allocated: fmt(n.allocated_min_kbps, 'Kbps'), capacity: fmt(n.physical_nic_bandwidth_kbps, 'Kbps×' + n.bw_overcommit_ratio) },
+  ]
+}
+const bar = (v) => Math.min(v * 100, 100) + '%'
 const nodesLoaded = ref(false), loadFailed = ref(false)
 const editing = ref(null)
 const form = ref({ cpu: 4, mem: 1.5, disk: 2, bw: 1 })
@@ -107,6 +138,18 @@ async function load() {
 function edit(n) {
   editing.value = n
   form.value = { cpu: n.cpu_overcommit_ratio, mem: n.mem_overcommit_ratio, disk: n.disk_overcommit_ratio, bw: n.bw_overcommit_ratio }
+}
+
+// ---- 位置标签：仪表盘地图按此定位；空 = 未设置 ----
+async function saveRegion(n, region) {
+  try {
+    await api.put(`/api/v1/nodes/${n.id}/region`, { region })
+    n.region = region
+    toastOk(`${n.hostname} 位置已${region ? '更新为 ' + regionZh(region) : '清除'}`)
+  } catch (e) {
+    toastErr(errText(e, '保存位置失败'))
+    await load()
+  }
 }
 async function save() {
   saving.value = true; error.value = ''

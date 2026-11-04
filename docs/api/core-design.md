@@ -158,16 +158,39 @@ HTTP/连接在 COMMIT 回执前断开时结果可能已提交，返回 503 后�
 带宽 ratio > 1 是统计超售准入，不是真实 SLA 保障。销售硬保障时必须强制 `bandwidth_ratio=1`，并按物理上联/共享池瓶颈准入。
 内存超售不能替代宿主内存压力保护；实际 RAM、磁盘水位来自监控，临界时将 schedulable 关闭，不以虚拟已分配量代替物理余量。
 
-## 3. Outbox、gRPC 与幂等 Agent
+## 3. Outbox、命令投递与幂等 Agent
 
-HTTP 服务只写数据库。独立 Outbox worker：
+HTTP 服务只写数据库。命令投递采用「Agent HTTP 拉取 + 租约」的进程内实现
+（`internal/coreapi/agent_commands.go`，无需 NATS；JetStream 为生产规模演进方向）：
 
-1. 短事务用 `FOR UPDATE SKIP LOCKED` 领取未发布且租约到期的事件，写 lease_owner/lease_until 后提交。
-2. 通过 JetStream 发布到 `kvmcloud.commands.{node_uuid}`，`Nats-Msg-Id = event_id`，等待持久化 PubAck。
-3. 用事件 ID 与 lease_owner 条件更新 published_at；失败指数退避，保留原事件，不释放资源。
-4. PubAck 后崩溃可能重复投递。JetStream 去重窗口不是 exactly-once；任务 ID/期望版本与 Agent 持久化日志才是长期幂等基础。
+1. Agent 周期 `GET /api/v1/agent/commands/pending?hostname=`：短事务以
+   `FOR UPDATE SKIP LOCKED` 领取未发布且租约到期的事件（legacy node_id →
+   hostname → `kvmcloud_core.nodes.id` 解析，两表无双写桥），写
+   `lease_owner/lease_until`（30 分钟）并递增 `attempts` 后提交；同一事务把
+   对应 tasks 推进 `running`。
+2. `vm.reinstall` 事件在领取时服务端富化：JOIN `local_images → remote_images →
+   image_sources` 产出 `{url, sha256, format, size_limit, allow_domains, os_type}`
+   或目录镜像的 `pool_ref`（共享镜像池相对路径）；Agent 绝不接收租户输入 URL
+   （§4 的下载安全模型不变）。
+3. Agent 串行执行（与建机循环共享 virsh 互斥锁）后 `POST /api/v1/agent/commands/report`
+   回报：事件置 `published_at` + tasks 推进 `succeeded|failed`（error_code 白名单化
+   ≤64 字符）；`vm.power` 成功回报附 libvirt domstate 收敛 `vms.state`。
+   未支持的 kind（如 reset_password 在其执行器落地前）确定性 `failed`，不留悬挂。
+4. 已发布事件重复回报与已终态任务重复回报均幂等 200（ack 丢失后的重试路径）。
+   租约过期未回报的事件可被重新领取——执行器自身幂等（重装 = 重建盘）是重跑
+   安全的基础；失败任务有终态，不自动重跑破坏性操作。
 
-worker 通过 gRPC mTLS 下发类型化 protobuf 指令；也可用 Agent 主动建立的双向流，让数据面无公网监听端口。
+数据库授权（`004_worker_grants.sql`）：投递 worker 用独立角色
+`kvmcloud_core_command_worker`（NOBYPASSRLS），仅授予 outbox_events/tasks 的
+状态列 UPDATE 与 SELECT，并配 `TO <role>` 的跨租户 RLS 策略；租户 HTTP 角色
+（kvmcloud_core_api）对这两张表仍只有 INSERT/SELECT，且永不授予 worker 角色
+成员身份。控制面经 `KVMCLOUD_CORE_WORKER_DSN` 注入该连接，缺省回退主 DSN
+（迁移属主，开发/单机部署）。
+
+JetStream 演进路径（多控制面副本 + 事件量级增长后）：worker 经 JetStream 发布到
+`kvmcloud.commands.{node_uuid}`，`Nats-Msg-Id = event_id` 去重；HTTP 拉取降级为
+兜底通道。两通道共享同一租约/幂等语义。
+
 Bootstrap RPC 仅服务端 TLS + Join Token；注册成功后所有心跳、计量、状态回报都使用节点证书。
 校验证书 SAN 中 node_id 与消息 node_id 一致；控制面复核 VM 当前节点/迁移 fencing token，Agent 不可声明其他节点或租户的资源。
 NATS 使用 TLS 和逐主体 ACL；节点只能消费自己的 subject，不得使用全局 `>`；浏览器没有 NATS 权限。

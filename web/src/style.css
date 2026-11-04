@@ -145,3 +145,77 @@ details.folding summary { cursor: pointer; color: var(--muted); font-size: 13px;
   .sidebar nav a.router-link-exact-active { border-bottom-color: var(--accent); }
   table { display: block; overflow-x: auto; }
 }
+
+/* ---- 仪表盘：地图 + 主控面板 + 节点卡网格 + 水位计 ---- */
+.dash-row { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(280px, 1fr); gap: 16px; }
+.dash-card-head { display: flex; gap: 10px; align-items: baseline; margin-bottom: 10px; }
+.dash-card-head span:last-child { font-weight: 400; }
+
+/* 世界地图（WorldMap.vue） */
+.worldmap { width: 100%; height: auto; display: block; }
+.worldmap .wm-ocean { fill: #0b1220; stroke: var(--border); }
+.worldmap .wm-grid line { stroke: #16213a; stroke-width: 1; }
+.worldmap .wm-dots circle { fill: #24407a; }
+.worldmap .wm-node { cursor: pointer; }
+.worldmap .wm-node .halo { fill: transparent; }
+.worldmap .wm-node:hover .halo { fill: rgba(56, 189, 248, .18); }
+.worldmap .wm-node .dot.wm-ok { fill: var(--ok); }
+.worldmap .wm-node .dot.wm-warn { fill: var(--warn); }
+.worldmap .wm-node .dot.wm-bad { fill: var(--bad); }
+.wm-tip-text {
+  position: absolute; z-index: 20; pointer-events: none;
+  background: rgba(11, 17, 32, .96); border: 1px solid var(--accent);
+  border-radius: 8px; padding: 10px 12px; font-size: 12px;
+  transform: translate(12px, -50%); max-width: 260px;
+  box-shadow: 0 6px 20px rgba(0,0,0,.5);
+}
+.wm-tip-text .tt-host { font-size: 13px; color: var(--text); }
+.wm-tip-text .tt-region { color: var(--accent); margin: 2px 0 6px; }
+.wm-tip-text .tt-line { color: var(--muted); }
+.wm-tip-text .tt-line b { color: var(--text); }
+
+.map-card { position: relative; min-width: 0; }
+.ctrl-card { position: relative; }
+.dash-row .map-card .worldmap { position: relative; z-index: 1; }
+
+/* 主控占用面板 */
+.ctrl-meters { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 10px 0 14px; }
+.meter-label { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.meter-val { color: var(--muted); font-size: 12px; margin-top: 3px; }
+.ctrl-stats { margin: 0; display: grid; gap: 6px; }
+.ctrl-stats > div { display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px dashed var(--border); padding-bottom: 5px; }
+.ctrl-stats dt { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.ctrl-stats dd { margin: 0; font-size: 12px; text-align: right; word-break: break-all; }
+
+/* 节点占用卡片网格（替代原水位表格） */
+.node-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
+.node-cell { padding: 14px 16px; }
+.node-cell-head { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
+.node-host { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.node-region { display: flex; align-items: center; gap: 5px; margin: 2px 0 10px; }
+.node-region .pin { fill: var(--accent); }
+.watermarks { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+.watermarks .wm-bar { min-width: 0; }
+
+.region-select {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  border-radius: 6px; padding: 4px 8px; font-size: 12px; max-width: 140px;
+}
+
+/* 节点页四维水位计（wm-line 行内布局） */
+.wm-line { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+.wm-line .k { width: 34px; flex: none; color: var(--muted); font-size: 11px; }
+.wm-line .wm-bar { flex: 1; min-width: 60px; height: 5px; }
+.wm-line .v { width: 46px; flex: none; text-align: right; color: var(--muted); font-size: 11px; }
+
+/* 仪表盘 Top3 卡（右列堆叠：主控占用 + 水位榜） */
+.ctrl-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.top-node { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+.top-node .rank { color: var(--accent); font-weight: 700; width: 24px; flex: none; }
+.top-node .name { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.top-node .wm-bar { flex: 1.2; min-width: 50px; }
+.top-node .v { width: 52px; flex: none; text-align: right; color: var(--muted); font-size: 12px; }
+
+@media (max-width: 1000px) {
+  .dash-row { grid-template-columns: 1fr; }
+}

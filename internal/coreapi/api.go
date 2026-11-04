@@ -48,6 +48,7 @@ type Principal struct {
 type API struct {
 	DB              *sql.DB
 	AdminDB         *sql.DB
+	CommandDB       *sql.DB // Agent 命令 worker 连接（004_worker_grants；nil = 回退 DB）
 	Redis           Cache
 	Authenticate    func(ctx context.Context, r *http.Request) (Principal, error)
 	InstallerURL    string
@@ -92,16 +93,25 @@ func New(db, adminDB *sql.DB, cache Cache,
 func (a *API) Router() *gin.Engine { return a.router }
 
 // buildRouter 独立引擎（测试/单进程部署用）。
+// 鉴权不挂引擎级：Register 内按路由族分组（租户面 identity / Agent 命令通道
+// 内网信任域），保证两条鉴权域互不渗透。
 func (a *API) buildRouter() *gin.Engine {
 	r := gin.New()
-	r.Use(gin.Recovery(), a.identity())
+	r.Use(gin.Recovery())
 	a.Register(r.Group("/api/v1"))
 	return r
 }
 
 // Register 将全部租户面路由挂载到给定路由组（控制面共享引擎时使用）。
-// 鉴权中间件只作用于本组内注册的路由，不影响同组 legacy 路由。
+// 鉴权中间件只作用于本组内注册的路由，不影响同组 legacy 路由；
+// Agent 命令通道（/agent/commands/*）独立子组：内网信任域 + node 归属校验，
+// 与 legacy /agent/tasks/* 同一信任层级（节点级凭据随 auth 演进补齐）。
 func (a *API) Register(parent *gin.RouterGroup) {
+	agent := parent.Group("")
+	{
+		agent.GET("/agent/commands/pending", a.agentCommandsPending)
+		agent.POST("/agent/commands/report", a.agentCommandsReport)
+	}
 	v1 := parent.Group("", a.identity())
 	v1.GET("/tasks", a.ListTasks)
 	v1.GET("/tasks/:id", a.GetTask)
@@ -129,6 +139,8 @@ func (a *API) Register(parent *gin.RouterGroup) {
 	v1.GET("/volumes/:id/snapshots", a.ListVolumeSnapshots)
 	v1.GET("/security-groups", a.ListSecurityGroups)
 	v1.GET("/nodes/:id/metrics", a.GetNodeMetrics)
+	v1.GET("/node-overviews", a.GetNodeOverviews)
+	v1.GET("/control-plane/status", a.GetControlPlaneStatus)
 	v1.GET("/tenants/:id/quotas", a.GetTenantQuotas)
 	v1.GET("/tenants/:id/traffic-packages", a.GetTrafficPackages)
 	v1.GET("/traffic-products", a.ListTrafficProducts)

@@ -104,7 +104,23 @@ FROM (VALUES
     ('00000000-0000-0000-0002-000000000004'::uuid, 'microsoft-eval-windows', 'overseas',
      'https://www.microsoft.com/en-us/evalcenter/', 10737418240::bigint,
      ARRAY['www.microsoft.com', 'software-static.download.prss.microsoft.com', 'software-download.microsoft.com']::text[], 60::int,
-     '第三方来源（微软官方评估中心）：Windows / Windows Server 评估版镜像。Windows 许可与分发由微软约束，与本平台无关；该页为动态页面，目录同步可能为空，直链需由运维登记后方可拉取。')
+     '第三方来源（微软官方评估中心）：Windows / Windows Server 评估版镜像。Windows 许可与分发由微软约束，与本平台无关；该页为动态页面，目录同步可能为空，直链需由运维登记后方可拉取。'),
+    ('00000000-0000-0000-0002-000000000005'::uuid, 'ustc-ubuntu-releases', 'domestic',
+     'https://mirrors.ustc.edu.cn/ubuntu-releases/', 10737418240::bigint,
+     ARRAY['mirrors.ustc.edu.cn']::text[], 30::int,
+     '第三方镜像源（中国科学技术大学开源镜像站）：Ubuntu 发行版 ISO 公开镜像。镜像内容、完整性与可用性由第三方站点提供与维护，与本平台无关；下载后请以官方 CHECKSUM 自行校验。'),
+    ('00000000-0000-0000-0002-000000000006'::uuid, 'huawei-ubuntu-releases', 'domestic',
+     'https://mirrors.huaweicloud.com/ubuntu-releases/', 10737418240::bigint,
+     ARRAY['mirrors.huaweicloud.com']::text[], 40::int,
+     '第三方镜像源（华为云开源镜像站）：Ubuntu 发行版 ISO 公开镜像。镜像内容、完整性与可用性由第三方站点提供与维护，与本平台无关；下载后请以官方 CHECKSUM 自行校验。'),
+    ('00000000-0000-0000-0002-000000000007'::uuid, 'tencent-ubuntu-releases', 'domestic',
+     'https://mirrors.cloud.tencent.com/ubuntu-releases/', 10737418240::bigint,
+     ARRAY['mirrors.cloud.tencent.com']::text[], 50::int,
+     '第三方镜像源（腾讯云开源镜像站）：Ubuntu 发行版 ISO 公开镜像。镜像内容、完整性与可用性由第三方站点提供与维护，与本平台无关；下载后请以官方 CHECKSUM 自行校验。'),
+    ('00000000-0000-0000-0002-000000000008'::uuid, 'nju-ubuntu-releases', 'domestic',
+     'https://mirrors.nju.edu.cn/ubuntu-releases/', 10737418240::bigint,
+     ARRAY['mirrors.nju.edu.cn']::text[], 70::int,
+     '第三方镜像源（南京大学开源镜像站）：Ubuntu 发行版 ISO 公开镜像。镜像内容、完整性与可用性由第三方站点提供与维护，与本平台无关；下载后请以官方 CHECKSUM 自行校验。')
 ) AS v(id, name, kind, base_url, max_bytes, domains, prio, descr)
 WHERE NOT EXISTS (
     SELECT 1 FROM kvmcloud_core.image_sources s WHERE s.tenant_id IS NULL AND s.name = v.name

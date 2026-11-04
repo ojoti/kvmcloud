@@ -230,15 +230,19 @@ curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh \
 
 ### 预置第三方镜像源
 
-新装部署随基线迁移自动写入 4 个平台级镜像源（所有租户可见，均为**第三方站点，与本平台无关**，
+新装部署随基线迁移自动写入 8 个平台级镜像源（所有租户可见，均为**第三方站点，与本平台无关**，
 描述内含免责声明，控制台镜像市场顶部同样展示声明横幅）：
 
 | 名称 | 类型 | 站点 | 说明 |
 | --- | --- | --- | --- |
 | aliyun-ubuntu-releases | domestic | 阿里云开源镜像站 | Ubuntu 发行版 ISO（优先级最高，国内直连） |
 | tuna-ubuntu-releases | domestic | 清华 TUNA 镜像站 | Ubuntu 发行版 ISO |
+| ustc-ubuntu-releases | domestic | 中科大开源镜像站 | Ubuntu 发行版 ISO |
+| huawei-ubuntu-releases | domestic | 华为云开源镜像站 | Ubuntu 发行版 ISO |
+| tencent-ubuntu-releases | domestic | 腾讯云开源镜像站 | Ubuntu 发行版 ISO |
 | ubuntu-official-releases | overseas | Ubuntu/Canonical 官方 | Ubuntu 发行版 ISO |
 | microsoft-eval-windows | overseas | 微软官方评估中心 | Windows/Server 评估版；动态页面，目录同步可能为空，直链需运维登记 |
+| nju-ubuntu-releases | domestic | 南京大学开源镜像站 | Ubuntu 发行版 ISO（备用，优先级最低） |
 
 运维可禁用/追加；存量库（schema 已存在的旧环境）补种请以 migration-owner（superuser）执行
 `internal/coredb/003_images.sql` 中的"预置段"。

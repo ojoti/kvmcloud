@@ -1,27 +1,31 @@
 <template>
   <h1>云盘与快照</h1>
+  <p class="muted">
+    云盘 = 虚拟机的硬盘；快照 = 在某一时刻给硬盘"拍一张照片"，改坏了可以回退。
+    买下虚拟机自带的硬盘叫系统盘，后加的叫数据盘。
+  </p>
 
   <h2>云盘</h2>
   <table v-if="volumes.length">
-    <thead><tr><th>名称</th><th>角色</th><th>后端</th><th>大小</th><th>状态</th><th>节点</th><th>操作</th></tr></thead>
+    <thead><tr><th>名称</th><th>角色</th><th>存储后端</th><th>大小</th><th>状态</th><th>所在节点</th><th>操作</th></tr></thead>
     <tbody>
       <tr v-for="v in volumes" :key="v.id">
         <td>{{ v.name }} <span class="mono muted">{{ short(v.id) }}</span></td>
-        <td><span class="tag" :class="v.role === 'root' ? 'info' : 'gray'">{{ v.role }}</span></td>
-        <td class="mono">{{ v.backend }}</td>
-        <td class="mono">{{ v.size_gib }} GiB</td>
-        <td><span class="tag" :class="volClass(v.state)">{{ v.state }}</span></td>
+        <td><span class="tag" :class="v.role === 'root' ? 'info' : 'gray'">{{ v.role === 'root' ? '系统盘' : '数据盘' }}</span></td>
+        <td class="mono">{{ backendZh(v.backend) }}</td>
+        <td class="mono">{{ v.size_gib }} GB</td>
+        <td><span class="tag" :class="volClass(v.state)">{{ volumeStateZh(v.state) }}</span></td>
         <td class="mono muted">{{ short(v.node_id) }}</td>
         <td><button class="btn ghost" :class="{ 'btn': isSelected(v) }" @click="selectVolume(v)">快照</button></td>
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无云盘。VM 根盘随创建自动生成（qcow2 / rbd）。</p>
+  <p v-else class="muted">暂无云盘。创建虚拟机时会自动生成系统盘。</p>
 
   <div v-if="selected" class="card" style="margin-top:20px; max-width:640px;">
-    <div class="label">创建快照 — {{ selected.name }}（crash 一致性；API 仅记录元数据，Agent 执行 qemu-img/RBD）</div>
+    <div class="label">创建快照 — {{ selected.name }}（保存当时磁盘的全部数据；运行中创建若遇到刚写入、尚未保存到磁盘的数据可能不在快照里）</div>
     <div class="form-row">
-      <input v-model="snapName" placeholder="快照名称 如 before-upgrade" style="width:220px" @keyup.enter="createSnapshot" />
+      <input v-model="snapName" placeholder="快照名称 如 before-upgrade（升级前备份）" style="width:220px" @keyup.enter="createSnapshot" />
       <button class="btn" :disabled="creating || !snapName" @click="createSnapshot">{{ creating ? '创建中…' : '创建快照' }}</button>
     </div>
     <p class="err" v-if="err">{{ err }}</p>
@@ -30,15 +34,14 @@
   <template v-if="selected">
     <h2>快照列表 — {{ selected.name }}</h2>
     <table v-if="snapshots.length">
-      <thead><tr><th>快照</th><th>一致性</th><th>状态</th><th>保留量</th><th>创建时间</th><th>操作</th></tr></thead>
+      <thead><tr><th>快照</th><th>状态</th><th>占用空间</th><th>创建时间</th><th>操作</th></tr></thead>
       <tbody>
         <tr v-for="s in snapshots" :key="s.id">
           <td>{{ s.name }} <span class="mono muted">{{ short(s.id) }}</span></td>
-          <td class="mono">{{ s.consistency }}</td>
           <td>
-            <span class="tag" :class="snapClass(s.state)">{{ s.state }}</span>
+            <span class="tag" :class="snapClass(s.state)">{{ snapshotStateZh(s.state) }}</span>
             <span class="err" style="margin:0 0 0 8px;" v-if="s.state === 'failed' && (s.error_code || s.error)">
-              {{ failText(s.error_code || s.error) }} <span class="mono muted">trace {{ short(s.id) }}</span>
+              {{ failText(s.error_code || s.error) }} <span class="mono muted">编号 {{ short(s.id) }}</span>
             </span>
           </td>
           <td class="mono">{{ fmtBytes(s.retained_bytes || 0) }}</td>
@@ -50,19 +53,20 @@
         </tr>
       </tbody>
     </table>
-    <p v-else class="muted">暂无快照。上方创建首个快照。</p>
+    <p v-else class="muted">暂无快照。升级、改配置前先拍一个，改坏了能回退。</p>
   </template>
 </template>
 
 <script setup>
 import { ref, onMounted, onUnmounted } from 'vue'
 import { api, pollTask, fmtBytes, short } from '../api.js'
-import { toastOk, toastErr, confirmDialog, errText, fmtTime } from '../ui.js'
+import { toastOk, toastErr, confirmDialog, errText, fmtTime, volumeStateZh, snapshotStateZh } from '../ui.js'
 
 const volumes = ref([]), snapshots = ref([])
 const selected = ref(null), snapName = ref(''), creating = ref(false), err = ref('')
 
 const isSelected = (v) => selected.value && selected.value.id === v.id
+const backendZh = (b) => ({ local: '本地存储', rbd: '分布式存储' }[b] || b)
 const volClass = (s) => ({ available: 'ok', attached: 'info', creating: 'gray',
   snapshotting: 'warn', error: 'bad' }[s] || 'gray')
 const snapClass = (s) => ({ available: 'ok', creating: 'gray', deleting: 'warn', error: 'bad' }[s] || 'gray')
@@ -93,7 +97,7 @@ async function createSnapshot() {
     toastOk('快照任务已提交')
     pollTask(task_id).then(t => {
       if (t.state === 'failed') {
-        err.value = `快照任务失败：${failText(t.error_code)}` + (snapshot_id ? `（快照 trace ${short(snapshot_id)}）` : '')
+        err.value = `快照任务失败：${failText(t.error_code)}` + (snapshot_id ? `（快照编号 ${short(snapshot_id)}）` : '')
         toastErr(err.value)
       } else if (t.state === 'succeeded') toastOk('快照创建完成')
       loadSnapshots()
@@ -110,7 +114,7 @@ async function createSnapshot() {
 async function delSnapshot(s) {
   const go = await confirmDialog({
     title: '删除快照？',
-    body: `快照「${s.name}」将在 Agent 侧删除（qemu-img/RBD 删快照块），释放 ${fmtBytes(s.retained_bytes || 0)} 空间。此操作不可恢复。`,
+    body: `快照「${s.name}」删除后释放 ${fmtBytes(s.retained_bytes || 0)} 空间。此操作不可恢复。`,
     danger: true, okText: '删除快照',
   })
   if (!go) return

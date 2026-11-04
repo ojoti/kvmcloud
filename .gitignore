@@ -25,3 +25,13 @@ coverage.html
 
 # Local security-audit cache
 .mimosa/
+.zcode/
+.acl-recovery/
+
+# Release packaging artifact（tar -czf 的本地前端包，发布时单独上传）
+/web-dist.tar.gz
+
+# 一次性历史引导脚本（被 deploy/*.sh、frontend-install.sh、install.sh 取代）
+/kc-agent-setup.sh
+/kc-frontend-setup.sh
+/kc-cdn-setup.sh

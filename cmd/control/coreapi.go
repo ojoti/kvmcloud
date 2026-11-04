@@ -90,6 +90,26 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 		_ = rdb.Close()
 		return nil, err
 	}
+	// Agent 命令通道（004_worker_grants.sql）：领取/回报需要 outbox_events/tasks
+	// 的列级 UPDATE + worker 角色 RLS 策略。可选独立 DSN；缺省回退 coreDB
+	//（开发/单机部署的迁移属主连接即具备权限；加固部署应显式配置 worker DSN）。
+	if workerDSN := os.Getenv("KVMCLOUD_CORE_WORKER_DSN"); workerDSN != "" {
+		workerDB, werr := sql.Open("pgx", workerDSN)
+		if werr != nil {
+			_ = rdb.Close()
+			return nil, fmt.Errorf("worker dsn: %w", werr)
+		}
+		workerDB.SetMaxOpenConns(4)
+		if werr = workerDB.PingContext(pingCtx); werr != nil {
+			_ = workerDB.Close()
+			_ = rdb.Close()
+			return nil, fmt.Errorf("worker db unreachable: %w", werr)
+		}
+		core.CommandDB = workerDB
+		log.Info("agent command channel: worker dsn attached")
+	} else {
+		log.Info("agent command channel: worker dsn not set, falling back to core dsn")
+	}
 	log.Info("core api mounted", "installer_configured", os.Getenv("INSTALLER_URL") != "")
 	return core, nil
 }

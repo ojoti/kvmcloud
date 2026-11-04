@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -54,7 +55,8 @@ func (s *Server) Router() *gin.Engine {
 		api.GET("/nodes", s.listNodes)
 		api.GET("/nodes/:id", s.getNode)
 		api.POST("/nodes", s.createNode)
-		api.PUT("/nodes/:id/ratios", s.setNodeRatios) // 超开比调优
+		api.PUT("/nodes/:id/ratios", s.setNodeRatios)   // 超开比调优
+		api.PUT("/nodes/:id/region", s.setNodeRegion)   // 位置标签（仪表盘地图定位）
 		api.GET("/nodes/:id/watermarks", s.nodeWatermarks)
 
 		// 经典模式 VM（public schema）只读可见；创建/生命周期走新架构 coreapi
@@ -235,6 +237,30 @@ func (s *Server) nodeWatermarks(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, monitor.ComputeWatermarks(n))
+}
+
+type setRegionReq struct {
+	Region string `json:"region" binding:"max=64"`
+}
+
+// setNodeRegion 设置节点位置标签；空串 = 清除（地图回落到默认位置）。
+func (s *Server) setNodeRegion(c *gin.Context) {
+	var q setRegionReq
+	if err := c.ShouldBindJSON(&q); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	region := strings.ToLower(strings.TrimSpace(q.Region))
+	if err := s.st.SetNodeRegion(c.Request.Context(), c.Param("id"), region); err != nil {
+		errStatus(c, err)
+		return
+	}
+	n, err := s.st.GetNode(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		errStatus(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"node": n, "watermarks": monitor.ComputeWatermarks(n)})
 }
 
 // ---------------- vms（经典模式：public schema 只读） ----------------

@@ -43,6 +43,9 @@ type Node struct {
 	AllocatedMemMB   int64 `json:"allocated_mem_mb"`
 	AllocatedDiskGB  int64 `json:"allocated_disk_gb"`
 	AllocatedMinKbps int64 `json:"allocated_min_kbps"`
+
+	// 位置标签（大概国家/城市，如 Jamaica）；仪表盘地图定位用，可留空。
+	Region string `json:"region,omitempty"`
 }
 
 // VMRequest 放置 VM 时的四维资源请求。

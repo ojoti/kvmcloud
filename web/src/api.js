@@ -10,6 +10,26 @@ export function hasToken() { return !!getToken() }
 let onUnauthorized = null
 export function setUnauthorizedHandler(fn) { onUnauthorized = fn }
 
+// ---- UUID v4：crypto.randomUUID 仅在安全上下文（HTTPS / localhost）可用，
+// 用 IP + http 访问控制台时为 undefined，这里逐级降级到 getRandomValues，
+// 再到 Math.random，保证幂等键始终能生成。
+export function uuidv4() {
+  const c = typeof crypto !== 'undefined' ? crypto : null
+  if (c && typeof c.randomUUID === 'function') {
+    try { return c.randomUUID() } catch { /* 继续降级 */ }
+  }
+  const b = new Uint8Array(16)
+  if (c && typeof c.getRandomValues === 'function') {
+    c.getRandomValues(b)
+  } else {
+    for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256)
+  }
+  b[6] = (b[6] & 0x0f) | 0x40   // version 4
+  b[8] = (b[8] & 0x3f) | 0x80   // variant 10
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+}
+
 async function req(method, url, body) {
   const headers = {}
   if (body) headers['Content-Type'] = 'application/json'
@@ -17,7 +37,7 @@ async function req(method, url, body) {
   if (t) headers['Authorization'] = 'Bearer ' + t
   if (method !== 'GET') {
     // coreapi 写路径强制幂等键；legacy 端点忽略该头，无副作用。
-    headers['Idempotency-Key'] = crypto.randomUUID()
+    headers['Idempotency-Key'] = uuidv4()
   }
   const resp = await fetch(BASE + url, {
     method,
@@ -92,8 +112,20 @@ export function fmtMinor(amount, currency) {
   return (Number(amount) / 100).toFixed(2) + ' ' + (currency || '')
 }
 export const short = (id) => (id || '').slice(0, 8)
+// navigator.clipboard 同样要求安全上下文；http+IP 访问时降级到 execCommand。
 export async function copyText(s) {
-  await navigator.clipboard.writeText(s)
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(s)
+  }
+  const ta = document.createElement('textarea')
+  ta.value = s
+  ta.setAttribute('readonly', '')
+  ta.style.position = 'fixed'
+  ta.style.top = '-1000px'
+  ta.style.opacity = '0'
+  document.body.appendChild(ta)
+  ta.select()
+  try { document.execCommand('copy') } finally { document.body.removeChild(ta) }
 }
 export function secondsLeft(expiresAt) {
   return Math.max(0, Math.floor((new Date(expiresAt).getTime() - Date.now()) / 1000))

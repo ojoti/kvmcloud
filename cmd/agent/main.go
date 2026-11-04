@@ -2,7 +2,8 @@
 //  1. 启动时用 JOIN_TOKEN 向主控注册（幂等）；
 //  2. 周期心跳上报资源快照，回执水位；
 //  3. 周期拉取建机任务 → qemu-img/virsh 建机 + TC QoS → 回报结果；
-//  4. gRPC QoS 反向下发（ApplyPolicy/UpdateCeil）为后续演进项。
+//  4. 周期拉取 outbox 命令（重装/电源等）→ 白名单执行 → 回报终态；
+//  5. gRPC QoS 反向下发（ApplyPolicy/UpdateCeil）为后续演进项。
 // 配置仅从环境变量读取；凭据不落盘（systemd EnvironmentFile 权限 0600）。
 package main
 
@@ -152,6 +153,10 @@ func main() {
 	}
 	pc := &provisionClient{http: &http.Client{Timeout: 120 * time.Second}, baseURL: controlHTTP, nodeID: nodeID}
 	go runProvisionLoop(ctx, log, pc, prov, provInterval)
+
+	// --- 命令任务循环：outbox 投递通道（重装/电源等），与建机共享 virsh 串行锁 ---
+	cc := &commandClient{http: &http.Client{Timeout: 150 * time.Second}, baseURL: controlHTTP, hostname: nodeName}
+	go runCommandLoop(ctx, log, cc, prov, provInterval)
 
 	// --- 本体自动更新：定时检测新版本，auto 模式后台自更新（失败自动回滚） ---
 	selfUpdate, err := updater.FromEnv("agent", version, "cloud-agent.service", log)

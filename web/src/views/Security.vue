@@ -1,9 +1,12 @@
 <template>
-  <h1>分布式安全组</h1>
-  <p class="muted">规则由控制面全量下发，Agent 转换为 nftables（与 NAT 分链共存）；默认策略：无规则 = 放行。</p>
+  <h1>安全组</h1>
+  <p class="muted">
+    安全组 = 虚拟机的门卫防火墙：决定哪些访问允许进来、哪些挡在门外。
+    一个安全组是一组放行规则的集合，可同时绑到多台虚拟机；一台虚拟机也可以绑多个安全组（规则合并生效）。
+  </p>
 
   <div class="card" style="max-width:640px;">
-    <div class="label">绑定安全组到虚拟机（全量替换语义；变更后需保存下发）</div>
+    <div class="label">把安全组绑到虚拟机</div>
     <div class="form-row">
       <select v-model="vmId" style="min-width:240px">
         <option value="">选择虚拟机</option>
@@ -18,21 +21,21 @@
       <button class="btn warn" :disabled="!dirty || saving" @click="save" style="background:transparent;color:var(--warn);border:1px solid var(--warn);">
         {{ saving ? '保存中…' : (dirty ? '保存变更' : '已同步') }}
       </button>
-      <span class="muted" v-if="dirty">所选与当前绑定不一致，点击下发（幂等键已携带）。</span>
+      <span class="muted" v-if="dirty">勾选有变化，点击保存立即生效（可放心重复点击）。</span>
     </div>
     <p class="err" v-if="err">{{ err }}</p>
   </div>
 
   <!-- 新建安全组 -->
   <div class="card" style="max-width:640px;margin-top:16px;">
-    <div class="label">新建安全组（initial_rules：入 22/ICMP，可留空只建空组）</div>
+    <div class="label">新建安全组（新组默认自带 SSH 登录和 ping 放行规则，也可以建空组）</div>
     <div class="form-row">
-      <input v-model="newForm.name" placeholder="组名 如 web-sg" style="width:160px" @keyup.enter="createGroup" />
+      <input v-model="newForm.name" placeholder="组名 如 web-sg（网站用）" style="width:160px" @keyup.enter="createGroup" />
       <input v-model="newForm.desc" placeholder="描述（可选）" style="min-width:240px" />
       <button class="btn" :disabled="creating || !newForm.name" @click="createGroup">{{ creating ? '创建中…' : '创建组' }}</button>
     </div>
     <p class="err" v-if="newErr">{{ newErr }}</p>
-    <p class="muted">规则目前由控制面预置（默认组含 SSH/ICMP 入向）；per-rule 管理接口随后续版本开放。</p>
+    <p class="muted">组内规则目前由平台预置；逐条增删规则的能力将在后续版本开放。</p>
   </div>
 
   <h2>安全组与规则</h2>
@@ -42,23 +45,23 @@
       <span class="tag gray" style="margin-left:10px;">{{ ruleCount(g.id) }} 条规则</span>
       <span class="mono muted" style="margin-left:10px;">{{ short(g.id) }} · v{{ g.version || '—' }}</span>
       <label v-if="vmId" style="float:right;font-size:13px;cursor:pointer;">
-        <input type="checkbox" :value="g.id" v-model="picked" /> 绑定到所选 VM
+        <input type="checkbox" :value="g.id" v-model="picked" /> 绑定到所选虚拟机
       </label>
     </div>
     <table v-if="rulesFor(g.id).length" style="margin-top:6px;">
-      <thead><tr><th>方向</th><th>协议</th><th>EtherType</th><th>远端 CIDR</th><th>端口</th></tr></thead>
+      <thead><tr><th>方向</th><th>协议</th><th>地址类型</th><th>来源地址段</th><th>端口</th></tr></thead>
       <tbody>
         <tr v-for="(r, i) in rulesFor(g.id)" :key="i">
-          <td><span class="tag" :class="r.direction === 'ingress' ? 'info' : 'purple'">{{ r.direction }}</span></td>
+          <td><span class="tag" :class="r.direction === 'ingress' ? 'info' : 'purple'">{{ r.direction === 'ingress' ? '入（放行访问进来）' : '出（允许访问出去）' }}</span></td>
           <td class="mono">{{ r.protocol }}</td>
-          <td class="mono">{{ r.ethertype }}</td>
+          <td class="mono">{{ r.ethertype === 'IPv4' ? 'IPv4' : 'IPv6' }}</td>
           <td class="mono">{{ r.remote_cidr }}</td>
-          <td class="mono">{{ r.port_from ? (r.port_from === r.port_to ? r.port_from : r.port_from + '-' + r.port_to) : 'any' }}</td>
+          <td class="mono">{{ r.port_from ? (r.port_from === r.port_to ? r.port_from : r.port_from + '-' + r.port_to) : '全部' }}</td>
         </tr>
       </tbody>
     </table>
   </div>
-  <p v-if="!groups.length" class="muted">暂无安全组。上方「新建安全组」创建首次需要的组。</p>
+  <p v-if="!groups.length" class="muted">暂无安全组。先在上方「新建安全组」创建一个，再绑定到虚拟机。</p>
 </template>
 
 <script setup>

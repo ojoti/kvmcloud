@@ -1,8 +1,9 @@
 // Package coredb kvmcloud_core 基线迁移（嵌入 DDL）与平台种子数据。
 //
-// 迁移顺序 001 → 002 → 003：002 头注释明确"after 001"（GRANT 依赖表先行存在），
-// 003 的列级授权依赖 002 建立的角色。每个文件自带 BEGIN/COMMIT，无参数 Exec 走
-// simple 协议整体执行；kvmcloud_core schema 已存在则整体跳过（幂等）。
+// 迁移顺序 001 → 002 → 003 → 004：002 头注释明确"after 001"（GRANT 依赖表先行
+// 存在），003 的列级授权依赖 002 建立的角色，004 为 Agent 命令 worker 授权
+// （独立文件幂等应用，新旧库同路径）。每个文件自带 BEGIN/COMMIT，无参数 Exec 走
+// simple 协议整体执行；kvmcloud_core schema 已存在则整体跳过 001-003（幂等）。
 //
 // 迁移账号需要 CREATEROLE（002 建角色）；权限不足时返回错误，装配方据此降级
 // 停用 coreapi（legacy 控制台不受影响）。
@@ -23,7 +24,7 @@ import (
 	"fmt"
 )
 
-//go:embed 001_schema.sql 002_roles.sql 003_images.sql
+//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql
 var ddl embed.FS
 
 // 固定种子 UUID（部署内唯一；勿在运行期变更）。
@@ -44,12 +45,25 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if exists {
-		return ensureImageDescriptionColumn(ctx, db)
+		if err := ensureImageDescriptionColumn(ctx, db); err != nil {
+			return err
+		}
+		// Agent 命令 worker 角色（004）与基线解耦：存量库也必须补授权，
+		// 否则 Agent 领取/回报在 RLS 下被拒绝（relation 权限错误）。
+		sqlText, err := ddl.ReadFile("004_worker_grants.sql")
+		if err != nil {
+			return err
+		}
+		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
+			return fmt.Errorf("coredb worker_grants: %w", err)
+		}
+		return nil
 	}
 	for _, step := range []struct{ name, file string }{
 		{"schema", "001_schema.sql"},
 		{"roles", "002_roles.sql"},
 		{"images", "003_images.sql"},
+		{"worker_grants", "004_worker_grants.sql"},
 	} {
 		sqlText, err := ddl.ReadFile(step.file)
 		if err != nil {

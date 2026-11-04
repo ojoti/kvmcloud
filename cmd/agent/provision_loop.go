@@ -100,12 +100,14 @@ func (pc *provisionClient) doTasks(req *http.Request) ([]provisionTask, error) {
 
 // handleTask 执行单个建机任务并回报。QoS 应用失败不改变 VM 状态（只记日志），
 // 带宽契约由后续对账补偿；建机失败才回报 error。
+// agentMu 与命令循环共享：qemu-img/virsh 操作全局串行，防并发争用。
 func (pc *provisionClient) handleTask(ctx context.Context, log *slog.Logger, prov *agentlib.Provisioner, tk provisionTask) {
 	spec := agentlib.ProvisionSpec{
 		VMID: tk.VMID, Name: tk.Name,
 		VCPUs: tk.VCPUs, MemMB: tk.MemMB, DiskGB: tk.DiskGB,
 		MinKbps: tk.MinKbps, MaxKbps: tk.MaxKbps,
 	}
+	agentMu.Lock()
 	perr := prov.Provision(spec)
 	if perr == nil {
 		if qerr := prov.ApplyQoS(spec); qerr != nil {
@@ -117,6 +119,7 @@ func (pc *provisionClient) handleTask(ctx context.Context, log *slog.Logger, pro
 	} else {
 		log.Warn("vm provision failed", "vm_id", tk.VMID, "name", tk.Name, "err", perr)
 	}
+	agentMu.Unlock()
 
 	payload, _ := json.Marshal(map[string]any{
 		"node_id": pc.nodeID,

@@ -1,40 +1,44 @@
 <template>
   <h1>端口带宽策略</h1>
+  <p class="muted">
+    这里是每台虚拟机网卡的"限速卡"：<b>保障</b>是答应给它的最低速度，<b>上限</b>是最多能跑到多快。
+    挂了共享池的机器还能临时"借用"池里的空闲带宽，忙完自动归还。
+  </p>
   <table v-if="policies.length">
     <thead><tr>
-      <th>策略</th><th>VNIC</th><th>方向</th><th>保障 (min)</th><th>上限 (max)</th><th>当前 ceil</th><th>优先级</th><th>状态</th><th>共享池</th><th>操作</th>
+      <th>策略</th><th>虚拟机网卡</th><th>方向</th><th>保障</th><th>上限</th><th>当前速度上限</th><th>优先级</th><th>状态</th><th>共享池</th><th>操作</th>
     </tr></thead>
     <tbody>
       <tr v-for="p in policies" :key="p.id">
         <td class="mono">{{ short(p.id) }}</td>
         <td class="mono">{{ short(p.vnic_id) }}</td>
-        <td>{{ p.direction }}</td>
+        <td>{{ p.direction === 'egress' ? '出向' : p.direction === 'ingress' ? '入向' : p.direction }}</td>
         <td class="mono">{{ fmtKbps(p.min_kbps) }}</td>
         <td class="mono">{{ fmtKbps(p.max_kbps) }}</td>
-        <td class="mono" :class="p.current_ceil_kbps > p.min_kbps ? '' : 'muted'">{{ fmtKbps(p.current_ceil_kbps ?? p.min_kbps) }}</td>
-        <td class="mono">{{ p.priority }}</td>
-        <td><span class="tag" :class="p.state === 'borrowing' ? 'warn' : 'ok'">{{ p.state }}</span></td>
+        <td class="mono" :class="p.current_ceil_kbps > p.min_kbps ? '' : 'muted'" title="带共享池的机器：正常=上限，借用了池带宽=更大">{{ fmtKbps(p.current_ceil_kbps ?? p.min_kbps) }}</td>
+        <td class="mono" title="带宽紧张时，优先级高的先保">{{ p.priority }}</td>
+        <td><span class="tag" :class="p.state === 'borrowing' ? 'warn' : 'ok'">{{ policyStateZh(p.state) }}</span></td>
         <td class="mono">{{ p.shared_pool_id ? short(p.shared_pool_id) : '—' }}</td>
         <td>
           <button class="btn ghost" @click="borrow(p)">借用</button>
-          <button class="btn ghost" @click="release(p)" :disabled="p.state !== 'borrowing'">回收</button>
+          <button class="btn ghost" @click="release(p)" :disabled="p.state !== 'borrowing'">归还</button>
         </td>
       </tr>
     </tbody>
   </table>
-  <p v-else-if="policiesLoaded" class="muted">暂无策略：创建 VM 时带 min_kbps/shared_pool_id 自动生成。</p>
+  <p v-else-if="policiesLoaded" class="muted">暂无策略。创建虚拟机时填写保障带宽或选择共享池，会自动生成。</p>
   <p v-else class="muted">策略数据加载中…</p>
 
   <div v-if="borrowing" class="card" style="margin-top:20px; max-width:480px;">
-    <div class="label">借用请求 — {{ short(borrowing.id) }}（池余量不足时自动抢占低优先级）</div>
+    <div class="label">向共享池借用带宽 — {{ short(borrowing.id) }}（池里空闲带宽不够时，会自动挤占优先级更低的借用者）</div>
     <div class="form-row">
-      <input v-model.number="borrowKbps" type="number" min="1" placeholder="请求 Kbps" />
+      <input v-model.number="borrowKbps" type="number" min="1" placeholder="借多少（Kbps）" />
       <button class="btn" :disabled="busy" @click="doBorrow">{{ busy ? '提交中…' : '提交' }}</button>
     </div>
     <p class="err" v-if="error">{{ error }}</p>
   </div>
 
-  <h2>借用/抢占事件</h2>
+  <h2>借用 / 抢占记录</h2>
   <table v-if="events.length">
     <thead><tr><th>时间</th><th>策略</th><th>请求</th><th>授予</th><th>结果</th></tr></thead>
     <tbody>
@@ -43,21 +47,21 @@
         <td class="mono">{{ short(e.policy_id) }}</td>
         <td class="mono">{{ fmtKbps(e.requested_kbps) }}</td>
         <td class="mono">{{ fmtKbps(e.granted_kbps) }}</td>
-        <td><span class="tag" :class="e.reason === 'granted' ? 'ok' : e.reason === 'preempted' ? 'warn' : 'bad'">{{ e.reason }}</span></td>
+        <td><span class="tag" :class="e.reason === 'granted' ? 'ok' : e.reason === 'preempted' ? 'warn' : 'bad'">{{ borrowReasonZh(e.reason) }}</span></td>
       </tr>
     </tbody>
   </table>
-  <p v-else class="muted">暂无事件。</p>
+  <p v-else class="muted">暂无记录。发生借用或抢占后会在这里留下记录。</p>
 
-  <!-- ==================== VM 带宽监控（新架构只读指标） ==================== -->
-  <h2>VM 带宽监控</h2>
+  <!-- ==================== 虚拟机带宽监控（实时曲线） ==================== -->
+  <h2>虚拟机带宽监控</h2>
   <div class="form-row">
     <select v-model="metricVm" style="min-width:260px">
       <option value="">选择虚拟机</option>
       <option v-for="v in vmOptions" :key="v.id" :value="v.id">{{ v.name }}（{{ stateZh(v.state) }}）</option>
     </select>
-    <span class="tag warn" v-if="metrics && metrics.stale">数据延迟（stale）</span>
-    <span class="muted" v-if="metrics">采集于 {{ fmtTime(metrics.collected_at) }} · 10s 自动刷新</span>
+    <span class="tag warn" v-if="metrics && metrics.stale">数据有延迟</span>
+    <span class="muted" v-if="metrics">采集于 {{ fmtTime(metrics.collected_at) }} · 每 10 秒自动刷新</span>
     <span class="muted" v-if="metricsVmName">实例：{{ metricsVmName }}</span>
   </div>
   <div v-if="metricVm && metrics && metrics.samples && metrics.samples.length" class="card" style="max-width:720px;">
@@ -68,14 +72,13 @@
         stroke="#facc15" stroke-dasharray="4 4" stroke-width="1" />
     </svg>
     <div class="muted" style="margin-top:6px;">
-      <span class="tag info">出向 egress</span> <span class="tag purple">入向 ingress</span>
-      <span v-if="thY() >= 0" class="tag warn">上限阈值（max_kbps）</span>
+      <span class="tag info">出向（这台机器往外发）</span> <span class="tag purple">入向（往这台机器收）</span>
+      <span v-if="thY() >= 0" class="tag warn">上限线（max_kbps）</span>
       · 峰值出向 {{ fmtKbps(peak('egress_kbps')) }}
     </div>
   </div>
   <p v-else-if="metricVm" class="muted">
-    暂无指标数据（metrics_unavailable / invalid_metrics）：带宽指标由 Agent 采集上报 Redis，
-    数据管道尚未在本版本实现，接口与图表已就绪。
+    暂无曲线数据：带宽指标尚未接入数据管道，接口和图表已就绪；不影响限速和借用的正常使用。
   </p>
   <p v-else class="muted">选择虚拟机查看实时曲线。</p>
 </template>
@@ -83,7 +86,7 @@
 <script setup>
 import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
 import { api, fmtKbps, short } from '../api.js'
-import { toastErr, errText, vmStateZh as stateZh, fmtTime } from '../ui.js'
+import { toastErr, errText, vmStateZh as stateZh, fmtTime, policyStateZh, borrowReasonZh } from '../ui.js'
 
 const policies = ref([]), events = ref([])
 const policiesLoaded = ref(false)
@@ -154,7 +157,7 @@ async function doBorrow() {
     toastOk('借用请求已受理')
     await load()
   } catch (e) {
-    error.value = e.data && e.data.code === 'insufficient_bandwidth' ? `抢占后仍不足：${e.message}` : errText(e, '借用失败')
+    error.value = e.data && e.data.code === 'insufficient_bandwidth' ? `池里空闲带宽不够借这么多（抢占后仍不足）。可降低借用量、换共享余量更大的池试试。` : errText(e, '借用失败')
     toastErr(error.value)
   } finally { busy.value = false }
 }

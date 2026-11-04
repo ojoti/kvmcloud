@@ -25,10 +25,14 @@ info()  { echo "${GREEN}[INFO]${NC} $*"; }
 warn()  { echo "${YELLOW}[WARN]${NC} $*"; }
 die()   { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
-VERSION="${KC_VERSION:-v0.3.0}"
+VERSION="${KC_VERSION:-v0.4.0}"
 KC_MIRROR="${KC_MIRROR:-cdn}"             # cdn（默认，海外自建分发站）| gitee | github
 API_ADDR="http://127.0.0.1:8080"          # 控制面 API 反代目标
 WEB_ROOT="/var/www/kvmcloud"
+CONSOLE_PORT=""                            # 随机控制台对外端口（默认自动取 20000-39999）
+CONSOLE_BASE=""                            # 随机后台路径（默认自动生成 /u-<8hex>）
+CONSOLE_DOMAIN=""                          # 可选域名：提供时走 acme.sh 签 Let's Encrypt 证书
+KC_SKIP_TLS="${KC_SKIP_TLS:-0}"            # 1=跳过证书签发（内网/CDN 场景）
 
 usage() {
     cat <<'EOF'
@@ -37,11 +41,14 @@ usage() {
     && sudo bash /tmp/kc-web.sh
 
 选项:
-  --api-addr ADDR   控制面 API 反代目标（默认 http://127.0.0.1:8080；
-                    控制面在其它机器时填 http://IP:8080）
-  --mirror SRC      下载通道：cdn | gitee | github（默认 cdn）
-  --version VER     发行版本（默认 v0.3.0）
-环境变量: KC_VERSION、KC_MIRROR
+  --api-addr ADDR    控制面 API 反代目标（默认 http://127.0.0.1:8080；
+                     控制面在其它机器时填 http://IP:8080）
+  --mirror SRC       下载通道：cdn | gitee | github（默认 cdn）
+  --version VER      发行版本（默认 v0.4.0）
+  --domain NAME      控制台域名（可选）。提供后自动用 acme.sh 签发 Let's Encrypt
+                     证书并以 https <域名> 发布；不提供则 http 随机端口。
+  --port N           控制台端口（仅 --domain 未提供时生效；默认随机 20000-39999）
+环境变量: KC_VERSION、KC_MIRROR、KC_SKIP_TLS=1（跳过证书签发）
 EOF
 }
 
@@ -50,6 +57,8 @@ while [[ $# -gt 0 ]]; do
         --api-addr) API_ADDR="$2"; shift 2 ;;
         --mirror)   KC_MIRROR="$2"; shift 2 ;;
         --version)  VERSION="$2"; shift 2 ;;
+        --domain)   CONSOLE_DOMAIN="$2"; shift 2 ;;
+        --port)     CONSOLE_PORT="$2"; shift 2 ;;
         -h|--help)  usage; exit 0 ;;
         *)          die "未知参数: $1（--help 查看用法）" ;;
     esac
@@ -60,6 +69,21 @@ case "$KC_MIRROR" in cdn|gitee|github) ;; *) die "mirror 只支持 cdn|gitee|git
 # 反代目标限制协议 + 主机字符集，杜绝 Location 头注入；path 不允许（后缀拼接语义）
 [[ "$API_ADDR" =~ ^https?://[A-Za-z0-9._-]+(\[[0-9A-Fa-f:]+\])?(:[0-9]+)?$ ]] || die "api-addr 非法: $API_ADDR（仅允许 http(s)://host[:port]，不带路径）"
 [[ "$(id -u)" -eq 0 ]] || die "请以 root 运行：sudo bash /tmp/kc-web.sh"
+
+# 域名字符集校验（防注入 nginx/acme 参数）
+if [[ -n "$CONSOLE_DOMAIN" ]]; then
+    [[ "$CONSOLE_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]] \
+        || die "域名非法: $CONSOLE_DOMAIN"
+fi
+# 随机端口 + 随机后台路径（不经过 --port/--domain 的默认路径）
+rand_port() { shuf -i 20000-39999 -n 1 2>/dev/null || echo $((RANDOM % 20000 + 20000)); }
+rand_base() { echo "/u-$(head -c 64 /dev/urandom | od -An -tx1 | tr -d ' \n' | head -c 8)"; }
+if [[ -z "$CONSOLE_DOMAIN" && "$KC_SKIP_TLS" != "1" ]]; then
+    [[ "$CONSOLE_PORT" =~ ^[0-9]+$ ]] || CONSOLE_PORT="$(rand_port)"
+    [[ "$CONSOLE_PORT" =~ ^[0-9]+$ && "$CONSOLE_PORT" -ge 1024 && "$CONSOLE_PORT" -le 65535 ]] \
+        || die "端口非法: $CONSOLE_PORT（1024-65535）"
+    [[ -n "$CONSOLE_BASE" ]] || CONSOLE_BASE="$(rand_base)"
+fi
 
 command -v curl >/dev/null || command -v wget >/dev/null || die "需要 curl 或 wget"
 command -v tar >/dev/null || die "需要 tar"
@@ -147,19 +171,109 @@ for f in "$ENABLED"/* "${SITES_DIR}"/*.conf; do
     base="$(basename "$f")"
     [[ "$base" == "kvmcloud.conf" ]] && continue
     if grep -qs "listen[^;]*default_server" "$f"; then OTHER_DEFAULT=1; fi
-done
+done 2>/dev/null || true
 if [[ $OTHER_DEFAULT -eq 1 ]]; then
-    DEFAULT_OPT=""
     warn "已有其它 default_server 站点：kvmcloud 以 server_name 匹配"
-else
-    DEFAULT_OPT="default_server"
 fi
+DEFAULT_OPT=""
+if [[ $OTHER_DEFAULT -ne 1 ]]; then DEFAULT_OPT="default_server"; fi
+
+# ---- 三种发布模式 ----
+# 域名模式: 以 CONSOLE_DOMAIN 为 server_name，acme.sh 签 Let's Encrypt 证书，listen 443 ssl
+# TLS 跳过: KC_SKIP_TLS=1， listen 80 / 默认 server_name（内网或前置 CDN 场景）
+# 默认模式: listen 随机端口 CONSOLE_PORT，SPA/API 挂在随机路径 CONSOLE_BASE 下
+TLS_CERT=""; TLS_KEY=""
+if [[ -n "$CONSOLE_DOMAIN" ]]; then
+    SERVER_NAME="$CONSOLE_DOMAIN"
+    API_BASE="/"
+    LISTEN_PORT="80"
+elif [[ "$KC_SKIP_TLS" == "1" ]]; then
+    SERVER_NAME="_ kvmcloud.local"
+    API_BASE="/"
+    LISTEN_PORT="80"
+else
+    SERVER_NAME="_"
+    API_BASE="$CONSOLE_BASE"
+    LISTEN_PORT="$CONSOLE_PORT"
+fi
+if [[ -n "$CONSOLE_DOMAIN" && "$KC_SKIP_TLS" != "1" ]]; then
+    # ---- 证书签发：acme.sh standalone（HTTP-01 走本安装器占位的 80 站点）----
+    if ! command -v acme.sh >/dev/null 2>&1 && [[ ! -s /root/.acme.sh/acme.sh ]]; then
+        info "安装 acme.sh（Let's Encrypt 客户端）"
+        export DEBIAN_FRONTEND=noninteractive
+        (command -v apt-get >/dev/null && apt-get install -y -qq socat cron >/dev/null) || \
+        (command -v dnf >/dev/null && dnf install -y -q socat cronie >/dev/null) || \
+        (command -v yum >/dev/null && yum install -y -q socat cronie >/dev/null) || true
+        curl -fsSL --proto '=https' https://get.acme.sh -o /tmp/getacme.sh 2>/dev/null \
+            && sh /tmp/getacme.sh >/dev/null 2>&1 || die "acme.sh 安装失败，无法为 ${CONSOLE_DOMAIN} 签发证书"
+    fi
+    ACME="/root/.acme.sh/acme.sh"
+    [[ -s "$ACME" ]] || ACME="$(command -v acme.sh)"
+    [[ -n "$ACME" && -s "$ACME" ]] || die "acme.sh 不可用"
+    CERT_DIR="/etc/nginx/ssl/${CONSOLE_DOMAIN}"
+    mkdir -p "$CERT_DIR"
+    info "签发 Let's Encrypt 证书（HTTP-01，需 ${CONSOLE_DOMAIN} 已解析到本机且 80 可出网）"
+    "$ACME" --issue -d "$CONSOLE_DOMAIN" --standalone --install-cert "$CONSOLE_DOMAIN" \
+        --key-file       "$CERT_DIR/key.pem" \
+        --fullchain-file "$CERT_DIR/fullchain.pem" \
+        --reloadcmd      "systemctl reload nginx 2>/dev/null || systemctl restart nginx" \
+        --server letsencrypt >/dev/null 2>&1 \
+        || die "证书签发失败：检查 ${CONSOLE_DOMAIN} DNS 解析与 80 端口可达性（或改用 KC_SKIP_TLS=1）"
+    TLS_CERT="$CERT_DIR/fullchain.pem"
+    TLS_KEY="$CERT_DIR/key.pem"
+fi
+
 cat > "${SITES_DIR}/kvmcloud.conf" <<CONF
 server {
-    listen 80 ${DEFAULT_OPT};
-    server_name _ kvmcloud.local;
+    listen ${LISTEN_PORT} ${DEFAULT_OPT};
+    server_name ${SERVER_NAME};
     root ${WEB_ROOT};
     index index.html;
+    access_log /var/log/nginx/kvmcloud.access.log;
+
+    location /api/ {
+        proxy_pass ${API_ADDR};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_read_timeout 30s;
+    }
+    location = /healthz {
+        proxy_pass ${API_ADDR}/healthz;
+        access_log off;
+    }
+CONF
+# 随机后台路径模式：把 /u-<hex>/ 整段映射为 SPA 根（root 试文件 → 失败回 index.html）
+if [[ "$API_BASE" != "/" ]]; then
+    cat >> "${SITES_DIR}/kvmcloud.conf" <<CONF
+    location ${API_BASE}/ {
+        alias ${WEB_ROOT}/;
+        try_files \$uri \$uri/ ${API_BASE}/index.html;
+    }
+CONF
+fi
+cat >> "${SITES_DIR}/kvmcloud.conf" <<CONF
+    location / { try_files \$uri \$uri/ /index.html; }
+}
+CONF
+# HTTPS 站点（域名模式）：443 + ssl 证书 + API 反代同根；整体重写覆盖上面的 HTTP 配置，
+# 80 站点仅保留 acme HTTP-01 与 301 跳转
+if [[ -n "$TLS_CERT" ]]; then
+    cat > "${SITES_DIR}/kvmcloud.conf" <<CONF
+server {
+    listen 80;
+    server_name ${CONSOLE_DOMAIN};
+    location /.well-known/acme-challenge/ { root /var/www/html; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${CONSOLE_DOMAIN};
+    root ${WEB_ROOT};
+    index index.html;
+    ssl_certificate     ${TLS_CERT};
+    ssl_certificate_key ${TLS_KEY};
+    ssl_protocols TLSv1.2 TLSv1.3;
     access_log /var/log/nginx/kvmcloud.access.log;
 
     location /api/ {
@@ -175,6 +289,7 @@ server {
     location / { try_files \$uri \$uri/ /index.html; }
 }
 CONF
+fi
 if [[ -n "$ENABLED" ]]; then
     # 仅移除发行版默认示例站（Debian default）；用户自建站点不动
     rm -f "$ENABLED/default"
@@ -186,18 +301,38 @@ systemctl reload nginx 2>/dev/null || systemctl restart nginx
 
 # ---------------- 4) 验活 ----------------
 sleep 1
-code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1/)
-api=$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1/api/v1/nodes)
-spa=$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1/vms)
 ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+if [[ -n "$TLS_CERT" ]]; then
+    # HTTPS 域名模式：同根，/api/ 反代不受后台路径影响
+    code=$(curl -sk -o /dev/null -w '%{http_code}' -m 5 "https://${CONSOLE_DOMAIN}/" \
+        --resolve "${CONSOLE_DOMAIN}:443:127.0.0.1")
+    api=$(curl -sk -o /dev/null -w '%{http_code}' -m 5 "https://${CONSOLE_DOMAIN}/api/v1/nodes" \
+        --resolve "${CONSOLE_DOMAIN}:443:127.0.0.1")
+    spa=$code
+    ACCESS_URL="https://${CONSOLE_DOMAIN}/"
+    LISTEN_DESC="域名 ${CONSOLE_DOMAIN}（证书自动续期：acme.sh cron）"
+else
+    # 随机端口 + 随机后台路径模式；API 反代仍固定 /api/（SPA 注入的 base 前缀不需特别配置）
+    code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:${LISTEN_PORT}${API_BASE}/")
+    api=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:${LISTEN_PORT}/api/v1/nodes")
+    spa=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:${LISTEN_PORT}${API_BASE}/vms")
+    ACCESS_URL="http://${ip}:${LISTEN_PORT}${API_BASE}/"
+    LISTEN_DESC="端口 ${LISTEN_PORT}，后台路径 ${API_BASE}"
+fi
 
 echo
 echo "${CYAN}──────────────────────────────────────────────────────────${NC}"
 echo "${GREEN}  kvmcloud 控制台 ${VERSION} 安装完成${NC}"
 echo "${CYAN}──────────────────────────────────────────────────────────${NC}"
-echo "  页面       : http://${ip}/   (index=$code spa=$spa)"
+echo "  页面       : ${ACCESS_URL}   (index=$code spa=$spa)"
+echo "  监听       : ${LISTEN_DESC}"
 echo "  API 反代   : ${API_ADDR}  (/api/* → $api；502=控制面未启动)"
 echo "  页面目录   : ${WEB_ROOT}（重新安装直接重跑本脚本即覆盖升级）"
+if [[ -n "$TLS_CERT" ]]; then
+    echo "  证书       : /etc/nginx/ssl/${CONSOLE_DOMAIN}/（acme.sh 自动续期）"
+else
+    echo "  提示       : 后台路径唯一入口为上述 URL；/ 根路径无页面。"
+fi
 if [[ "$api" != "200" ]]; then
     warn "API 反代返回 ${api}：本机 8080 未运行控制面。"
     echo "  下一步     : 先跑主控安装（all-in-one/control），再回来刷新页面："

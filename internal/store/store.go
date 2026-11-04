@@ -109,6 +109,7 @@ var nodeCols = []string{
 	"cpu_overcommit_ratio", "mem_overcommit_ratio", "disk_overcommit_ratio", "bw_overcommit_ratio",
 	"allocated_vcpus", "allocated_mem_mb", "allocated_disk_gb", "allocated_min_kbps",
 	"created_at",
+	"COALESCE(region, '')",
 }
 
 func scanNode(row sq.RowScanner) (*model.Node, error) {
@@ -118,7 +119,7 @@ func scanNode(row sq.RowScanner) (*model.Node, error) {
 		&n.PhysicalVCPUs, &n.PhysicalMemMB, &n.PhysicalDiskGB, &n.PhysicalNICBwKbps,
 		&n.CPUOvercommitRatio, &n.MemOvercommitRatio, &n.DiskOvercommitRatio, &n.BWOvercommitRatio,
 		&n.AllocatedVCPUs, &n.AllocatedMemMB, &n.AllocatedDiskGB, &n.AllocatedMinKbps,
-		&n.CreatedAt); err != nil {
+		&n.CreatedAt, &n.Region); err != nil {
 		return nil, err
 	}
 	if clusterID.Valid {
@@ -137,7 +138,7 @@ func scanNodes(rows *sql.Rows) ([]*model.Node, error) {
 			&n.PhysicalVCPUs, &n.PhysicalMemMB, &n.PhysicalDiskGB, &n.PhysicalNICBwKbps,
 			&n.CPUOvercommitRatio, &n.MemOvercommitRatio, &n.DiskOvercommitRatio, &n.BWOvercommitRatio,
 			&n.AllocatedVCPUs, &n.AllocatedMemMB, &n.AllocatedDiskGB, &n.AllocatedMinKbps,
-			&n.CreatedAt); err != nil {
+			&n.CreatedAt, &n.Region); err != nil {
 			return nil, err
 		}
 		if clusterID.Valid {
@@ -177,12 +178,16 @@ func (s *Store) CreateNode(ctx context.Context, n *model.Node) error {
 		n.CreatedAt = time.Now().UTC()
 	}
 	_, err = qb.Insert("nodes").
-		Columns(nodeCols...).
+		Columns("id", "hostname", "cluster_id", "status",
+			"physical_vcpus", "physical_mem_mb", "physical_disk_gb", "physical_nic_bandwidth_kbps",
+			"cpu_overcommit_ratio", "mem_overcommit_ratio", "disk_overcommit_ratio", "bw_overcommit_ratio",
+			"allocated_vcpus", "allocated_mem_mb", "allocated_disk_gb", "allocated_min_kbps",
+			"created_at", "region").
 		Values(n.ID, n.Hostname, n.ClusterID, n.Status,
 			n.PhysicalVCPUs, n.PhysicalMemMB, n.PhysicalDiskGB, n.PhysicalNICBwKbps,
 			n.CPUOvercommitRatio, n.MemOvercommitRatio, n.DiskOvercommitRatio, n.BWOvercommitRatio,
 			n.AllocatedVCPUs, n.AllocatedMemMB, n.AllocatedDiskGB, n.AllocatedMinKbps,
-			n.CreatedAt).
+			n.CreatedAt, n.Region).
 		RunWith(s.db).ExecContext(ctx)
 	if err != nil {
 		if isUniqueViolation(err) { // 并发注册竞态：回读已有节点
@@ -332,9 +337,74 @@ func (s *Store) SetNodeRatios(ctx context.Context, nodeID string, cpu, mem, disk
 	return nil
 }
 
+// SetNodeRegion 设置节点位置标签（仪表盘地图定位用；合法值域 = 已知地区表）。
+func (s *Store) SetNodeRegion(ctx context.Context, nodeID, region string) error {
+	if _, ok := regionCoords[region]; !ok {
+		return fmt.Errorf("%w: unknown region %q", ErrConflict, region)
+	}
+	res, err := qb.Update("nodes").Set("region", region).
+		Where(sq.Eq{"id": nodeID}).
+		RunWith(s.db).ExecContext(ctx)
+	if err != nil {
+		return err
+	}
+	if rowsAffected(res) == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// regionCoords 已知位置标签 → 等距圆柱投影地图坐标（经度 -180..180，纬度 -90..90）。
+// 地图渲染把它线性映射到 SVG 视口；用小写规范名，前端展示同值。
+var regionCoords = map[string][2]float64{
+	"jamaica":    {-77.3, 18.1},
+	"miami":      {-80.2, 25.8},
+	"atlanta":    {-84.4, 33.7},
+	"dallas":     {-96.8, 32.8},
+	"denver":     {-105.0, 39.7},
+	"seattle":    {-122.3, 47.6},
+	"city of guatemala": {-90.5, 14.6},
+	"panama city": {-79.5, 9.0},
+	"kingston":   {-76.3, 18.0},
+	"havana":     {-82.4, 23.1},
+	"santo domingo": {-69.9, 18.5},
+	"san juan":   {-66.1, 18.5},
+	"bogota":     {-74.1, 4.7},
+	"medellin":   {-75.6, 6.2},
+	"lima":       {-77.0, -12.0},
+	"santiago":   {-70.7, -33.5},
+	"buenos aires": {-58.4, -34.6},
+	"sao paulo":  {-46.6, -23.6},
+	"mexico city": {-99.1, 19.4},
+	"new york":   {-74.0, 40.7},
+	"chicago":    {-87.6, 41.9},
+	"los angeles": {-118.2, 34.1},
+	"toronto":    {-79.4, 43.7},
+	"london":     {-0.1, 51.5},
+	"frankfurt":  {8.7, 50.1},
+	"amsterdam":  {4.9, 52.4},
+	"paris":      {2.4, 48.9},
+	"madrid":     {-3.7, 40.4},
+	"warsaw":     {21.0, 52.2},
+	"istanbul":   {29.0, 41.0},
+	"dubai":      {55.3, 25.3},
+	"singapore":  {103.8, 1.4},
+	"hong kong":  {114.2, 22.3},
+	"tokyo":      {139.7, 35.7},
+	"seoul":      {127.0, 37.6},
+	"shanghai":   {121.5, 31.2},
+	"beijing":    {116.4, 39.9},
+	"sydney":     {151.2, -33.9},
+	"auckland":   {174.8, -36.9},
+	"johannesburg": {28.0, -26.2},
+	"lagos":      {3.4, 6.5},
+	"nairobi":    {36.8, -1.3},
+	"mumbai":     {72.9, 19.1},
+	"delhi":      {77.1, 28.6},
+}
+
 // SetNodeStatus 更新节点状态（心跳超时置 offline 等）。
-func (s *Store) SetNodeStatus(ctx context.Context, nodeID, status string) error {
-	res, err := qb.Update("nodes").Set("status", status).
+func (s *Store) SetNodeStatus(ctx context.Context, nodeID, status string) error {	res, err := qb.Update("nodes").Set("status", status).
 		Where(sq.Eq{"id": nodeID}).RunWith(s.db).ExecContext(ctx)
 	if err != nil {
 		return err

@@ -1,0 +1,490 @@
+package coreapi
+
+// Agent 命令投递通道（outbox → Agent HTTP 拉取）：
+//
+//	AgentResolveNodeIDByHostname legacy 节点身份 → core 节点 id（两表无双写桥）；
+//	AgentClaimCommands           按 node 领取未发布事件（SKIP LOCKED + 租约）并富化 payload；
+//	AgentCommandReport           回报执行结果 → outbox 置 published + tasks 状态推进。
+//
+// 与租户写路径的关系：ReinstallVM/PowerVM 等端点只负责「事务落 tasks+outbox +
+// 幂等 202」，绝不直接触达 Agent；本文件是唯一的投递出口（设计文档 §3 的
+// JetStream relay 的最小进程内等价物——HTTP 拉取，无新消息库依赖）。
+//
+// 数据库连接：领取/回报需要 004_worker_grants.sql 的列级 UPDATE 与 worker 角色
+// RLS 策略，走 CommandDB（部署可选注入 KVMCLOUD_CORE_WORKER_DSN）；缺省回退
+// a.DB（迁移属主连接，开发环境即具备权限；加固部署应显式配置 worker DSN）。
+//
+// 幂等/重投语义（与 core-design.md §3 对齐）：
+//   - 领取：租约 30 分钟；Agent 未回报则租约过期后可被重新领取（attempts 递增）；
+//   - 回报：无论成败事件一律置 published（失败任务有终态，不自动重跑破坏性操作）；
+//     已终态任务重复回报幂等 200（ack 丢失后 Agent 重试路径）。
+//   - 重装等执行器自身幂等（重跑 = 重建盘），重复投递安全。
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	sq "github.com/Masterminds/squirrel"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+)
+
+// commandLease 单次领取的执行租约：覆盖镜像下载（上限 2h）之外的最长常规执行；
+// 超过租约未回报的事件可被重新领取（执行器幂等，重跑安全）。
+const commandLease = 30 * time.Minute
+
+// commandClaimLimit 单次领取上限（Agent 侧串行执行，批小轮询勤）。
+const commandClaimLimit = 8
+
+// AgentCommandError 带期望 HTTP 状态的命令通道错误（legacy 层 handler 透传）。
+type AgentCommandError struct {
+	Status int
+	Code   string
+}
+
+func (e *AgentCommandError) Error() string { return e.Code }
+
+// commandDB worker 连接：显式注入优先，缺省回退主连接（当前部署单一 DSN）。
+func (a *API) commandDB() *sql.DB {
+	if a.CommandDB != nil {
+		return a.CommandDB
+	}
+	return a.DB
+}
+
+// AgentCommand 下发给 Agent 的一条命令（payload 已按 kind 富化）。
+type AgentCommand struct {
+	EventID  uuid.UUID       `json:"event_id"`
+	TaskID   uuid.UUID       `json:"task_id"`
+	VMID     uuid.UUID       `json:"vm_id"`
+	TenantID uuid.UUID       `json:"tenant_id"`
+	Kind     string          `json:"kind"`
+	Payload  json.RawMessage `json:"payload"`
+}
+
+// imageRef 重装镜像的下载信息（服务端解析，Agent 不接收租户输入 URL）。
+type imageRef struct {
+	URL          string   `json:"url,omitempty"`      // 本地名路径（local_images → remote_images）
+	PoolRef      string   `json:"pool_ref,omitempty"` // 目录镜像路径（images.storage_ref，节点共享镜像池时可用）
+	SHA256       string   `json:"sha256,omitempty"`
+	Format       string   `json:"format,omitempty"`
+	SizeBytes    int64    `json:"size_bytes,omitempty"`
+	SizeLimit    int64    `json:"size_limit,omitempty"`
+	AllowDomains []string `json:"allow_domains,omitempty"`
+	OSType       string   `json:"os_type,omitempty"`
+}
+
+// AgentResolveNodeIDByHostname legacy node_id → kvmcloud_core.nodes.id。
+// Agent 注册/心跳持有 legacy 节点身份；coreapi 的 VM/任务挂在 core 节点表上，
+// 两表目前无双写桥接，以 hostname（两表各自 UNIQUE(cluster_id, hostname)）为解析键。
+// 未纳管（core 表无该 hostname）返回 uuid.Nil，调用方按空队列处理。
+// nodes 为平台级表（无租户 RLS），主连接即可读（002_roles.sql 的 SELECT 授权）；
+// 单行读也走短事务，维持「语句必须在事务内」的连接级不变量。
+func (a *API) AgentResolveNodeIDByHostname(ctx context.Context, hostname string) (uuid.UUID, error) {
+	tx, err := a.DB.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return uuid.Nil, err
+	}
+	defer tx.Rollback()
+	sqlText, args, err := query.Select("id").From("kvmcloud_core.nodes").
+		Where(sq.Eq{"hostname": hostname}).
+		OrderBy("created_at").Limit(1).ToSql()
+	if err != nil {
+		return uuid.Nil, err
+	}
+	var id uuid.UUID
+	if err = tx.QueryRowContext(ctx, sqlText, args...).Scan(&id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return uuid.Nil, nil
+		}
+		return uuid.Nil, err
+	}
+	return id, tx.Commit()
+}
+
+// AgentClaimCommands 领取（SKIP LOCKED + 租约）并富化 payload；同时把对应任务
+// 推进到 running（仅 pending 态，不覆盖终态）。
+func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit int) ([]AgentCommand, error) {
+	if limit <= 0 || limit > commandClaimLimit {
+		limit = commandClaimLimit
+	}
+	tx, err := a.commandDB().BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	// 领取：行级 SKIP LOCKED 防多控制面副本重复投递；租约列 004 已授权 UPDATE。
+	claimSQL, args, err := query.Update("kvmcloud_core.outbox_events").
+		Set("lease_owner", nodeID.String()).
+		Set("lease_until", sq.Expr("now() + (? * interval '1 second')", int(commandLease.Seconds()))).
+		Set("attempts", sq.Expr("attempts + 1")).
+		Where("id IN (SELECT id FROM kvmcloud_core.outbox_events WHERE node_id = ? "+
+			"AND published_at IS NULL AND next_attempt_at <= now() "+
+			"AND (lease_until IS NULL OR lease_until < now()) "+
+			"ORDER BY created_at LIMIT ? FOR UPDATE SKIP LOCKED)",
+			nodeID.String(), limit).
+		Suffix("RETURNING id, tenant_id, task_id, payload").
+		ToSql()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, claimSQL, args...)
+	if err != nil {
+		return nil, err
+	}
+	type claimed struct {
+		id, tenantID, taskID uuid.UUID
+		payload              []byte
+	}
+	claimedEvents := make([]claimed, 0, limit)
+	for rows.Next() {
+		var c claimed
+		if err = rows.Scan(&c.id, &c.tenantID, &c.taskID, &c.payload); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		claimedEvents = append(claimedEvents, c)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]AgentCommand, 0, len(claimedEvents))
+	for _, ev := range claimedEvents {
+		var kind, vmID string
+		var rootDiskGib sql.NullInt64
+		// kind/vm_id 在 tasks 行上；worker 角色对 tasks 有 SELECT（004）。
+		err = row(ctx, tx, query.Select("kind", "vm_id").
+			From("kvmcloud_core.tasks").
+			Where(sq.Eq{"id": ev.taskID.String(), "tenant_id": ev.tenantID.String()}).
+			Where("state IN ('pending','running')"), &kind, &vmID)
+		if errors.Is(err, sql.ErrNoRows) {
+			// 任务已终态（回报先行于重投）：直接发布事件并跳过。
+			if _, err = exec(ctx, tx, query.Update("kvmcloud_core.outbox_events").
+				Set("published_at", sq.Expr("now()")).
+				Where(sq.Eq{"id": ev.id.String()})); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		vmUUID := uuid.Nil
+		if vmID != "" {
+			vmUUID, _ = uuid.Parse(vmID)
+		}
+		if kind == "vm.reinstall" && vmUUID != uuid.Nil {
+			if err = row(ctx, tx, query.Select("root_disk_gib").From("kvmcloud_core.vms").
+				Where(sq.Eq{"id": vmUUID.String()}), &rootDiskGib); err != nil &&
+				!errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+		}
+
+		payload := ev.payload
+		if kind == "vm.reinstall" {
+			payload, err = a.enrichReinstallPayload(ctx, tx, ev.payload, rootDiskGib)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		// 任务推进 running（仅 pending；终态不覆盖，回报侧幂等收敛）。
+		if _, err = exec(ctx, tx, query.Update("kvmcloud_core.tasks").
+			Set("state", "running").Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": ev.taskID.String(), "tenant_id": ev.tenantID.String()}).
+			Where(sq.Eq{"state": "pending"})); err != nil {
+			return nil, err
+		}
+		out = append(out, AgentCommand{
+			EventID: ev.id, TaskID: ev.taskID, VMID: vmUUID, TenantID: ev.tenantID,
+			Kind: kind, Payload: payload,
+		})
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// enrichReinstallPayload 把 image 引用解析为下载信息（url 或节点共享池引用）。
+// 解析不到可执行来源时返回原 payload（Agent 侧以 reinstall_image_unavailable
+// 确定性失败），不阻塞队列。
+func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []byte, rootDiskGib sql.NullInt64) ([]byte, error) {
+	var body struct {
+		ImageID         string `json:"image_id"`
+		ImageSourceName string `json:"image_source_name"`
+	}
+	if err := json.Unmarshal(payload, &body); err != nil {
+		return payload, nil // 非 JSON/旧格式：原样下发，Agent 侧报参数错误
+	}
+	var ref imageRef
+	switch {
+	case body.ImageSourceName != "":
+		var url, sha, format, osType, storageRef sql.NullString
+		var size, egress sql.NullInt64
+		var domains []byte
+		err := row(ctx, tx, query.Select(
+			"r.download_url", "r.sha256", "r.format", "r.size_bytes",
+			"s.egress_bytes_limit", "s.domain_allowlist", "li.os_type", "li.storage_ref").
+			From("kvmcloud_core.local_images li").
+			Join("kvmcloud_core.remote_images r ON r.id = li.remote_image_id").
+			Join("kvmcloud_core.image_sources s ON s.id = li.source_id").
+			Where(sq.Eq{"li.name": body.ImageSourceName}).
+			Where(sq.Eq{"li.pull_state": "available"}).
+			OrderBy("li.updated_at DESC").Limit(1),
+			&url, &sha, &format, &size, &egress, &domains, &osType, &storageRef)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		ref = imageRef{
+			URL: url.String, SHA256: sha.String, Format: format.String,
+			SizeBytes: size.Int64, SizeLimit: egress.Int64,
+			OSType: osType.String, PoolRef: storageRef.String,
+		}
+		if len(domains) > 0 {
+			_ = json.Unmarshal(domains, &ref.AllowDomains)
+		}
+	case body.ImageID != "":
+		var storageRef, sha sql.NullString
+		err := row(ctx, tx, query.Select("storage_ref", "encode(artifact_sha256, 'hex')").
+			From("kvmcloud_core.images").
+			Where(sq.Eq{"id": body.ImageID}).
+			Where(sq.Eq{"state": "ready"}), &storageRef, &sha)
+		if errors.Is(err, sql.ErrNoRows) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		// 目录镜像无下载 URL：仅当节点与控制面共享镜像池时可用（pool_ref）。
+		ref = imageRef{PoolRef: storageRef.String, SHA256: sha.String}
+	}
+	if ref.URL == "" && ref.PoolRef == "" {
+		return payload, nil
+	}
+	if rootDiskGib.Valid && rootDiskGib.Int64 > 0 {
+		merged, err := mergePayloadField(payload, "root_disk_gib", rootDiskGib.Int64)
+		if err != nil {
+			return nil, err
+		}
+		payload = merged
+	}
+	return mergePayloadField(payload, "image", ref)
+}
+
+// AgentCommandReport Agent 执行结果回报：事件置 published + 任务推进终态。
+// 幂等：事件已发布（ack 丢失重试）或任务已终态时仍返回成功。
+func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uuid.UUID,
+	ok bool, errText, vmState string) error {
+	tx, err := a.commandDB().BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// 事件归属校验 + 发布：WHERE node_id 挡跨节点伪造（与 legacy agentReportTask
+	// 的 vm.NodeID 校验同款信任层级）。重复回报时行仍在，幂等推进。
+	published, err := changed(exec(ctx, tx, query.Update("kvmcloud_core.outbox_events").
+		Set("published_at", sq.Expr("now()")).
+		Where(sq.Eq{"id": eventID.String(), "node_id": nodeID.String(), "task_id": taskID.String()})))
+	if err != nil {
+		return err
+	}
+	if !published {
+		return &AgentCommandError{Status: 404, Code: "command_not_found"}
+	}
+
+	var kind, vmID string
+	err = row(ctx, tx, query.Select("kind", "vm_id").From("kvmcloud_core.tasks").
+		Where(sq.Eq{"id": taskID.String()}).
+		Where("state IN ('pending','running','unknown')"), &kind, &vmID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 任务已终态（重复回报）：事件已发布，幂等成功。
+		return tx.Commit()
+	}
+	if err != nil {
+		return err
+	}
+
+	newState, progress := "succeeded", 100
+	if !ok {
+		newState, progress = "failed", 0
+	}
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.tasks").
+		Set("state", newState).Set("progress", progress).
+		Set("error_code", sanitizeErrorCode(ok, errText)).
+		Set("updated_at", sq.Expr("now()")).
+		Where(sq.Eq{"id": taskID.String()}).Where("state IN ('pending','running','unknown')")); err != nil {
+		return err
+	}
+
+	// 电源任务的 VM 状态收敛：Agent 回报 libvirt 实际 domstate（白名单枚举），
+	// 其余 kind 的状态机由各自回报语义决定（重装保持 stopped）。
+	if ok && kind == "vm.power" && (vmState == "running" || vmState == "stopped") && vmID != "" {
+		if _, err = exec(ctx, tx, query.Update("kvmcloud_core.vms").
+			Set("state", vmState).Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": vmID}).
+			Where("state IN ('running','stopped')")); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// agentErrorRe 仅保留机器可读字符的错误码白名单。
+var agentErrorRe = regexp.MustCompile(`[^a-z0-9_]+`)
+
+// sanitizeErrorCode Agent 自由文本错误 → 64 字符内机器可读 error_code。
+func sanitizeErrorCode(ok bool, errText string) any {
+	if ok {
+		return nil
+	}
+	cleaned := agentErrorRe.ReplaceAllString(strings.ToLower(errText), "_")
+	runes := []rune(cleaned)
+	if len(runes) > 64 {
+		runes = runes[:64]
+	}
+	code := strings.Trim(string(runes), "_")
+	if code == "" {
+		return "agent_failed"
+	}
+	return code
+}
+
+// mergePayloadField 向 JSON 对象追加一个顶层字段（保留原字段；非对象原样返回）。
+func mergePayloadField(payload []byte, field string, value any) ([]byte, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &m); err != nil {
+		return payload, nil
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	m[field] = encoded
+	out, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ---------------- gin handlers（/api/v1/agent/commands/*，内网信任域） --------
+
+// 两个端点均以 hostname 为节点身份键（Agent 的 hostname()）：解析为
+// kvmcloud_core.nodes.id 后按其领取/归属校验事件。节点未在 core 表纳管时
+// 领取返回空队列、回报 403——不泄露部署拓扑差异。
+
+// agentCommandsPending GET /api/v1/agent/commands/pending?hostname=&limit=
+func (a *API) agentCommandsPending(c *gin.Context) {
+	hostname := strings.TrimSpace(c.Query("hostname"))
+	if hostname == "" {
+		fail(c, http.StatusBadRequest, "hostname_required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+	coreNodeID, err := a.AgentResolveNodeIDByHostname(ctx, hostname)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	if coreNodeID == uuid.Nil {
+		c.JSON(http.StatusOK, gin.H{"commands": []AgentCommand{}})
+		return
+	}
+	limit := 0
+	if raw := c.Query("limit"); raw != "" {
+		n := 0
+		for _, ch := range raw {
+			if ch < '0' || ch > '9' {
+				n = 0
+				break
+			}
+			n = n*10 + int(ch-'0')
+			if n > commandClaimLimit {
+				break
+			}
+		}
+		limit = n
+	}
+	commands, err := a.AgentClaimCommands(ctx, coreNodeID, limit)
+	if err != nil {
+		var ace *AgentCommandError
+		if errors.As(err, &ace) {
+			fail(c, ace.Status, ace.Code)
+			return
+		}
+		databaseError(c, err)
+		return
+	}
+	if commands == nil {
+		commands = []AgentCommand{}
+	}
+	c.JSON(http.StatusOK, gin.H{"commands": commands})
+}
+
+// agentCommandsReport POST /api/v1/agent/commands/report?hostname=
+func (a *API) agentCommandsReport(c *gin.Context) {
+	hostname := strings.TrimSpace(c.Query("hostname"))
+	if hostname == "" {
+		fail(c, http.StatusBadRequest, "hostname_required")
+		return
+	}
+	var request struct {
+		EventID string `json:"event_id"`
+		TaskID  string `json:"task_id"`
+		OK      bool   `json:"ok"`
+		Error   string `json:"error"`
+		VMState string `json:"vm_state"`
+	}
+	if !strictJSON(c, &request) {
+		return
+	}
+	eventID, err := uuid.Parse(request.EventID)
+	if err != nil || eventID == uuid.Nil {
+		fail(c, http.StatusBadRequest, "invalid_event_id")
+		return
+	}
+	taskID, err := uuid.Parse(request.TaskID)
+	if err != nil || taskID == uuid.Nil {
+		fail(c, http.StatusBadRequest, "invalid_task_id")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
+	coreNodeID, err := a.AgentResolveNodeIDByHostname(ctx, hostname)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	if coreNodeID == uuid.Nil {
+		fail(c, http.StatusForbidden, "command_node_mismatch")
+		return
+	}
+	// AgentCommandReport 内部以 WHERE node_id=coreID 校验事件归属（防伪造回报）。
+	if err = a.AgentCommandReport(ctx, coreNodeID, eventID, taskID,
+		request.OK, request.Error, request.VMState); err != nil {
+		var ace *AgentCommandError
+		if errors.As(err, &ace) {
+			fail(c, ace.Status, ace.Code)
+			return
+		}
+		databaseError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
