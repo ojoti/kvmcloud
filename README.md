@@ -41,8 +41,7 @@
 **极客模式**一行命令（两步式：下载后校验执行；自动识别发行版、换国内源、自动建库）：
 
 ```bash
-curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kvmcloud-install.sh \
-  && sudo bash /tmp/kvmcloud-install.sh all-in-one      # 或 control / agent --control-addr IP:9443 --token TOKEN
+curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kvmcloud-install.sh \&& sudo bash /tmp/kvmcloud-install.sh all-in-one      # 或 control / agent --control-addr IP:9443 --token TOKEN
 ```
 
 **海外用户**走自建德国 CDN 分发（默认 `--mirror cdn`，二进制与安装器均从 CDN 分发并 sha256 校验）：
