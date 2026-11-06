@@ -274,15 +274,14 @@ release_asset_url() { # $1=name $2=channel → 固定 https 主机 + 已校验�
     esac
 }
 
-verify_checksum() { # $1=发行资产名 $2=通道 → 0=校验通过（清单缺失时降级跳过）
-    # 注意：$1 必须是发行资产名（kvmcloud-<name>_linux_<arch>.tar.gz），
-    # 不能传本地临时包路径——/tmp 包名带版本号，basename 后永远匹配不上清单
-    # （v0.4 曾修过一次，v0.5.1 重构时回归，v0.6.0 fail-closed 后暴露）。
-    local fname="$1"
-    local tarball="/tmp/kvmcloud-${fname}"
+verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
+    # 资产名（查清单）与本地路径（算哈希）必须分开传：
+    #   - /tmp 临时包名带版本号（kvmcloud-control-v0.6.0.tar.gz），basename 匹配不上清单；
+    #   - 清单条目无版本号（kvmcloud-control_linux_amd64.tar.gz），推导路径会双重前缀。
+    local fname="$1" tarball="$2"
     local sums="/tmp/kvmcloud-checksums-${VERSION}.txt"
     local url
-    case "$2" in
+    case "$3" in
         github) url="https://github.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
         cdn)    url="https://cdn.kvm.mianyun.cloud/dist/${VERSION}/checksums.txt" ;;
         *)      url="https://gitee.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
@@ -317,7 +316,7 @@ fetch_binary() {
     for ch in "$CHANNEL" "$other"; do
         info "下载 kvmcloud-${name}（${ch}）"
         if fetch "$(release_asset_url "$name" "$ch")" "$tmp" \
-            && verify_checksum "kvmcloud-${name}_linux_${ARCH}.tar.gz" "$ch" \
+            && verify_checksum "kvmcloud-${name}_linux_${ARCH}.tar.gz" "$tmp" "$ch" \
             && tar -xzf "$tmp" -C /usr/local/bin/; then
             chmod 0755 "/usr/local/bin/kvmcloud-${name}"
             return 0
