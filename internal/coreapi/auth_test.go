@@ -118,7 +118,8 @@ func TestResolveSessionLifecycle(t *testing.T) {
 	if ok, err := cache.SetNX(ctx, sessionKey(token), mustJSON(sessionClaims{
 		PrincipalID: p.ID.String(), TenantID: p.TenantID.String(),
 		Username: p.Username, Role: p.Role,
-		Scopes:   sortedScopes(p.Scopes), Epoch: 0,
+		Scopes: sortedScopes(p.Scopes), Epoch: 0,
+		ScopesVersion: roleScopesVersion,
 	}), sessionTTL); !ok || err != nil {
 		t.Fatalf("seed session: %v", err)
 	}

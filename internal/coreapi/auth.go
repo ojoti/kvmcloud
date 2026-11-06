@@ -63,6 +63,8 @@ type sessionClaims struct {
 	Role        string   `json:"role"`
 	Scopes      []string `json:"scopes"`
 	Epoch       int64    `json:"epoch"`
+	// ScopesVersion 签发时的 roleScopesVersion；不一致即旧会话，强制重登。
+	ScopesVersion int `json:"scopes_version"`
 }
 
 func sessionKey(token string) string {
@@ -79,20 +81,29 @@ func loginFailKey(username string) string {
 	return "kvmcloud:login-fail:v1:" + hex.EncodeToString(sum[:])
 }
 
-// roleScopes membership 角色 → scope 全集（v1：owner 全量；其余最小只读集）。
+// roleScopesVersion scope 集合的版本号。角色 scope 有增删时递增：
+// 旧会话（版本落后）在下次请求即被判失效，强制重新登录拿到新 scope——
+// 避免"升级后老会话缺新权限，页面莫名 403"。
+const roleScopesVersion = 2
+
+// roleScopes membership 角色 → scope 全集。
+// 注意：新增/使用的 scope 必须在对应角色里出现，否则 handler 的
+// principal(c, "<scope>") 会 403——历史上 owner 漏了 volumes:read 导致
+// 云盘页 403（见 v0.6.1）。
 func roleScopes(role string) []string {
 	switch role {
 	case "owner":
 		return []string{"vms:write", "vms:read", "nodes:enroll", "nodes:read", "tenants:read",
 			"images:read", "images:write", "dashboard:read", "billing:write", "billing:read",
-			"audit:read", "volumes:write", "bandwidth:priority:high", "settings:read", "settings:write"}
+			"audit:read", "volumes:read", "volumes:write", "bandwidth:priority:high",
+			"settings:read", "settings:write"}
 	case "operator":
 		return []string{"vms:write", "vms:read", "nodes:read", "tenants:read",
 			"images:read", "images:write", "dashboard:read", "billing:read",
-			"audit:read", "volumes:write"}
+			"audit:read", "volumes:read", "volumes:write"}
 	case "viewer":
 		return []string{"vms:read", "nodes:read", "tenants:read", "images:read",
-			"dashboard:read", "billing:read", "audit:read"}
+			"dashboard:read", "billing:read", "audit:read", "volumes:read"}
 	case "billing":
 		return []string{"billing:read", "billing:write", "dashboard:read"}
 	}
@@ -231,6 +242,7 @@ func (a *API) issueSession(ctx context.Context, p Principal) (token string, expi
 		PrincipalID: p.ID.String(), TenantID: p.TenantID.String(),
 		Username: p.Username, Role: p.Role,
 		Scopes: sortedScopes(p.Scopes), Epoch: epoch,
+		ScopesVersion: roleScopesVersion,
 	}
 	value, err := json.Marshal(claims)
 	if err != nil {
@@ -257,6 +269,11 @@ func ResolveSession(ctx context.Context, cache Cache, token string) (Principal, 
 	}
 	var claims sessionClaims
 	if json.Unmarshal([]byte(raw), &claims) != nil {
+		return Principal{}, false
+	}
+	// 角色 scope 定义变更后旧会话失效（例如 v0.6.1 给 owner 补 volumes:read）。
+	if claims.ScopesVersion != roleScopesVersion {
+		_, _ = cache.Eval(ctx, luaSessionDel, []string{sessionKey(token)})
 		return Principal{}, false
 	}
 	var want int64
