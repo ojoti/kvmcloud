@@ -20,7 +20,7 @@ die()  { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 info() { echo "${GREEN}[INFO]${NC} $*"; }
 
 BASE="${KC_CDN_BASE:-https://cdn.kvm.mianyun.cloud}"
-VERSION="${KC_VERSION:-v0.4.0}"
+VERSION="${KC_VERSION:-v0.5.1}"
 [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "版本号非法: $VERSION"
 
 command -v curl >/dev/null || command -v wget >/dev/null || die "需要 curl 或 wget"

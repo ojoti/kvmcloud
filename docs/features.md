@@ -1,6 +1,6 @@
 # kvmcloud 功能文档
 
-> 适用版本：v0.2.1 · 更新日期：2026-10-30
+> 适用版本：v0.5.1 · 更新日期：2026-11-06
 > 本文覆盖**当前已实现**的功能全景。规划中模块（热迁移/安全组/云盘快照等）见 `docs/api/core-design.md`，不在本文范围。
 
 ## 1. 平台定位
@@ -10,13 +10,13 @@
 
 | 组件 | 二进制 | 说明 |
 | --- | --- | --- |
-| 控制面 | `kvmcloud-control` | HTTP API (:8080)、gRPC 注册/心跳 (:9443)、水位监控 |
-| 计算节点 | `kvmcloud-agent` | 注册/心跳、TC HTB QoS、建机（qemu-img/virsh）、镜像拉取、资源采集 |
-| Web 控制台 | `web/`（Vue 3 + Vite） | 仪表盘/节点/虚拟机/带宽策略/共享池/水位告警 六页面 |
+| 控制面 | `kvmcloud-control` | HTTP API + gRPC 注册/心跳 + 水位监控 + **内嵌 Web 控制台（go:embed）** |
+| 计算节点 | `kvmcloud-agent` | 注册/心跳、TC HTB QoS、建机（qemu-img/virsh）、镜像拉取、资源采集、远程指令总线 |
+| Web 控制台 | 内嵌于 control（Vue 3 + Vite） | 14 页面：仪表盘/节点/虚拟机/镜像市场/云盘快照/安全组/端口转发/流量包/带宽策略/共享池/任务/审计/水位告警/系统设置 |
 | 数据库 | PostgreSQL | squirrel 参数绑定；`public.*`（现行）与 `kvmcloud_core`（安全基线）双 schema |
-| 消息 | NATS（已装未启用） | 端口规划保留 4222；当前任务通道为 Agent HTTP 拉取 + gRPC |
+| 消息 | Redis（Join Token/指标缓存） | NATS 已具备表结构与事件模型，任务通道当前为 Agent HTTP 拉取 + gRPC |
 
-**端口规划**：HTTP 8080 / gRPC 9443 / PostgreSQL 5432 / Redis 6379 / NATS 4222。Agent 不监听端口（主动连主控）。
+**端口规划**：HTTP 随机端口（安装器生成 20000-29000，防扫描）/ gRPC 9443 / 内置 HTTPS 443（可选）/ PostgreSQL 5432 / Redis 6379。Agent 不监听端口（主动连主控）。
 
 ## 2. 安装
 
@@ -29,18 +29,18 @@
 curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kvmcloud-install.sh \
   && sudo bash /tmp/kvmcloud-install.sh all-in-one
 
-# 海外（GitHub）
-curl -fsSL https://raw.githubusercontent.com/yuntianojo/kvmcloud/main/install.sh -o /tmp/kvmcloud-install.sh \
-  && sudo bash /tmp/kvmcloud-install.sh all-in-one
+# 海外（CDN）
+curl -fsSL https://cdn.kvm.mianyun.cloud/install-overseas.sh -o /tmp/kc-os.sh \
+  && sudo bash /tmp/kc-os.sh all-in-one
 ```
 
 角色：`all-in-one`（单机全栈）/ `control`（仅主控）/ `agent`（仅计算节点）/ `deps` / `uninstall`。
 自动能力：发行版识别（Ubuntu/Debian/CentOS/Rocky/Alma）、国内镜像源自动替换（阿里云，`.kvmcloud.bak` 备份，`--no-mirror-swap` 关闭）、
 PostgreSQL 自动建库开号（免手配 DATABASE_URL）、二进制 sha256 校验（release checksums.txt）、双通道下载自动回退、
-端口占用预检、KVM 可用性软告警、安装完成打印摘要与下一步命令。
+**控制台随机端口 + 隐身随机路径**、端口占用预检、KVM 可用性软告警、安装完成打印完整控制台入口与下一步命令。
 
-常用参数：`--mirror gitee|github`、`--version v0.2.1`、`--no-deps`、`--no-mirror-swap`、`--db-password PASS`、
-`--cpu-ratio 4 --mem-ratio 1.5 --disk-ratio 2 --bw-ratio 1`。
+常用参数：`--mirror gitee|github|cdn`、`--version v0.5.1`、`--no-deps`、`--no-mirror-swap`、`--db-password PASS`、
+`--cpu-ratio 4 --mem-ratio 1.5 --disk-ratio 2 --bw-ratio 1`；环境变量 `KC_HTTP_PORT` 可固定 HTTP 端口。
 
 ### 2.2 主控 + 多节点（生产推荐）
 
@@ -167,11 +167,22 @@ sudo ./install.sh uninstall all    # 或 control / agent；数据库保留，需
 | GET | /api/v1/events · /api/v1/alerts | 借用事件/水位告警 |
 | GET/POST | /api/v1/agent/tasks/pending · /report | Agent 内部任务通道（内部 API） |
 
-## 7. Web 控制台（Vue 3）
+## 7. Web 控制台（内嵌于主控二进制）
 
-六页面：**仪表盘**（四维水位总览）、**节点**（超开比调优）、**虚拟机**（放置 + 状态轮询 + error 展示）、
-**带宽策略**（借用/回收/事件）、**共享池**、**水位告警**。
-构建：`cd web && npm ci && npm run build`。
+v0.5.0 起控制台以 `go:embed` 打进 `kvmcloud-control`：**装好主控即自带控制台**，浏览器打开安装摘要打印的
+`http://<IP>:<随机端口>/<随机路径>/` 即可使用（首次粘贴控制台令牌登录）。
+
+- **隐身入口**：根路径与任意前端路由统一返回通用 404，扫描器不可发现面板；
+  随机路径持久化在 `/var/lib/kvmcloud/control-ui-path`（`cat` 找回，重启/升级不变）；
+  `CONTROL_UI_PREFIX=/my-path` 自定义、`=off` 关闭；
+- **内置 HTTPS**（系统设置页）：上传证书/私钥 + 域名即热生效（无需重启）；或 control.env 配
+  `CONTROL_TLS_CERT/KEY`（acme.sh 续期后 SIGHUP 热重载）；env 配置优先，上传被拒 409；
+  证书校验配对 + 域名匹配，私钥 0600 落数据目录、不入库不回显；
+- **14 页面**：仪表盘（新架构聚合）/ 虚拟机（创建/变配/迁移/回收站/任务轮询）/ 镜像市场（源同步 +
+  远端多选拉取 + 本地状态轮询）/ 云盘快照 / 安全组 / 端口转发 / 流量包 / 节点（接入向导）/
+  带宽策略（VM 指标图）/ 共享池 / 任务 / 审计 / 水位告警 / 系统设置（TLS 证书）；
+- 构建：`cd web && npm ci && npm run build`（`make control` 已自动编排）；
+  独立 nginx 安装模式（`frontend-install.sh` + `web-dist.tar.gz`）保留为可选高级用法。
 
 ## 8. 安全模型摘要
 
@@ -182,6 +193,10 @@ sudo ./install.sh uninstall all    # 或 control / agent；数据库保留，需
 
 ## 9. 已知限制与路线图
 
-- `kvmcloud_core` 安全基线 API 未接线生产流量（与现行链路并存，切换前须下线旧入口）；
+- 控制台鉴权为共享静态令牌（Bearer，localStorage）：无独立用户/会话/过期，多用户与 OIDC 在路线图（`principals`/`api_keys` 表已具备）；
+- settings 类操作尚未写审计日志；
+- GitHub 镜像仓库暂不可推送（账号受限），海外分发依赖自建 CDN；
+- 迁移测试缺自动化（本地无 PG 实例），存量库升级路径依赖实机验证；
+- 80→443 强制跳转与 HSTS 未实现（两端口并存，跳转交由部署侧）；
 - NATS/Outbox 通道已具备表结构与事件模型，Agent 侧仍为 HTTP 拉取（规划 gRPC 流/双通道）；
 - 热迁移、安全组（nftables）、云盘快照、流量包计费、审计查询 API 契约已定义，实现按 `docs/api/core-design.md` 路线图推进。
