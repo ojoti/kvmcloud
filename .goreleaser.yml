@@ -25,10 +25,18 @@ builds:
     goos: [linux]
     goarch: [amd64, arm64]
 
+# 每个 build 独立归档：安装器按 kvmcloud-<name>_linux_<arch>.tar.gz 精确
+# 取包并解到 /usr/local/bin，混装归档（control+agent 同包）会缺 control 包名。
 archives:
-  - formats: [tar.gz]
-    name_template: >-
-      {{ .Binary }}_{{ .Os }}_{{ .Arch }}
+  - id: control
+    ids: [control]
+    formats: [tar.gz]
+    name_template: "kvmcloud-control_{{ .Os }}_{{ .Arch }}"
+  - id: agent
+    ids: [agent]
+    formats: [tar.gz]
+    name_template: "kvmcloud-agent_{{ .Os }}_{{ .Arch }}"
+    # agent 包不携带前端产物（首尾一致即可；go:embed 只影响 control 体积）
 
 checksum:
   name_template: checksums.txt

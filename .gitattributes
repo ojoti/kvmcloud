@@ -2,3 +2,8 @@
 *.sh text eol=lf
 *.py text eol=lf
 install-overseas.sh text eol=lf
+
+# Go 模块文件用 LF：go mod tidy（发布钩子）总是写 LF，
+# 工作区若因 autocrlf 呈现为 CRLF 会被 goreleaser 判定为脏而阻塞发布。
+go.mod text eol=lf
+go.sum text eol=lf
