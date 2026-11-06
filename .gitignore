@@ -1,11 +1,16 @@
 # Build artifacts
 /bin/
 /dist/
+/dist2/
+/package/
 *.exe
 
 # Frontend
 web/node_modules/
-web/dist/
+# 目录级忽略会阻止 Git 进入遍历，必须用 dist/* 才能让下面的 .placeholder 例外生效
+web/dist/*
+# .placeholder 必须进库：go:embed 声明存在，无构建产物时保证可编译
+!web/dist/.placeholder
 
 # Runtime config (keep *.example)
 config/*.env

@@ -163,17 +163,76 @@ curl -X PUT http://127.0.0.1:8080/api/v1/nodes/<node-id>/ratios \
 
 | 前置 | 环境变量 | 说明 |
 | --- | --- | --- |
-| kvmcloud_core 基线 | `KVMCLOUD_CORE_MIGRATE=true`（默认）、`KVMCLOUD_CORE_DSN`（默认 DATABASE_URL） | 首次启动幂等应用 001→002→003 并种子平台租户/默认网络；迁移账号需 CREATEROLE（安装器已保证） |
+| kvmcloud_core 基线 | `KVMCLOUD_CORE_MIGRATE=true`（默认）、`KVMCLOUD_CORE_DSN`（默认 DATABASE_URL） | 首次启动幂等应用 001→002→003（+004/005 增量补建）并种子平台租户/默认网络；迁移账号需 CREATEROLE（安装器已保证） |
 | Redis | `REDIS_URL`（默认 `redis://127.0.0.1:6379`，`none` 显式关闭） | Join Token 一次性消费、带宽指标缓存 |
 | 控制台鉴权 | `KVMCLOUD_CONSOLE_TOKEN`（安装器随机生成） | 新架构 API 的静态 Bearer；浏览器首次访问控制台时粘贴一次（存 localStorage） |
 | 节点接入向导 | `INSTALLER_URL` + `INSTALLER_SHA256`（可选） | 未配置时仅 `POST /nodes/install-token` 返回 503，其余功能正常 |
 
-### 控制台页面（web/，13 个）
+### 控制台前端内嵌（v0.5.0 起）
+
+前端产物（Vue3 + Vite 构建）**直接 embed 进主控二进制**（`go:embed web/dist`）：
+安装主控即自带控制台，浏览器打开 `http://<主控IP>:8080/` 直接使用——无 nginx、无 CDN 依赖。
+
+- 路由规则：`/api/*` / `/grpc*` 等业务前缀之外的 GET 返回静态资源；未命中的前端路由回退
+  `index.html`（SPA fallback）；`/api/*` 未命中返回 JSON 404（不回 HTML）；
+- `web/dist` 缺产物时仍可编译（`.placeholder` 占位），访问返回 JSON 404 提示——
+  `make control` 已把 `frontend` 设为前置依赖，正常构建必有 UI；
+- 历史 nginx 安装器（frontend-install.sh）继续可用，适合需要 CDN 分发/自定义静态层的部署。
+
+### 控制台隐身入口（随机路径 + 随机端口）
+
+控制台默认**不可扫描发现**：安装器生成随机 HTTP 端口（20000-29000），
+主控自动生成随机入口路径并持久化。入口形如 `http://IP:24371/kc-9f8e2d1a/`。
+
+| 项 | 行为 |
+| --- | --- |
+| 随机端口 | 安装器写入 `CONTROL_HTTP_ADDR=:<随机>`（重装保留旧值；`KC_HTTP_PORT=8080` 固定；env 显式设 `CONTROL_HTTP_ADDR` 则完全尊重） |
+| 随机路径 | `CONTROL_UI_PREFIX` 未配置时自动生成 `/kc-<8hex>`，持久化 `/var/lib/kvmcloud/control-ui-path`（0600，`cat` 找回；升级/重启不变） |
+| 生效范围 | 仅前端 SPA：`/` 与任意 SPA 路由返回**通用 404**（与不存在路径无法区分）；正确前缀返回控制台 |
+| 不受影响 | `/api/*`（Agent/控制台 API 照常）、`/healthz`、带 hash 的静态资源 `/assets/*`（前端零改动） |
+| 关闭/自定义 | env 配 `CONTROL_UI_PREFIX=/my-segment`（单段字母数字-_，8-63 字符）或 `=off`（回到 `/` 直出）；非法值 fail-open 忽略 |
+| 找回入口 | `cat /var/lib/kvmcloud/control-ui-path`；安装摘要打印完整入口 URL |
+
+Agent 对接与 API 调用不受影响（gRPC 仍 :9443；API 经 `/api/` 前缀，与 UI 前缀无关）。
+
+### 内置 HTTPS（TLS 证书）
+
+主控内置 HTTPS 监听（`internal/tlsmgr`），证书两种来源，**互斥、部署配置优先**：
+
+| 方式 | 配置 | 热生效 | 适用 |
+| --- | --- | --- | --- |
+| control.env | `CONTROL_TLS_CERT` / `CONTROL_TLS_KEY`（PEM 绝对路径）+ `CONTROL_HTTPS_ADDR`（默认 :443） | 外部 acme.sh 续期替换文件后热生效（无需重启） | 生产（脚本化签发管线） |
+| 控制台上传 | 控制台 →「系统设置」→ 证书/私钥 PEM + 域名 | 保存即热生效 | 快速启用（无签发管线） |
+
+- env 配置后控制台上传被拒（409 `tls_env_mode`），防止静默覆盖部署侧配置；
+- 上传证书校验 fail-closed：cert/key 配对（`tls.X509KeyPair`）、证书域名与所填域名
+  匹配（精确或单级通配 `*.example.com`）；失败返回 422（不含密钥材料）；
+- 上传的证书持久化在主控数据目录 `$KVCLOUD_DATA_DIR/tls/`（0600，默认
+  `/var/lib/kvmcloud/tls/`），重启自动恢复；私钥不入数据库、API 永不回显；
+- 证书状态（模式/域名/签发者/有效期/剩余天数）：`GET /api/v1/settings/tls`
+  （scope `settings:read`）；上传：`PUT /api/v1/settings/tls`（scope `settings:write`）；
+- 未配置任何证书时 HTTPS 监听跳过，:8080 HTTP 照常服务（两种入口并存）。
+
+**acme.sh 示例（DNS 验证签发 + 自动续期，续期后热生效）**：
+
+```bash
+mkdir -p /etc/cloud/tls
+acme.sh --issue --dns dns_cf -d panel.example.com
+acme.sh --install-cert -d panel.example.com \
+  --fullchain-file /etc/cloud/tls/panel.example.com.fullchain.pem \
+  --key-file      /etc/cloud/tls/panel.example.com.key \
+  --reloadcmd     "kill -HUP \$(pgrep -f kvmcloud-control)"
+# control.env 配置 CONTROL_TLS_CERT=/etc/cloud/tls/panel.example.com.fullchain.pem
+#             CONTROL_TLS_KEY=/etc/cloud/tls/panel.example.com.key 后重启一次即可；
+# 之后每次续期 acme.sh 会自动发 SIGHUP，证书热生效（无需重启）。
+```
+
+### 控制台页面（web/，14 个）
 
 仪表盘（新架构聚合）/ 虚拟机（创建：本地镜像或远端按需拉取 202+任务轮询；行内变配/迁移/回收站/带宽调整）/
 镜像市场（源 CRUD/同步、远端多选拉取、本地 pull_state 七态轮询）/ 云盘快照 / 安全组（绑定=全量替换）/
 端口转发 / 流量包（购买+余量）/ 节点（接入向导：安装命令+复制+Token 倒计时）/ 带宽策略（+VM 指标图）/
-共享池 / 任务中心 / 审计日志（keyset 分页）/ 水位告警。
+共享池 / 任务中心 / 审计日志（keyset 分页）/ 水位告警 / 系统设置（TLS 证书上传与热生效）。
 
 ### 控制台安装（frontend-install.sh）
 

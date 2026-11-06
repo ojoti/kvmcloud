@@ -31,10 +31,23 @@ GRANT SELECT, UPDATE (state, progress, error_code, updated_at)
     ON kvmcloud_core.tasks TO kvmcloud_core_command_worker;
 
 -- worker 角色的跨租户策略（仅这两张投递表；FOR ALL 覆盖 SELECT/UPDATE，
--- INSERT/DELETE 仍被列级 GRANT 拒绝）。
-CREATE POLICY command_worker_delivery ON kvmcloud_core.outbox_events
-    FOR ALL TO kvmcloud_core_command_worker USING (true) WITH CHECK (true);
-CREATE POLICY command_worker_delivery ON kvmcloud_core.tasks
-    FOR ALL TO kvmcloud_core_command_worker USING (true) WITH CHECK (true);
+-- INSERT/DELETE 仍被列级 GRANT 拒绝）。CREATE POLICY 无 IF NOT EXISTS：
+-- 以 pg_policy 探测保证幂等（本文件声明可重复执行）。
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_policy
+        WHERE polname = 'command_worker_delivery'
+          AND polrelid = 'kvmcloud_core.outbox_events'::regclass) THEN
+        CREATE POLICY command_worker_delivery ON kvmcloud_core.outbox_events
+            FOR ALL TO kvmcloud_core_command_worker USING (true) WITH CHECK (true);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_policy
+        WHERE polname = 'command_worker_delivery'
+          AND polrelid = 'kvmcloud_core.tasks'::regclass) THEN
+        CREATE POLICY command_worker_delivery ON kvmcloud_core.tasks
+            FOR ALL TO kvmcloud_core_command_worker USING (true) WITH CHECK (true);
+    END IF;
+END
+$$;
 
 COMMIT;

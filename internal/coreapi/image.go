@@ -581,10 +581,11 @@ func listLocalImagesSQL(tenant uuid.UUID, state string) (string, []any, error) {
 
 // ---------------- 小工具 -------------------------------------------------------
 
-// platformTenant 平台级操作占位租户（部署时以真实平台租户替换）。
+// platformTenant 平台级操作占位租户（coredb.PlatformTenantID；历史版本曾用
+// 全零 UUID，与 principal() 的 uuid.Nil 哨兵冲突——见 coredb 迁移注释）。
 func platformTenant(p Principal) string {
 	if p.TenantID == uuid.Nil {
-		return "00000000-0000-0000-0000-000000000000"
+		return "00000000-0000-0000-0000-000000000010"
 	}
 	return p.TenantID.String()
 }

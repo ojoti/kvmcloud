@@ -14,6 +14,7 @@ import Audit from './views/Audit.vue'
 import Bandwidth from './views/Bandwidth.vue'
 import Pools from './views/Pools.vue'
 import Alerts from './views/Alerts.vue'
+import Settings from './views/Settings.vue'
 import './style.css'
 
 // 部署 base 运行时推导：安装器可能把控制台藏在随机后台路径（如 /u-1a2b3c4d/）下。
@@ -36,6 +37,7 @@ const router = createRouter({
     { path: '/bandwidth', component: Bandwidth },
     { path: '/pools', component: Pools },
     { path: '/alerts', component: Alerts },
+    { path: '/settings', component: Settings },
   ],
 })
 

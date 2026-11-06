@@ -5,6 +5,8 @@ project_name: kvmcloud
 before:
   hooks:
     - go mod tidy
+    # 控制台前端产物（go:embed web/dist）：发布前必须构建进 control 二进制。
+    - sh -c "cd web && npm ci && npm run build"
 
 builds:
   - id: control

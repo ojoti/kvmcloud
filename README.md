@@ -50,7 +50,7 @@ curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kvm
 curl -fsSL https://cdn.kvm.mianyun.cloud/install-overseas.sh -o /tmp/kc-os.sh && sudo bash /tmp/kc-os.sh all-in-one
 ```
 
-**控制台（Web 前端）**单独安装/升级（装好 nginx、fail-closed sha256 校验、`/api/` 反代主控 8080；装完页面 http://<IP>/ 即可登录）：
+**控制台（Web 前端）**：`v0.5.0` 起已内嵌进主控二进制（go:embed），安装主控即自带控制台——默认藏在 `http://<IP>:<随机端口>/<随机路径>/`（安装完成摘要打印完整入口；隐身防扫描，`/` 与 API 均不受影响，`cat /var/lib/kvmcloud/control-ui-path` 可找回）。无需 nginx / 单独安装。旧的独立安装器（nginx + CDN 分发）继续兼容；如需自定义域名/HTTPS，见下节「内置 HTTPS」。
 
 ```bash
 curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh && sudo bash /tmp/kc-web.sh
@@ -76,17 +76,25 @@ sudo ./install.sh agent --control-addr 10.0.0.10:9443 --token <JOIN_TOKEN> \
 
 三形态（all-in-one / control+多 agent / agent-only）行为完全一致：依赖服务只装一份；Agent 不监听端口；端口规划 8080/9443/5432/6379/4222。完整步骤与验收见 [docs/deploy.md](docs/deploy.md)，功能全景见 [docs/features.md](docs/features.md)。
 
+## 内置 HTTPS（控制台证书）
+
+控制台证书两种配置方式（互斥，部署配置优先）：
+
+1. **control.env（推荐生产）**：`/etc/cloud/control.env` 配置 `CONTROL_TLS_CERT` / `CONTROL_TLS_KEY`（PEM 绝对路径）后重启 `cloud-control`，主控额外监听 `CONTROL_HTTPS_ADDR`（默认 :443）；外部 acme.sh 续期替换文件后**热生效无需重启**（调一次 Reload 或重启均可）。
+2. **控制台上传**：打开控制台 → 「系统设置」→ 粘贴/选择证书 + 私钥 PEM 与访问域名，保存即热生效；证书持久化在主控数据目录（`$KVCLOUD_DATA_DIR/tls/`，0600），重启自动恢复。env 模式已配置时上传被拒绝（409），防止静默覆盖部署配置。
+
+证书校验 fail-closed：cert/key 必须配对（`tls.X509KeyPair`），上传时校验证书域名与所填域名匹配（精确或单级通配）；私钥只写主控数据目录，不入数据库、不回显。
+
 ## 开发
 
 ```bash
-make build     # bin/kvmcloud-control + bin/kvmcloud-agent
+make build     # bin/kvmcloud-control（自动先构建前端 embed 进二进制）+ bin/kvmcloud-agent
 make test      # 单元测试（调度/仲裁/水位/QoS 命令生成）
 make coverage  # 覆盖率
-cd web && npm ci && npm run build   # 控制台（Vue3 + Vite）
-# 发版时：tar -czf web-dist.tar.gz -C web/dist . ，随 release 附件上传（CDN 自动同步）
+cd web && npm ci && npm run build   # 仅前端产物（已包含在 make build 中）
 ```
 
-控制台 13 个页面：仪表盘（水位总览 + 新架构聚合）/ 虚拟机（创建 + 变配/迁移/回收站 + 任务轮询）/ 镜像市场（源同步 + 远端多选拉取 + 本地状态轮询）/ 云盘快照 / 安全组 / 端口转发 / 流量包 / 节点（超开比调优 + Pull 式接入向导）/ 带宽策略（借用/抢占 + VM 指标图）/ 共享池 / 任务 / 审计 / 水位告警。
+控制台 14 个页面：仪表盘（水位总览 + 新架构聚合）/ 虚拟机（创建 + 变配/迁移/回收站 + 任务轮询）/ 镜像市场（源同步 + 远端多选拉取 + 本地状态轮询）/ 云盘快照 / 安全组 / 端口转发 / 流量包 / 节点（超开比调优 + Pull 式接入向导）/ 带宽策略（借用/抢占 + VM 指标图）/ 共享池 / 任务 / 审计 / 水位告警 / **系统设置（TLS 证书上传与热生效）**。
 
 控制台鉴权：新架构 API 走 `Bearer <KVMCLOUD_CONSOLE_TOKEN>`（主控 control.env，安装器随机生成，浏览器首次访问时粘贴一次）；前置缺失（Redis/令牌/基线迁移）时主控自动降级为 legacy-only。
 

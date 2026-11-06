@@ -13,7 +13,10 @@ all: build
 
 build: control agent
 
-control:
+# control 依赖前端产物（go:embed web/dist）：frontend 先行。
+# dist 缺失时 web/dist/.placeholder 占位仍可编译（API 侧降级 JSON 404），
+# 但 make 正式构建强制带 UI。
+control: frontend
 	$(GO) build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o bin/$(BINARY_NAME)-control ./cmd/control
 
 agent:

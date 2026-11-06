@@ -24,6 +24,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/kvm-cloud/platform/internal/tlsmgr"
 )
 
 // Cache 抽象控制面用到的 Redis 命令；实现必须把 redis.Nil 映射为 ErrCacheMiss。
@@ -54,8 +56,12 @@ type API struct {
 	InstallerURL    string
 	InstallerSHA256 string
 	Now             func() time.Time
+	tls             *tlsmgr.Manager // 内置 HTTPS 证书管理器（nil = 未启用内置 HTTPS）
 	router          *gin.Engine
 }
+
+// SetTLSManager 注入内置 HTTPS 证书管理器（控制面启动时接线；nil 安全）。
+func (a *API) SetTLSManager(m *tlsmgr.Manager) { a.tls = m }
 
 var query = sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 
@@ -156,6 +162,9 @@ func (a *API) Register(parent *gin.RouterGroup) {
 	v1.GET("/remote-images", a.ListRemoteImages)
 	v1.POST("/local-images/pull", a.PullLocalImage)
 	v1.GET("/local-images", a.ListLocalImages)
+	// 系统设置（模块 14）：控制台 TLS/域名。
+	v1.GET("/settings/tls", a.GetTLSSettings)
+	v1.PUT("/settings/tls", a.PutTLSSettings)
 }
 
 const (

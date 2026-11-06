@@ -4,9 +4,12 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"io/fs"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +20,13 @@ import (
 	"github.com/kvm-cloud/platform/internal/model"
 	"github.com/kvm-cloud/platform/internal/monitor"
 	"github.com/kvm-cloud/platform/internal/store"
+	"github.com/kvm-cloud/platform/internal/tlsmgr"
+	webui "github.com/kvm-cloud/platform/web"
 )
+
+// uiPrefixOK 随机入口前缀规范：单段路径（/seg 或 /seg/... 不允许嵌套），
+// 字母数字与 -_；长度 8-64；防路径遍历与路由注入。
+var uiPrefixOK = regexp.MustCompile(`^/[A-Za-z0-9][A-Za-z0-9_-]{7,63}$`)
 
 // Server HTTP API 服务。
 type Server struct {
@@ -26,6 +35,8 @@ type Server struct {
 	log     *slog.Logger
 	version string
 	core    *coreapi.API // 新架构租户面（12 模块）；nil = 未挂载（降级为 legacy-only）
+	tls     *tlsmgr.Manager // 内置 HTTPS（nil = 不启用）
+	uiPrefix string // 控制台随机入口前缀（如 /kc-1a2b3c4d）；"" = 关闭隐藏（入口 / 直接服务）
 }
 
 // New 构造。
@@ -35,6 +46,23 @@ func New(st *store.Store, mon *monitor.Monitor, log *slog.Logger, version string
 
 // SetCoreAPI 注入新架构租户面 API（可选；缺省时 /api/v1 仅剩 legacy 路由）。
 func (s *Server) SetCoreAPI(core *coreapi.API) { s.core = core }
+
+// SetUIPrefix 设置控制台随机入口前缀（隐身模式）：格式 /<segment>（无尾斜杠）。
+// 生效后 / 与任意 SPA 路由返回通用 404（扫描器不可发现面板），只有
+// <prefix>/ 与 <prefix>/<spa-path> 返回控制台；带 hash 的静态资源
+// （assets/*）不受前缀限制照常服务（前端绝对路径引用零改动）。
+// 非法格式（含路径元字符）忽略并告警——fail-open 到无隐藏。
+func (s *Server) SetUIPrefix(prefix string) {
+	if prefix == "" {
+		return
+	}
+	if !uiPrefixOK.MatchString(prefix) {
+		s.log.Warn("invalid CONTROL_UI_PREFIX ignored", "prefix_len", len(prefix))
+		return
+	}
+	s.uiPrefix = prefix
+	s.log.Info("console hidden entry enabled", "path_prefix", prefix)
+}
 
 // Router 组装路由。
 func (s *Server) Router() *gin.Engine {
@@ -88,7 +116,84 @@ func (s *Server) Router() *gin.Engine {
 	if s.core != nil {
 		s.core.Register(api)
 	}
+	s.mountWebUI(r)
 	return r
+}
+
+// mountWebUI 控制台前端静态资源（go:embed vite 产物）：
+// 前端与 API 同端口同源（/api 路由优先，其余走 NoRoute）。
+// SPA history 模式：文件命中直出，未命中回退 index.html。
+// 产物缺失（未跑 make frontend，仅 .placeholder）时返回明确 JSON 404。
+// 配置了随机入口前缀（SetUIPrefix）时：SPA 入口只在 <prefix>/... 响应，
+// 其余路径一律通用 404（面板不可扫描发现）；assets 静态资源不限前缀。
+func (s *Server) mountWebUI(r *gin.Engine) {
+	webFS, ok := webui.FS()
+	if !ok {
+		s.log.Warn("web ui not embedded (web/dist missing, run: make frontend)")
+		r.NoRoute(func(c *gin.Context) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "no such resource"})
+		})
+		return
+	}
+	fileServer := http.FileServerFS(webFS)
+	hasUIPrefix := s.uiPrefix != ""
+	r.NoRoute(func(c *gin.Context) {
+		p := c.Request.URL.Path
+		if strings.HasPrefix(p, "/api/") {
+			c.JSON(http.StatusNotFound, gin.H{"error": "no such api endpoint"})
+			return
+		}
+		// 静态资源（带 hash，路径不可预测）：不限前缀直接服务。
+		if f, err := webFS.Open(strings.TrimPrefix(p, "/")); err == nil {
+			stat, serr := f.Stat()
+			_ = f.Close()
+			if serr == nil && !stat.IsDir() {
+				fileServer.ServeHTTP(c.Writer, c.Request)
+				return
+			}
+		}
+		// 隐身模式：SPA 入口只认 <prefix>/...；其余一律通用 404。
+		if hasUIPrefix {
+			if !strings.HasPrefix(p, s.uiPrefix+"/") && p != s.uiPrefix {
+				c.JSON(http.StatusNotFound, gin.H{"error": "no such resource"})
+				return
+			}
+			p = strings.TrimPrefix(p, s.uiPrefix)
+		}
+		index, ierr := fs.ReadFile(webFS, "index.html")
+		if ierr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "index.html missing"})
+			return
+		}
+		c.Data(http.StatusOK, "text/html; charset=utf-8", index)
+	})
+}
+
+// SetTLSManager 注入 TLS 管理器（可选；nil = 不启用内置 HTTPS）。
+func (s *Server) SetTLSManager(m *tlsmgr.Manager) { s.tls = m }
+
+// ListenAndServeTLS 启用内置 HTTPS 监听（额外于 HTTP；证书由 tlsmgr 提供，
+// 支持热加载——UI 上传或 env 轮换无需重启）。mgr 未注入时为 no-op；
+// 注入但证书未就绪时监听常驻、握手被拒（GetCertificate 返回 ErrNoTLS），
+// 证书上传/持久化恢复后新握手立即成功——无需重启。
+func (s *Server) ListenAndServeTLS(ctx context.Context, addr string) error {
+	if s.tls == nil {
+		return nil
+	}
+	srv := &http.Server{Addr: addr, Handler: s.Router(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second,
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: s.tls.GetCertificate}}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	s.log.Info("https listening", "addr", addr)
+	err := srv.ListenAndServeTLS("", "")
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }
 
 // ListenAndServe 阻塞提供 HTTP 服务。

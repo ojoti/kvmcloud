@@ -28,6 +28,7 @@ var consoleScopes = []string{
 	"vms:write", "vms:read", "nodes:enroll", "nodes:read", "tenants:read",
 	"images:read", "images:write", "dashboard:read", "billing:write", "billing:read",
 	"audit:read", "volumes:write", "bandwidth:priority:high",
+	"settings:read", "settings:write",
 }
 
 // mountCoreAPI 组装并返回 coreapi；前置缺失时返回 nil 与原因。

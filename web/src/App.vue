@@ -16,6 +16,7 @@
         <RouterLink to="/tasks">任务</RouterLink>
         <RouterLink to="/audit">审计</RouterLink>
         <RouterLink to="/alerts">水位告警</RouterLink>
+        <RouterLink to="/settings">系统设置</RouterLink>
       </nav>
     </aside>
     <main class="main">

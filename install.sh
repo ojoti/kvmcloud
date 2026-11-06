@@ -188,6 +188,7 @@ swap_mirrors() {
 preflight_ports() {
     command -v ss >/dev/null || return 0
     local port
+    # HTTP 端口可能与 control.env 旧配置（升级）或随机端口（新装）不同，两处都查。
     for port in 8080 9443; do
         if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}\$"; then
             warn "端口 ${port} 已被监听（升级/重装属正常现象，新服务将复用）"
@@ -319,6 +320,18 @@ fetch_binary() {
 }
 
 # ---------------- 内联配置与 systemd 单元（独立执行无仓库依赖） ----------------
+pick_http_port() {
+    # 随机 HTTP 端口（20000-29000）：面板不落常见扫描列表；重装时保留旧值。
+    # 显式 CONTROL_HTTP_ADDR 环境变量覆盖；8080 固定值用 KC_HTTP_PORT=8080。
+    if [[ -n "${CONTROL_HTTP_ADDR:-}" ]]; then echo "$CONTROL_HTTP_ADDR"; return; fi
+    if [[ -n "${KC_HTTP_PORT:-}" ]]; then echo ":${KC_HTTP_PORT}"; return; fi
+    if [[ -f /etc/cloud/control.env ]] && grep -q '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env; then
+        grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2
+        return
+    fi
+    echo ":$((20000 + RANDOM % 9001))"
+}
+
 write_control_env() {
     mkdir -p /etc/cloud /var/log/cloud
     local console_token installer_sha
@@ -327,14 +340,22 @@ write_control_env() {
     # 安装器自校验和：两步式下载时 $0 即下载文件（与 verify_checksum 同源）。
     installer_sha="$(sha256sum "$0" | awk '{print $1}')"
     if [[ ! "$installer_sha" =~ ^[0-9a-f]{64}$ ]]; then installer_sha=""; fi
+    local http_addr; http_addr="$(pick_http_port)"
     cat > /etc/cloud/control.env <<EOF
 # kvmcloud-control 配置（0600；由安装器生成，含凭据勿提交）
 DATABASE_URL=${DATABASE_URL}
 CONTROL_JOIN_TOKEN=${CONTROL_JOIN_TOKEN}
 CONTROL_JOIN_TOKEN_TTL_HOURS=
 CONTROL_JOIN_TOKEN_SINGLE_USE=false
-CONTROL_HTTP_ADDR=:8080
+# 控制台随机端口（防扫描；改回 :8080 亦可）与隐身入口：
+# 入口路径自动生成并持久化在 /var/lib/kvmcloud/control-ui-path（cat 查看）。
+CONTROL_HTTP_ADDR=${http_addr}
 CONTROL_GRPC_ADDR=:9443
+# 内置 HTTPS（可选）：配好证书路径后取消注释，外部续期后热生效无需重启；
+# 也可以不做任何配置，稍后在控制台「系统设置」页上传证书（效果相同）。
+#CONTROL_TLS_CERT=/etc/cloud/tls/panel.example.com.fullchain.pem
+#CONTROL_TLS_KEY=/etc/cloud/tls/panel.example.com.key
+#CONTROL_HTTPS_ADDR=:443
 OVERCOMMIT_ALERT_THRESHOLD=0.90
 DISK_FULL_PROTECT_THRESHOLD=0.95
 MONITOR_INTERVAL=10s
@@ -442,7 +463,8 @@ install_control() {
     systemctl enable --now cloud-control
     sleep 2
     systemctl is-active --quiet cloud-control || { journalctl -u cloud-control --no-pager | tail -20; die "控制面启动失败"; }
-    info "控制面就绪：HTTP :8080  gRPC :9443"
+    HTTP_PORT="$(grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2 | sed 's/^[:a-zA-Z]*//')"
+    info "控制面就绪：HTTP ${HTTP_PORT:-8080}  gRPC :9443"
 }
 
 # ---------------- agent 侧（同机复用 / 分机独立） ----------------
@@ -471,13 +493,23 @@ install_agent_remote() {
 # ---------------- 安装摘要 ----------------
 print_summary() {
     local ip; ip=$(primary_ip)
+    local port="8080" ui_path=""
+    [[ -f /etc/cloud/control.env ]] && \
+        port="$(grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2 | sed 's/^[:a-zA-Z]*//')"
+    [[ -z "$port" ]] && port="8080"
+    [[ -f /var/lib/kvmcloud/control-ui-path ]] && \
+        ui_path="$(cat /var/lib/kvmcloud/control-ui-path 2>/dev/null)"
+    local base_url="http://${ip}:${port}"
+    [[ -n "$ui_path" ]] && base_url="${base_url}${ui_path}/"
     echo
     echo "${CYAN}──────────────────────────────────────────────────────────${NC}"
     echo "${GREEN}  kvmcloud ${VERSION} · ${ROLE} 安装完成${NC}"
     echo "${CYAN}──────────────────────────────────────────────────────────${NC}"
     case "$ROLE" in
         control)
-            echo "  控制面 API : http://${ip}:8080   (curl http://127.0.0.1:8080/healthz 验活)"
+            echo "  控制台入口 : ${GREEN}${base_url}${NC}   （浏览器打开，首次粘贴令牌）"
+            [[ -n "$ui_path" ]] && echo "  入口找回   : cat /var/lib/kvmcloud/control-ui-path（隐身路径，/ 不再直接出面板）"
+            echo "  健康检查   : curl http://127.0.0.1:${port}/healthz"
             echo "  gRPC 接入  : ${ip}:9443"
             echo "  数据库     : $(mask_url "${DATABASE_URL:-<沿用 control.env>}")"
             echo "  注册令牌   : /etc/cloud/join-token（节点接入用，0600）"
@@ -485,20 +517,32 @@ print_summary() {
             echo "                 -o /tmp/kc-agent.sh && sudo bash /tmp/kc-agent.sh agent \\"
             echo "                 --control-addr ${ip}:9443 --token \$(cat /etc/cloud/join-token)"
             echo "  服务管理   : systemctl status cloud-control"
+            echo
+            echo "  ${YELLOW}启用 HTTPS：${NC}"
+            echo "    方式一：控制台「系统设置」上传证书（热生效）："
+            echo "      浏览器打开 ${base_url} → 系统设置 → 上传证书 + 域名"
+            echo "    方式二：/etc/cloud/control.env 配置 CONTROL_TLS_CERT / CONTROL_TLS_KEY"
+            echo "      后 systemctl restart cloud-control（后续续期热生效无需再重启）"
             ;;
         all-in-one)
-            echo "  控制台/API : http://${ip}:8080   (curl http://127.0.0.1:8080/healthz 验活)"
+            echo "  控制台入口 : ${GREEN}${base_url}${NC}   （浏览器打开，首次粘贴令牌）"
+            [[ -n "$ui_path" ]] && echo "  入口找回   : cat /var/lib/kvmcloud/control-ui-path（隐身路径，/ 不再直接出面板）"
+            echo "  健康检查   : curl http://127.0.0.1:${port}/healthz"
             echo "  gRPC       : 127.0.0.1:9443（本机 Agent 已接入）"
             echo "  数据库     : $(mask_url "${DATABASE_URL:-<沿用 control.env>}")"
             echo "  注册令牌   : /etc/cloud/join-token（扩容新节点用）"
             echo "  下一步     : 1) /etc/cloud/agent.env 配置 AGENT_BASE_IMAGE 后重启 cloud-agent"
-            echo "             2) 节点就绪检查：curl -s http://127.0.0.1:8080/api/v1/nodes"
+            echo "             2) 节点就绪检查：curl -s http://127.0.0.1:${port}/api/v1/nodes"
             echo "  服务管理   : systemctl status cloud-control cloud-agent"
+            echo
+            echo "  ${YELLOW}启用 HTTPS：${NC}控制台「系统设置」上传证书（热生效），"
+            echo "    或 /etc/cloud/control.env 配置 CONTROL_TLS_CERT/CONTROL_TLS_KEY 后重启。"
             ;;
         agent)
             echo "  节点名     : ${NODE_NAME}"
             echo "  主控地址   : ${CONTROL_ADDR}"
             echo "  下一步     : 主控上 curl -s http://127.0.0.1:8080/api/v1/nodes 应可见本节点 online"
+            echo "             （主控装了随机端口时把 8080 换成主控 control.env 里的端口）"
             echo "  建镜像     : /etc/cloud/agent.env 配置 AGENT_BASE_IMAGE（qcow2）后重启 cloud-agent"
             echo "  服务管理   : systemctl status cloud-agent"
             ;;

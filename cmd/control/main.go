@@ -4,11 +4,17 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,6 +23,7 @@ import (
 	"github.com/kvm-cloud/platform/internal/grpcserver"
 	"github.com/kvm-cloud/platform/internal/monitor"
 	"github.com/kvm-cloud/platform/internal/store"
+	"github.com/kvm-cloud/platform/internal/tlsmgr"
 	"github.com/kvm-cloud/platform/internal/updater"
 )
 
@@ -50,6 +57,45 @@ func envDur(key string, def time.Duration) time.Duration {
 	return def
 }
 
+// validateDSN 校验并规范化数据库连接串，返回由解析结果重建的字符串。
+//
+// 安全边界：仅接受 postgres:// 或 postgresql:// scheme，且拒绝引用本地
+// 文件系统的 TLS 参数（pgx 会按其路径读取文件，如 sslrootcert=/etc/shadow
+// —— 连接串一旦被污染即成任意文件读取面）。
+//
+// 返回重建值而非原始输入：下游（store.New）拿到的是经 scheme/host 白名单
+// 校验后重新拼装的连接串，原始环境变量字符串不再流入连接层。
+func validateDSN(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", errors.New("DATABASE_URL 无法解析")
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return "", errors.New("DATABASE_URL 必须是 postgres:// 或 postgresql://")
+	}
+	if u.Host == "" {
+		return "", errors.New("DATABASE_URL 缺少主机地址")
+	}
+	q := u.Query()
+	for _, p := range []string{"sslrootcert", "sslcert", "sslkey", "sslcrl", "sslcrldir"} {
+		if v := q.Get(p); v != "" {
+			// 相对路径不允许向上跳转（拒绝 ..）；绝对路径直接拒绝。
+			if filepath.IsAbs(v) || strings.Contains(v, "..") {
+				return "", fmt.Errorf("DATABASE_URL 的 %s 不允许绝对路径或路径跳转", p)
+			}
+		}
+	}
+	// 按白名单字段重建：scheme / 凭据 / 主机 / 路径 / 查询串。
+	rebuilt := &url.URL{
+		Scheme:   u.Scheme,
+		User:     u.User,
+		Host:     u.Host,
+		Path:     u.Path,
+		RawQuery: q.Encode(),
+	}
+	return rebuilt.String(), nil
+}
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
@@ -59,9 +105,15 @@ func main() {
 		return
 	}
 
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
+	rawDSN := os.Getenv("DATABASE_URL")
+	if rawDSN == "" {
 		log.Error("DATABASE_URL is required (e.g. postgres://user:pass@host:5432/kvmcloud)")
+		os.Exit(1)
+	}
+	// 校验并重建连接串：下游只拿到白名单重建值，原始环境变量字符串不外流。
+	dsn, err := validateDSN(rawDSN)
+	if err != nil {
+		log.Error("DATABASE_URL invalid", "err", err)
 		os.Exit(1)
 	}
 	httpAddr := envOr("CONTROL_HTTP_ADDR", ":8080")
@@ -127,9 +179,113 @@ func main() {
 	if core != nil {
 		hs.SetCoreAPI(core)
 	}
+	// --- 控制台隐身入口：CONTROL_UI_PREFIX 未配置时自动生成随机前缀并持久化
+	// （控制台隐藏在 http://IP:<port>/<随机段>/ 后面，/ 与其它路径一律通用 404）。
+	if p := resolveUIPrefix(log); p != "" {
+		hs.SetUIPrefix(p)
+	}
+
+	// --- 内置 HTTPS（可选）：CONTROL_TLS_CERT/CONTROL_TLS_KEY 齐备则额外监听
+	// CONTROL_HTTPS_ADDR（默认 :443）；否则回退控制台上次上传的证书。 ---
+		tlsMgr, tlsErr := tlsmgr.FromEnv(log, tlsDataDir(), envOr("CONTROL_HTTPS_ADDR", ":443"))
+		if tlsErr != nil {
+			log.Warn("builtin https disabled (bad env cert config)", "err", tlsErr)
+		} else {
+			tlsMgr.LoadPersisted()
+			// mgr 无条件注入：settings 上传端点是"零证书 → 有证书"的唯一入口，
+			// 只在 Enabled 时注入会死锁（没证书 → 挂不上 mgr → 永远 409）。
+			hs.SetTLSManager(tlsMgr)
+			if core != nil {
+				core.SetTLSManager(tlsMgr)
+			}
+			// 443 监听常驻：证书未就绪时握手被拒，就绪后（env 配置/上传/持久化
+			// 恢复）新握手立即成功——上传即热生效，无需重启。
+			go func() {
+				if err := hs.ListenAndServeTLS(ctx, tlsMgr.HTTPSAddr()); err != nil {
+					log.Error("https server", "err", err)
+					stop()
+				}
+			}()
+			// SIGHUP 触发 env 证书重载（acme.sh --reloadcmd 友好；无新端点/攻击面）。
+			// upload 模式下 Reload 返回 ErrEnvMode，仅记日志。
+			go func() {
+				sig := make(chan os.Signal, 1)
+				signal.Notify(sig, syscall.SIGHUP)
+				for range sig {
+					if err := tlsMgr.Reload(); err != nil {
+						log.Warn("tls reload on SIGHUP", "err", err)
+					}
+				}
+			}()
+		}
+
 	if err := hs.ListenAndServe(ctx, httpAddr); err != nil {
 		log.Error("http server", "err", err)
 		os.Exit(1)
 	}
 	log.Info("control plane stopped")
+}
+
+// tlsDataDir TLS 持久化目录：优先 KVCLOUD_DATA_DIR，退到 /var/lib/kvmcloud。
+func tlsDataDir() string {
+	if d := os.Getenv("KVCLOUD_DATA_DIR"); d != "" {
+		return d
+	}
+	return "/var/lib/kvmcloud"
+}
+
+// resolveUIPrefix 控制台隐身入口前缀：
+//   - CONTROL_UI_PREFIX 显式配置 → 原样使用（api 层校验格式，非法忽略）；
+//   - 未配置 → 自动生成 /kc-<8hex> 并持久化到 <data>/control-ui-path（0600），
+//     重启沿用（持久化值不合法则重新生成；管理员可随时从该文件找回入口）。
+//
+// 显式空串 CONTROL_UI_PREFIX=off 关闭隐身（入口回到 / 直出）。
+func resolveUIPrefix(log *slog.Logger) string {
+	if v, ok := os.LookupEnv("CONTROL_UI_PREFIX"); ok {
+		if v == "off" {
+			log.Info("console hidden entry disabled (CONTROL_UI_PREFIX=off)")
+			return ""
+		}
+		return v
+	}
+	dir := tlsDataDir()
+	path := filepath.Join(dir, "control-ui-path")
+	if b, err := os.ReadFile(path); err == nil {
+		if p := strings.TrimSpace(string(b)); uiPrefixShape(p) {
+			return p
+		}
+		log.Warn("persisted ui prefix invalid; regenerating", "file", path)
+	}
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		log.Warn("ui prefix generation failed; console served at /", "err", err)
+		return ""
+	}
+	p := "/kc-" + hex.EncodeToString(b)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Warn("ui prefix not persisted (still active this boot)", "err", err)
+		return p
+	}
+	if err := os.WriteFile(path, []byte(p), 0o600); err != nil {
+		log.Warn("ui prefix not persisted (still active this boot)", "err", err)
+		return p
+	}
+	log.Info("console hidden entry generated", "persisted", path)
+	return p
+}
+
+// uiPrefixShape 与 internal/api 的 uiPrefixOK 同形（避免 cmd 依赖 internal 包循环）。
+func uiPrefixShape(p string) bool {
+	if len(p) < 3+8 || len(p) > 64 {
+		return false
+	}
+	if p[0] != '/' {
+		return false
+	}
+	for _, c := range p[1:] {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
 }

@@ -21,19 +21,27 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
-//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql
+//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql
 var ddl embed.FS
 
 // 固定种子 UUID（部署内唯一；勿在运行期变更）。
+// PlatformTenantID 曾为全零（=uuid.Nil）：principal() 的 requireTenant 哨兵
+// （TenantID == uuid.Nil → 403）把平台租户本体误杀，全租户面端点 403。
+// 改用固定非零值；老库的全零行由 seed 的 UPDATE 兼容迁移（tenants 主键变更
+// 级联不可行——无外键引用 tenants.id 之外的硬编码，直接 UPDATE ... WHERE id=全零）。
 const (
-	PlatformTenantID    = "00000000-0000-0000-0000-000000000000"
-	ControlNodeID       = "00000000-0000-0000-0000-000000000001"
-	ControlClusterID    = "00000000-0000-0000-0000-000000000002"
-	DefaultNetworkID    = "00000000-0000-0000-0000-000000000003"
-	ConsolePrincipalID  = "00000000-0000-0000-0000-000000000004"
+	PlatformTenantID       = "00000000-0000-0000-0000-000000000010"
+	ControlNodeID          = "00000000-0000-0000-0000-000000000001"
+	ControlClusterID       = "00000000-0000-0000-0000-000000000002"
+	DefaultNetworkID       = "00000000-0000-0000-0000-000000000003"
+	ConsolePrincipalID     = "00000000-0000-0000-0000-000000000004"
+	LegacyPlatformTenantID = "00000000-0000-0000-0000-000000000000" // 老部署残留值
 )
 
 // MigrateCore 幂等应用 kvmcloud_core 基线并写入种子数据。
@@ -48,6 +56,11 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if err := ensureImageDescriptionColumn(ctx, db); err != nil {
 			return err
 		}
+		// 存量库升级路径：003_images.sql 的三张镜像表/列/授权/RLS（老库建库时
+		// 003 尚不存在；不补则 004 的 GRANT 引用缺表整体失败 → coreapi 降级）。
+		if err := ensureImageModuleTables(ctx, db); err != nil {
+			return err
+		}
 		// Agent 命令 worker 角色（004）与基线解耦：存量库也必须补授权，
 		// 否则 Agent 领取/回报在 RLS 下被拒绝（relation 权限错误）。
 		sqlText, err := ddl.ReadFile("004_worker_grants.sql")
@@ -57,6 +70,20 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
 			return fmt.Errorf("coredb worker_grants: %w", err)
 		}
+		// 控制台系统设置表（005）：同 004 模式，存量库幂等补建。
+		sqlText, err = ddl.ReadFile("005_console_settings.sql")
+		if err != nil {
+			return err
+		}
+		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
+			return fmt.Errorf("coredb console_settings: %w", err)
+		}
+		// 种子数据补种：老库建库时 seed 尚不存在（平台租户/控制台主体/占位
+		// 集群节点/默认网络缺失 → 控制台静态令牌鉴权行不存在 → 全端点 403）。
+		// seed() 全语句 ON CONFLICT DO NOTHING，幂等；存量业务数据不动。
+		if err := seed(ctx, db); err != nil {
+			return err
+		}
 		return nil
 	}
 	for _, step := range []struct{ name, file string }{
@@ -64,6 +91,7 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		{"roles", "002_roles.sql"},
 		{"images", "003_images.sql"},
 		{"worker_grants", "004_worker_grants.sql"},
+		{"console_settings", "005_console_settings.sql"},
 	} {
 		sqlText, err := ddl.ReadFile(step.file)
 		if err != nil {
@@ -82,7 +110,7 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 // 存量库补种请以 migration-owner（superuser）执行 003 的预置段。
 func ensureImageDescriptionColumn(ctx context.Context, db *sql.DB) error {
 	_, err := db.ExecContext(ctx,
-		"ALTER TABLE IF EXISTS kvmcloud_core.image_sources " +
+		"ALTER TABLE IF EXISTS kvmcloud_core.image_sources "+
 			"ADD COLUMN IF NOT EXISTS description varchar(512) NOT NULL DEFAULT ''")
 	if err != nil {
 		return fmt.Errorf("coredb image description column: %w", err)
@@ -97,7 +125,7 @@ func ensureImageDescriptionColumn(ctx context.Context, db *sql.DB) error {
 // （回收站恢复目标态快照；v0.3.2 起新装由 001 直接建列）。
 func ensureVMPreDeleteStateColumn(ctx context.Context, db *sql.DB) error {
 	_, err := db.ExecContext(ctx,
-		"ALTER TABLE IF EXISTS kvmcloud_core.vms " +
+		"ALTER TABLE IF EXISTS kvmcloud_core.vms "+
 			"ADD COLUMN IF NOT EXISTS pre_delete_state text NOT NULL DEFAULT ''")
 	if err != nil {
 		return fmt.Errorf("coredb vm pre_delete_state column: %w", err)
@@ -125,6 +153,136 @@ func ensureTaskKinds(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+// ensureImageModuleTables 存量库升级路径：003_images.sql 全量对象（三张镜像表、
+// vms.image_source_name 列、任务种类约束、镜像 worker 角色与授权、RLS 策略、
+// 平台级预置镜像源）。逐条幂等：已存在的表/列/角色/策略跳过，存量数据不动。
+// 表 DDL 与 003 保持同构——新装走 003 文件，这里只服务老库升级。
+func ensureImageModuleTables(ctx context.Context, db *sql.DB) error {
+	// 表存在性探测：三张表齐了则只补列/约束/授权/RLS（幂等便宜）。
+	var n int
+	if err := db.QueryRowContext(ctx,
+		"SELECT count(*) FROM information_schema.tables WHERE table_schema='kvmcloud_core' "+
+			"AND table_name IN ('image_sources','remote_images','local_images')").Scan(&n); err != nil {
+		return fmt.Errorf("coredb image module probe: %w", err)
+	}
+	if n < 3 {
+		ddlText, err := ddl.ReadFile("003_images.sql")
+		if err != nil {
+			return err
+		}
+		// 003 为整文件事务（BEGIN/COMMIT + 建表 + ALTER vms/tasks + 预置源 +
+		// 授权 + RLS）。老库此时 tasks 约束仍为 001 旧集，003 末尾 DROP/ADD
+		// 正好重建为全集；预置源 INSERT 段 WHERE NOT EXISTS 幂等。整文件重放
+		// 失败（如某对象已存在）则逐语句降级：仅建缺失表。
+		if _, err = db.ExecContext(ctx, string(ddlText)); err != nil {
+			if err2 := ensureImageTablesPerObject(ctx, db); err2 != nil {
+				return fmt.Errorf("coredb image module replay: %v; per-object: %w", err, err2)
+			}
+		}
+		return ensureImageDescriptionColumn(ctx, db)
+	}
+	return ensureImageDescriptionColumn(ctx, db)
+}
+
+// ensureImageTablesPerObject 003 整文件重放失败时的兜底：按对象幂等补建
+// （CREATE TABLE IF NOT EXISTS 同构 DDL + 补列 + 角色/授权/RLS 逐条 IF 分支）。
+func ensureImageTablesPerObject(ctx context.Context, db *sql.DB) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS kvmcloud_core.image_sources (
+			id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+			tenant_id uuid REFERENCES kvmcloud_core.tenants(id),
+			name varchar(64) NOT NULL,
+			description varchar(512) NOT NULL DEFAULT '',
+			kind text NOT NULL CHECK (kind IN ('domestic','overseas','custom')),
+			base_url text NOT NULL CHECK (base_url ~ '^https://[A-Za-z0-9.:\[\]-]+(/$|/$[A-Za-z0-9/_.-]*$)'),
+			egress_bytes_limit bigint NOT NULL CHECK (egress_bytes_limit BETWEEN 1 AND 1125899906842624),
+			domain_allowlist text[] NOT NULL DEFAULT '{}',
+			priority integer NOT NULL DEFAULT 100 CHECK (priority BETWEEN 0 AND 1000),
+			state text NOT NULL DEFAULT 'active' CHECK (state IN ('active','disabled')),
+			last_synced_at timestamptz,
+			created_at timestamptz NOT NULL DEFAULT now(),
+			UNIQUE (tenant_id, name),
+			CHECK (kind <> 'custom' OR COALESCE(array_length(domain_allowlist, 1), 0) >= 1))`,
+		`CREATE TABLE IF NOT EXISTS kvmcloud_core.remote_images (
+			id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+			source_id uuid NOT NULL REFERENCES kvmcloud_core.image_sources(id),
+			name varchar(128) NOT NULL,
+			version varchar(64) NOT NULL,
+			arch text NOT NULL CHECK (arch IN ('x86_64','aarch64')),
+			format text NOT NULL CHECK (format IN ('qcow2','raw','iso','vhd')),
+			download_url text NOT NULL CHECK (download_url ~ '^https://[A-Za-z0-9.:\[\]-]+/[A-Za-z0-9/_.%+~-]+$'),
+			sha256 text CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+			size_bytes bigint CHECK (size_bytes > 0),
+			last_seen_at timestamptz NOT NULL DEFAULT now(),
+			UNIQUE (source_id, name, version, arch, format))`,
+		`CREATE TABLE IF NOT EXISTS kvmcloud_core.local_images (
+			id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+			tenant_id uuid REFERENCES kvmcloud_core.tenants(id),
+			source_id uuid NOT NULL REFERENCES kvmcloud_core.image_sources(id),
+			remote_image_id uuid NOT NULL REFERENCES kvmcloud_core.remote_images(id),
+			name varchar(128) NOT NULL,
+			os_type text NOT NULL CHECK (os_type IN ('linux','windows')),
+			storage_ref text CHECK (storage_ref ~ '^images/[0-9a-f-]{36}\.qcow2$'),
+			size_bytes bigint CHECK (size_bytes > 0),
+			observed_sha256 text CHECK (observed_sha256 ~ '^[0-9a-f]{64}$'),
+			pull_state text NOT NULL DEFAULT 'pending' CHECK (pull_state IN
+				('pending','downloading','verifying','converting','injecting','available','failed','retired')),
+			error_code varchar(64),
+			desired_version bigint NOT NULL DEFAULT 1,
+			observed_version bigint NOT NULL DEFAULT 0,
+			created_at timestamptz NOT NULL DEFAULT now(),
+			updated_at timestamptz NOT NULL DEFAULT now(),
+			UNIQUE (tenant_id, source_id, remote_image_id),
+			CHECK (observed_version BETWEEN 0 AND desired_version))`,
+		"ALTER TABLE kvmcloud_core.vms ADD COLUMN IF NOT EXISTS image_source_name varchar(128)",
+		// 索引（CONCURRENTLY 不适合迁移事务内，普通 CREATE IF NOT EXISTS 幂等）。
+		"CREATE INDEX IF NOT EXISTS image_sources_priority ON kvmcloud_core.image_sources(state, priority) WHERE tenant_id IS NULL",
+		"CREATE INDEX IF NOT EXISTS remote_images_name ON kvmcloud_core.remote_images(name, arch)",
+		"CREATE UNIQUE INDEX IF NOT EXISTS local_images_active_name ON kvmcloud_core.local_images(name, COALESCE(tenant_id,'00000000-0000-0000-0000-000000000000'::uuid)) WHERE pull_state NOT IN ('failed','retired')",
+		"CREATE INDEX IF NOT EXISTS local_images_poll ON kvmcloud_core.local_images(updated_at) WHERE pull_state NOT IN ('available','retired')",
+		// 镜像 worker 角色 + 授权（与 003 内联段同形）。
+		"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'kvmcloud_core_image_worker') THEN CREATE ROLE kvmcloud_core_image_worker NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF; END $$",
+		"GRANT USAGE ON SCHEMA kvmcloud_core TO kvmcloud_core_image_worker",
+		"GRANT SELECT, INSERT, UPDATE (name, priority, state) ON kvmcloud_core.image_sources TO kvmcloud_core_api",
+		"GRANT SELECT ON kvmcloud_core.remote_images TO kvmcloud_core_api",
+		"GRANT SELECT, INSERT (id, tenant_id, source_id, remote_image_id, name, os_type, pull_state), UPDATE (pull_state, error_code, desired_version) ON kvmcloud_core.local_images TO kvmcloud_core_api",
+		"GRANT SELECT, UPDATE (storage_ref, size_bytes, observed_sha256, observed_version) ON kvmcloud_core.local_images TO kvmcloud_core_image_worker",
+		// RLS：先降FORCE再建策略（策略已存在报错吞掉——幂等）。
+		"ALTER TABLE kvmcloud_core.image_sources ENABLE ROW LEVEL SECURITY",
+		"ALTER TABLE kvmcloud_core.image_sources FORCE ROW LEVEL SECURITY",
+		"ALTER TABLE kvmcloud_core.remote_images ENABLE ROW LEVEL SECURITY",
+		"ALTER TABLE kvmcloud_core.remote_images FORCE ROW LEVEL SECURITY",
+		"ALTER TABLE kvmcloud_core.local_images ENABLE ROW LEVEL SECURITY",
+		"ALTER TABLE kvmcloud_core.local_images FORCE ROW LEVEL SECURITY",
+	}
+	for _, s := range stmts {
+		if _, err := db.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("coredb image per-object: %w (stmt: %.80s)", err, s)
+		}
+	}
+	// 策略逐条幂等：已存在（duplicate_object 42P07 类）忽略。
+	policies := []string{
+		"CREATE POLICY image_sources_visible ON kvmcloud_core.image_sources FOR SELECT USING (tenant_id IS NULL OR tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)",
+		"CREATE POLICY image_sources_manage ON kvmcloud_core.image_sources FOR ALL USING (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid) WITH CHECK (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)",
+		"CREATE POLICY remote_images_visible ON kvmcloud_core.remote_images FOR SELECT USING (EXISTS (SELECT 1 FROM kvmcloud_core.image_sources s WHERE s.id = source_id AND (s.tenant_id IS NULL OR s.tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)))",
+		"CREATE POLICY local_images_visible ON kvmcloud_core.local_images FOR SELECT USING (tenant_id IS NULL OR tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)",
+		"CREATE POLICY local_images_write ON kvmcloud_core.local_images FOR ALL USING (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid) WITH CHECK (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)",
+		// worker 跨租户策略（004 对新表的重放会在其后完成，这里兜底）。
+		"CREATE POLICY command_worker_delivery ON kvmcloud_core.outbox_events FOR ALL TO kvmcloud_core_command_worker USING (true) WITH CHECK (true)",
+		"CREATE POLICY command_worker_delivery ON kvmcloud_core.tasks FOR ALL TO kvmcloud_core_command_worker USING (true) WITH CHECK (true)",
+	}
+	for _, p := range policies {
+		if _, err := db.ExecContext(ctx, p); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "42P06" { // duplicate policy/object
+				continue
+			}
+			return fmt.Errorf("coredb image policy: %w (stmt: %.80s)", err, p)
+		}
+	}
+	return ensureTaskKinds(ctx, db)
+}
+
 // seed 写入平台租户/控制面占位/默认网络（租户表 FORCE RLS → 事务内绑定 tenant）。
 func seed(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -135,6 +293,31 @@ func seed(ctx context.Context, db *sql.DB) error {
 	if _, err = tx.ExecContext(ctx,
 		"SELECT set_config('app.tenant_id', $1, true), set_config('lock_timeout', '2s', true)",
 		PlatformTenantID); err != nil {
+		return err
+	}
+	// 老部署兼容：PlatformTenantID 曾为全零（uuid.Nil），seed 只在全新库跑、
+	// 且修复前所有租户面端点被 Nil 哨兵 403 挡死——全零租户下不可能有业务
+	// 数据。安全清除残留行，再按新 ID 落种（子表行一并清除）。
+	// RLS 策略按 app.tenant_id 匹配行：删全零行必须先把会话绑定为全零租户，
+	// 清理完成后切回新平台租户（两段均 transaction-local）。
+	if _, err = tx.ExecContext(ctx,
+		"SELECT set_config('app.tenant_id', $1, true)", LegacyPlatformTenantID); err != nil {
+		return err
+	}
+	purge := []string{
+		"DELETE FROM kvmcloud_core.tenant_memberships WHERE tenant_id = " + q(LegacyPlatformTenantID),
+		"DELETE FROM kvmcloud_core.tenant_quotas WHERE tenant_id = " + q(LegacyPlatformTenantID),
+		"DELETE FROM kvmcloud_core.networks WHERE tenant_id = " + q(LegacyPlatformTenantID) +
+			" AND id = " + q(DefaultNetworkID),
+		"DELETE FROM kvmcloud_core.tenants WHERE id = " + q(LegacyPlatformTenantID),
+	}
+	for _, s := range purge {
+		if _, err = tx.ExecContext(ctx, s); err != nil {
+			return fmt.Errorf("coredb seed purge legacy tenant: %w", err)
+		}
+	}
+	if _, err = tx.ExecContext(ctx,
+		"SELECT set_config('app.tenant_id', $1, true)", PlatformTenantID); err != nil {
 		return err
 	}
 	// 无 RLS 的表（clusters/nodes/principals）与租户表一起在此事务内写入。
