@@ -6,7 +6,10 @@ before:
   hooks:
     - go mod tidy
     # 控制台前端产物（go:embed web/dist）：发布前必须构建进 control 二进制。
+    # vite build 会清空 dist（含已提交的 .placeholder），构建后恢复该文件，
+    # 避免工作区残留改动（占位文件仅在"未构建前端"时需要，保证可编译）。
     - sh -c "cd web && npm ci && npm run build"
+    - sh -c "git checkout -- web/dist/.placeholder 2>/dev/null || true"
 
 builds:
   - id: control
