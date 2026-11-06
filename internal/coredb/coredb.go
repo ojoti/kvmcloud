@@ -78,6 +78,12 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
 			return fmt.Errorf("coredb console_settings: %w", err)
 		}
+		// 镜像市场预置源补种（老库升级）：003 的预置段只在新建库执行，
+		// 且存量库 FORCE RLS 会挡住 tenant_id=NULL 的平台级行。仅在"平台级源
+		// 一个都没有且从未补种过"时执行一次（用户主动删光后不再重灌）。
+		if err := ensurePresetImageSources(ctx, db); err != nil {
+			return err
+		}
 		// 种子数据补种：老库建库时 seed 尚不存在（平台租户/控制台主体/占位
 		// 集群节点/默认网络缺失 → 控制台静态令牌鉴权行不存在 → 全端点 403）。
 		// seed() 全语句 ON CONFLICT DO NOTHING，幂等；存量业务数据不动。
@@ -111,7 +117,15 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("coredb %s: %w", step.name, err)
 		}
 	}
-	return seed(ctx, db)
+	if err := seed(ctx, db); err != nil {
+		return err
+	}
+	// 新装库的预置源由 003 写入；这里补上补种标记，保证用户后续清空镜像源后
+	// 升级路径不会再次重灌（见 ensurePresetImageSources）。
+	_, err = db.ExecContext(ctx,
+		"INSERT INTO kvmcloud_core.console_settings (key, value) VALUES ($1, '{}'::jsonb) "+
+			"ON CONFLICT (key) DO NOTHING", presetSeedMarkerKey)
+	return err
 }
 
 // ensureImageDescriptionColumn 存量库升级路径：image_sources.description 列
@@ -192,6 +206,111 @@ func ensureImageModuleTables(ctx context.Context, db *sql.DB) error {
 		return ensureImageDescriptionColumn(ctx, db)
 	}
 	return ensureImageDescriptionColumn(ctx, db)
+}
+
+// presetImageSourcesSQL 平台级预置第三方镜像源（与 003_images.sql 预置段同源）。
+// 幂等：固定 UUID + ON CONFLICT DO NOTHING。免责声明随行写入 description。
+const presetImageSourcesSQL = `
+INSERT INTO kvmcloud_core.image_sources
+    (id, tenant_id, name, kind, base_url, egress_bytes_limit, domain_allowlist, priority, state, description)
+SELECT v.id, NULL, v.name, v.kind, v.base_url, v.max_bytes, v.domains, v.prio, 'active', v.descr
+FROM (VALUES
+    ('00000000-0000-0000-0002-000000000001'::uuid, 'aliyun-ubuntu-releases', 'domestic',
+     'https://mirrors.aliyun.com/ubuntu-releases/', 10737418240::bigint,
+     ARRAY['mirrors.aliyun.com']::text[], 10::int,
+     '第三方镜像源（阿里云开源镜像站）：Ubuntu 发行版 ISO 公开镜像。镜像内容、完整性与可用性由第三方站点提供与维护，与本平台无关；下载后请以官方 CHECKSUM 自行校验。'),
+    ('00000000-0000-0000-0002-000000000002'::uuid, 'tuna-ubuntu-releases', 'domestic',
+     'https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/', 10737418240::bigint,
+     ARRAY['mirrors.tuna.tsinghua.edu.cn']::text[], 20::int,
+     '第三方镜像源（清华大学 TUNA 开源镜像站）：Ubuntu 发行版 ISO 公开镜像。镜像内容、完整性与可用性由第三方站点提供与维护，与本平台无关；下载后请以官方 CHECKSUM 自行校验。'),
+    ('00000000-0000-0000-0002-000000000003'::uuid, 'ubuntu-official-releases', 'overseas',
+     'https://releases.ubuntu.com/', 10737418240::bigint,
+     ARRAY['releases.ubuntu.com']::text[], 50::int,
+     '第三方发布站（Ubuntu/Canonical 官方）：Ubuntu 发行版 ISO。Ubuntu 许可条款由 Canonical 约定，站点内容与本平台无关；下载后请以官方 CHECKSUM 自行校验。'),
+    ('00000000-0000-0000-0002-000000000004'::uuid, 'microsoft-eval-windows', 'overseas',
+     'https://www.microsoft.com/en-us/evalcenter/', 10737418240::bigint,
+     ARRAY['www.microsoft.com', 'software-static.download.prss.microsoft.com', 'software-download.microsoft.com']::text[], 60::int,
+     '第三方来源（微软官方评估中心）：Windows / Windows Server 评估版镜像。Windows 许可与分发由微软约束，与本平台无关；该页为动态页面，目录同步可能为空，直链需由运维登记后方可拉取。'),
+    ('00000000-0000-0000-0002-000000000005'::uuid, 'ustc-ubuntu-releases', 'domestic',
+     'https://mirrors.ustc.edu.cn/ubuntu-releases/', 10737418240::bigint,
+     ARRAY['mirrors.ustc.edu.cn']::text[], 30::int,
+     '第三方镜像源（中国科学技术大学开源镜像站）：Ubuntu 发行版 ISO 公开镜像。镜像内容、完整性与可用性由第三方站点提供与维护，与本平台无关；下载后请以官方 CHECKSUM 自行校验。'),
+    ('00000000-0000-0000-0002-000000000006'::uuid, 'huawei-ubuntu-releases', 'domestic',
+     'https://mirrors.huaweicloud.com/ubuntu-releases/', 10737418240::bigint,
+     ARRAY['mirrors.huaweicloud.com']::text[], 40::int,
+     '第三方镜像源（华为云开源镜像站）：Ubuntu 发行版 ISO 公开镜像。镜像内容、完整性与可用性由第三方站点提供与维护，与本平台无关；下载后请以官方 CHECKSUM 自行校验。'),
+    ('00000000-0000-0000-0002-000000000007'::uuid, 'tencent-ubuntu-releases', 'domestic',
+     'https://mirrors.cloud.tencent.com/ubuntu-releases/', 10737418240::bigint,
+     ARRAY['mirrors.cloud.tencent.com']::text[], 50::int,
+     '第三方镜像源（腾讯云开源镜像站）：Ubuntu 发行版 ISO 公开镜像。镜像内容、完整性与可用性由第三方站点提供与维护，与本平台无关；下载后请以官方 CHECKSUM 自行校验。'),
+    ('00000000-0000-0000-0002-000000000008'::uuid, 'nju-ubuntu-releases', 'domestic',
+     'https://mirrors.nju.edu.cn/ubuntu-releases/', 10737418240::bigint,
+     ARRAY['mirrors.nju.edu.cn']::text[], 70::int,
+     '第三方镜像源（南京大学开源镜像站）：Ubuntu 发行版 ISO 公开镜像。镜像内容、完整性与可用性由第三方站点提供与维护，与本平台无关；下载后请以官方 CHECKSUM 自行校验。')
+) AS v(id, name, kind, base_url, max_bytes, domains, prio, descr)
+ON CONFLICT DO NOTHING`
+
+// presetSeedMarkerKey console_settings 中的补种标记键（补种一次后不再重灌，
+// 用户主动清空镜像源不会被每次启动覆盖）。
+const presetSeedMarkerKey = "image_sources_seeded"
+
+// ensurePresetImageSources 老库升级补齐镜像市场预置源。
+//
+// 只在两个条件同时成立时写入：平台级（tenant_id IS NULL）镜像源为空，
+// 且 console_settings 无补种标记。写入后置标记——用户后续清理不会反弹。
+// RLS：image_sources 为 FORCE RLS，平台级行（tenant_id NULL）不满足
+// tenant_isolation 的 WITH CHECK；在单事务内临时 NO FORCE（表属主可执行），
+// 失败回滚即恢复原状。非属主账号（无 ALTER 权限）则跳过并返回 nil。
+func ensurePresetImageSources(ctx context.Context, db *sql.DB) error {
+	var existing int
+	if err := db.QueryRowContext(ctx,
+		"SELECT count(*) FROM kvmcloud_core.image_sources WHERE tenant_id IS NULL").Scan(&existing); err != nil {
+		return fmt.Errorf("coredb preset image sources probe: %w", err)
+	}
+	if existing > 0 {
+		return nil
+	}
+	var marked int
+	if err := db.QueryRowContext(ctx,
+		"SELECT count(*) FROM kvmcloud_core.console_settings WHERE key = $1",
+		presetSeedMarkerKey).Scan(&marked); err != nil {
+		return fmt.Errorf("coredb preset image sources marker: %w", err)
+	}
+	if marked > 0 {
+		return nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// 临时解除 FORCE RLS（事务内生效，回滚/提交均恢复按需重设）。
+	if _, err = tx.ExecContext(ctx,
+		"ALTER TABLE kvmcloud_core.image_sources NO FORCE ROW LEVEL SECURITY"); err != nil {
+		// 非表属主无权调整 RLS：回滚后尝试直接插入（超级用户/BYPASSRLS 可成）。
+		_ = tx.Rollback()
+		if _, err2 := db.ExecContext(ctx, presetImageSourcesSQL); err2 != nil {
+			return nil // 权限不足，放弃补种（不阻断升级）
+		}
+		_, _ = db.ExecContext(ctx,
+			"INSERT INTO kvmcloud_core.console_settings (key, value) VALUES ($1, '{}'::jsonb) "+
+				"ON CONFLICT (key) DO NOTHING", presetSeedMarkerKey)
+		return nil
+	}
+	if _, err = tx.ExecContext(ctx, presetImageSourcesSQL); err != nil {
+		return fmt.Errorf("coredb preset image sources insert: %w", err)
+	}
+	if _, err = tx.ExecContext(ctx,
+		"ALTER TABLE kvmcloud_core.image_sources FORCE ROW LEVEL SECURITY"); err != nil {
+		return fmt.Errorf("coredb preset image sources rls restore: %w", err)
+	}
+	if _, err = tx.ExecContext(ctx,
+		"INSERT INTO kvmcloud_core.console_settings (key, value) VALUES ($1, '{}'::jsonb) "+
+			"ON CONFLICT (key) DO NOTHING", presetSeedMarkerKey); err != nil {
+		return fmt.Errorf("coredb preset image sources marker write: %w", err)
+	}
+	return tx.Commit()
 }
 
 // ensureImageTablesPerObject 003 整文件重放失败时的兜底：按对象幂等补建
