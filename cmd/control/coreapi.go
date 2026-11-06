@@ -37,7 +37,12 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 	if consoleToken == "" {
 		return nil, errors.New("KVMCLOUD_CONSOLE_TOKEN not set")
 	}
-	coreDB, err := sql.Open("pgx", envOr("KVMCLOUD_CORE_DSN", os.Getenv("DATABASE_URL")))
+	// 新架构 DSN 与主 DSN 同源同校验：同样经白名单重建后再交给驱动。
+	coreDSN, err := validateDSN(envOr("KVMCLOUD_CORE_DSN", os.Getenv("DATABASE_URL")))
+	if err != nil {
+		return nil, fmt.Errorf("KVMCLOUD_CORE_DSN invalid: %w", err)
+	}
+	coreDB, err := sql.Open("pgx", coreDSN)
 	if err != nil {
 		return nil, err
 	}
