@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,8 +19,11 @@ import (
 	"syscall"
 	"time"
 
+	goredis "github.com/redis/go-redis/v9"
+
 	"github.com/kvm-cloud/platform/internal/api"
 	"github.com/kvm-cloud/platform/internal/auth"
+	"github.com/kvm-cloud/platform/internal/coreapi"
 	"github.com/kvm-cloud/platform/internal/grpcserver"
 	"github.com/kvm-cloud/platform/internal/monitor"
 	"github.com/kvm-cloud/platform/internal/store"
@@ -96,6 +100,38 @@ func validateDSN(raw string) (string, error) {
 	return rebuilt.String(), nil
 }
 
+// runPasswd passwd 子命令：重置控制台用户密码（bcrypt）+ 纪元自增（旧会话全失效）。
+// 需 DATABASE_URL 与 REDIS_URL（coredb 直连属主连接，本机 root 执行）。
+func runPasswd(username, password string) {
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if len(password) < 8 {
+		fmt.Fprintln(os.Stderr, "新密码至少 8 位")
+		os.Exit(2)
+	}
+	dsn, err := validateDSN(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Error("DATABASE_URL invalid", "err", err)
+		os.Exit(1)
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		log.Error("open db", "err", err)
+		os.Exit(1)
+	}
+	defer db.Close()
+	rOpts, rerr := goredis.ParseURL(envOr("REDIS_URL", "redis://127.0.0.1:6379"))
+	if rerr != nil {
+		log.Error("redis url", "err", rerr)
+		os.Exit(1)
+	}
+	cache := coreapi.NewRedisCache(goredis.NewClient(rOpts))
+	if err := coreapi.SetPassword(context.Background(), db, cache, username, password); err != nil {
+		log.Error("passwd failed", "err", err)
+		os.Exit(1)
+	}
+	log.Info("password updated (all sessions invalidated)", "username", username)
+}
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
@@ -103,6 +139,16 @@ func main() {
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-version") {
 		fmt.Printf("kvmcloud-control %s (commit %s)\n", version, commit)
 		return
+	}
+	// passwd 子命令：重置控制台用户密码 + 纪元自增（旧会话全体失效）。
+	// 恢复路径：管理员忘密码且丢静态令牌时，在主控本机执行即可。
+	if len(os.Args) > 3 && os.Args[1] == "passwd" {
+		runPasswd(os.Args[2], os.Args[3])
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "passwd" {
+		fmt.Fprintln(os.Stderr, "usage: kvmcloud-control passwd <username> <new-password>")
+		os.Exit(2)
 	}
 
 	rawDSN := os.Getenv("DATABASE_URL")

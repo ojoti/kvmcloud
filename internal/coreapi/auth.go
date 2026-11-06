@@ -1,0 +1,422 @@
+package coreapi
+
+// 控制台用户名密码登录体系（v0.6.0）。
+//
+// 会话模型（纯 Redis，零新表）：
+//   - 会话键 kvmcloud:session:v1:<sha256(token)> → JSON 快照
+//     {principal_id, tenant_id, username, role, scopes, epoch}，TTL 24h；
+//   - 滑动续期 / 删除 / 纪元读取全部经 Cache.Eval Lua（不改 Cache 接口）；
+//   - 纪元 kvmcloud:epoch:v1:<principal_id>：改密码 / 禁用即 INCR，
+//     会话内 epoch 落后即失效——改密自动踢全部旧会话，无索引、零 DB 查询；
+//   - 登录限速：同用户名 5 次失败锁 15 分钟（Lua INCR+EXPIRE 原子）。
+//
+// 密码：bcrypt cost 12；哈希永不回显、不进日志/审计。
+// 双轨兼容：authenticate 钩子先查会话，未命中回退静态令牌（break-glass）。
+//
+// RLS：登录路径查 principals（无 RLS）→ 绑定 app.principal_id 后查
+// tenant_memberships（006 的 auth_membership_lookup 策略）。
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/kvm-cloud/platform/internal/coredb"
+)
+
+const (
+	sessionTTL      = 24 * time.Hour
+	bcryptCost      = 12
+	loginFailMax    = 5
+	loginLockWindow = 15 * time.Minute
+)
+
+// 登录限速：INCR + 首次 EXPIRE（原子）。
+const luaLoginFail = `local c = redis.call('INCR', KEYS[1])
+if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+return c`
+
+// 会话滑动续期：键存在则重置 TTL。
+const luaSessionTouch = `if redis.call('EXISTS', KEYS[1]) == 1 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1]) return 1 end return nil`
+
+// 会话原子删除。
+const luaSessionDel = `redis.call('DEL', KEYS[1]) return 1`
+
+// sessionClaims 会话 JSON 快照（Redis 值）。
+type sessionClaims struct {
+	PrincipalID string   `json:"principal_id"`
+	TenantID    string   `json:"tenant_id"`
+	Username    string   `json:"username"`
+	Role        string   `json:"role"`
+	Scopes      []string `json:"scopes"`
+	Epoch       int64    `json:"epoch"`
+}
+
+func sessionKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "kvmcloud:session:v1:" + hex.EncodeToString(sum[:])
+}
+
+func epochKey(principalID string) string {
+	return "kvmcloud:epoch:v1:" + principalID
+}
+
+func loginFailKey(username string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(username)))
+	return "kvmcloud:login-fail:v1:" + hex.EncodeToString(sum[:])
+}
+
+// roleScopes membership 角色 → scope 全集（v1：owner 全量；其余最小只读集）。
+func roleScopes(role string) []string {
+	switch role {
+	case "owner":
+		return []string{"vms:write", "vms:read", "nodes:enroll", "nodes:read", "tenants:read",
+			"images:read", "images:write", "dashboard:read", "billing:write", "billing:read",
+			"audit:read", "volumes:write", "bandwidth:priority:high", "settings:read", "settings:write"}
+	case "operator":
+		return []string{"vms:write", "vms:read", "nodes:read", "tenants:read",
+			"images:read", "images:write", "dashboard:read", "billing:read",
+			"audit:read", "volumes:write"}
+	case "viewer":
+		return []string{"vms:read", "nodes:read", "tenants:read", "images:read",
+			"dashboard:read", "billing:read", "audit:read"}
+	case "billing":
+		return []string{"billing:read", "billing:write", "dashboard:read"}
+	}
+	return nil
+}
+
+// hashPassword bcrypt（cost 12）。
+func hashPassword(plain string) (string, error) {
+	b, err := bcrypt.GenerateFromPassword([]byte(plain), bcryptCost)
+	return string(b), err
+}
+
+// loginRequest 登录请求体。
+type loginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// Login POST /api/v1/auth/login（公开端点；限速 + fail-closed）。
+func (a *API) Login(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if c.GetHeader("Idempotency-Key") != "" {
+		fail(c, http.StatusBadRequest, "secret_replay_not_supported")
+		return
+	}
+	var req loginRequest
+	if !strictJSON(c, &req) {
+		return
+	}
+	req.Username = strings.ToLower(strings.TrimSpace(req.Username))
+	if req.Username == "" || req.Password == "" || len(req.Username) > 64 {
+		fail(c, http.StatusUnprocessableEntity, "invalid_credentials")
+		return
+	}
+	ctx := c.Request.Context()
+
+	// 限速：锁定期内直接 429（不查库，不暴露账号存在性差异）。
+	if n, err := a.Redis.Eval(ctx, luaLoginFail, []string{loginFailKey(req.Username)},
+		int(loginLockWindow.Seconds())); err == nil {
+		if count, ok := n.(int64); ok && count > loginFailMax {
+			fail(c, http.StatusTooManyRequests, "login_locked")
+			return
+		}
+	}
+
+	p, err := a.verifyPassword(ctx, req.Username, req.Password)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			// 计一次失败（用户不存在与密码错误同语义响应，防枚举）。
+			_, _ = a.Redis.Eval(ctx, luaLoginFail, []string{loginFailKey(req.Username)},
+				int(loginLockWindow.Seconds()))
+		}
+		fail(c, http.StatusUnauthorized, "invalid_credentials")
+		return
+	}
+
+	token, exp, err := a.issueSession(ctx, p)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, "session_unavailable")
+		return
+	}
+	// 成功登录清失败计数。
+	_, _ = a.Redis.Eval(ctx, luaSessionDel, []string{loginFailKey(req.Username)})
+	// 审计（append-only）：actor = 登录主体。
+	if err := a.auditNoTx(ctx, p, "logins", "principal", p.ID); err != nil {
+		// 审计失败不阻断登录（append-only 表不可用属部署级异常，已记日志层）。
+		_ = err
+	}
+	c.Header("X-Session-Expires", exp.Format(http.TimeFormat))
+	c.JSON(http.StatusOK, gin.H{"token": token, "expires_at": exp,
+		"principal": gin.H{"id": p.ID, "tenant_id": p.TenantID, "username": p.Username}})
+}
+
+// verifyPassword 用户名 + 密码校验（principals 无 RLS；membership 经 RLS 绑定查询）。
+func (a *API) verifyPassword(ctx context.Context, username, password string) (Principal, error) {
+	var (
+		id       uuid.UUID
+		hash     sql.NullString
+		disabled sql.NullTime
+	)
+	err := a.DB.QueryRowContext(ctx,
+		"SELECT id, password_hash, disabled_at FROM kvmcloud_core.principals WHERE username = $1",
+		username).Scan(&id, &hash, &disabled)
+	if err != nil {
+		return Principal{}, err // sql.ErrNoRows → 上层按失败计数
+	}
+	if disabled.Valid {
+		return Principal{}, errors.New("principal disabled")
+	}
+	if !hash.Valid || hash.String == "" {
+		return Principal{}, errors.New("no password set")
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash.String), []byte(password)) != nil {
+		return Principal{}, errors.New("password mismatch")
+	}
+	// 绑定 principal 身份后查成员关系（006 auth_membership_lookup 策略）。
+	tx, err := a.DB.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return Principal{}, err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx,
+		"SELECT set_config('app.principal_id', $1, true)", id.String()); err != nil {
+		return Principal{}, err
+	}
+	var tenantID, role string
+	err = tx.QueryRowContext(ctx,
+		"SELECT tenant_id::text, role FROM kvmcloud_core.tenant_memberships WHERE principal_id = $1 ORDER BY role LIMIT 1",
+		id.String()).Scan(&tenantID, &role)
+	if err != nil {
+		return Principal{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Principal{}, err
+	}
+	tid, err := uuid.Parse(tenantID)
+	if err != nil {
+		return Principal{}, err
+	}
+	scopes := map[string]bool{}
+	for _, s := range roleScopes(role) {
+		scopes[s] = true
+	}
+	return Principal{ID: id, TenantID: tid, Scopes: scopes, Username: username, Role: role}, nil
+}
+
+// issueSession 签发会话（SetNX + epoch 快照）。
+func (a *API) issueSession(ctx context.Context, p Principal) (token string, expires time.Time, err error) {
+	raw := make([]byte, 32)
+	if _, err = rand.Read(raw); err != nil {
+		return "", time.Time{}, err
+	}
+	token = hex.EncodeToString(raw)
+	epoch := a.currentEpoch(ctx, p.ID.String())
+	claims := sessionClaims{
+		PrincipalID: p.ID.String(), TenantID: p.TenantID.String(),
+		Username: p.Username, Role: p.Role,
+		Scopes: sortedScopes(p.Scopes), Epoch: epoch,
+	}
+	value, err := json.Marshal(claims)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	ok, err := a.Redis.SetNX(ctx, sessionKey(token), string(value), sessionTTL)
+	if err != nil || !ok {
+		return "", time.Time{}, errors.New("session write failed")
+	}
+	return token, a.Now().UTC().Add(sessionTTL), nil
+}
+
+// resolveSession 会话还原 + 纪元校验 + 滑动续期；失效返回 false。
+func (a *API) resolveSession(ctx context.Context, token string) (Principal, bool) {
+	return ResolveSession(ctx, a.Redis, token)
+}
+
+// ResolveSession 包级会话还原（authenticate 钩子在 API 实例创建前声明，
+// 故不依赖实例；纪元不匹配即失效并清理）。
+func ResolveSession(ctx context.Context, cache Cache, token string) (Principal, bool) {
+	raw, err := cache.Get(ctx, sessionKey(token))
+	if err != nil {
+		return Principal{}, false
+	}
+	var claims sessionClaims
+	if json.Unmarshal([]byte(raw), &claims) != nil {
+		return Principal{}, false
+	}
+	var want int64
+	if v, err := cache.Get(ctx, epochKey(claims.PrincipalID)); err == nil {
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			want = n
+		}
+	}
+	if want != claims.Epoch {
+		// 改密 / 禁用后旧会话一律失效（并清理）。
+		_, _ = cache.Eval(ctx, luaSessionDel, []string{sessionKey(token)})
+		return Principal{}, false
+	}
+	_, _ = cache.Eval(ctx, luaSessionTouch, []string{sessionKey(token)},
+		int(sessionTTL.Seconds()))
+	tid, err := uuid.Parse(claims.TenantID)
+	if err != nil {
+		return Principal{}, false
+	}
+	scopes := map[string]bool{}
+	for _, s := range claims.Scopes {
+		scopes[s] = true
+	}
+	pid, err := uuid.Parse(claims.PrincipalID)
+	if err != nil {
+		return Principal{}, false
+	}
+	return Principal{ID: pid, TenantID: tid, Username: claims.Username,
+		Role: claims.Role, Scopes: scopes}, true
+}
+
+// currentEpoch 读纪元（键缺失 = 0）。
+func (a *API) currentEpoch(ctx context.Context, principalID string) int64 {
+	if v, err := a.Redis.Get(ctx, epochKey(principalID)); err == nil {
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+// bumpEpochLua 纪元自增脚本（改密码 / 禁用调用）：旧会话全体失效。30 天未续即清。
+const bumpEpochLua = `local n = redis.call('INCR', KEYS[1]) redis.call('EXPIRE', KEYS[1], 2592000) return n`
+
+// Logout POST /api/v1/auth/logout（identity 内；幂等）。
+func (a *API) Logout(c *gin.Context) {
+	const prefix = "Bearer "
+	h := c.Request.Header.Get("Authorization")
+	if len(h) > len(prefix) {
+		_, _ = a.Redis.Eval(c.Request.Context(), luaSessionDel,
+			[]string{sessionKey(h[len(prefix):])})
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// Me GET /api/v1/auth/me — 当前主体信息（前端登录态校验）。
+func (a *API) Me(c *gin.Context) {
+	p, ok := principal(c, "", true)
+	if !ok {
+		return
+	}
+	scopes := sortedScopes(p.Scopes)
+	c.JSON(http.StatusOK, gin.H{"id": p.ID, "tenant_id": p.TenantID,
+		"username": p.Username, "role": p.Role, "scopes": scopes})
+}
+
+// sortedScopes map → 有序切片（响应稳定；n≤16 插入排序足够）。
+func sortedScopes(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k, v := range m {
+		if v {
+			out = append(out, k)
+		}
+	}
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j] < out[j-1]; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
+// auditNoTx 无事务审计（登录等非业务事务路径；append-only 单条 INSERT）。
+func (a *API) auditNoTx(ctx context.Context, p Principal, action, resourceType string, resourceID uuid.UUID) error {
+	_, err := a.DB.ExecContext(ctx,
+		"INSERT INTO kvmcloud_core.audit_logs (id, tenant_id, actor_id, request_id, action, resource_type, resource_id, outcome, safe_metadata) "+
+			"VALUES ($1, $2, $3, $4, $5, $6, $7, 'accepted', '{}'::jsonb)",
+		uuid.NewString(), p.TenantID.String(), p.ID.String(), uuid.NewString(),
+		action, resourceType, resourceID.String())
+	return err
+}
+
+// SetPassword 重置密码（CLI/管理路径）：写哈希 + bump epoch（旧会话全体失效）。
+// 调用方保证 username 已存在；包级函数供 cmd/control passwd 子命令复用。
+func SetPassword(ctx context.Context, db *sql.DB, cache Cache, username, plain string) error {
+	hash, err := hashPassword(plain)
+	if err != nil {
+		return err
+	}
+	res, err := db.ExecContext(ctx,
+		"UPDATE kvmcloud_core.principals SET password_hash = $1, password_updated_at = now() "+
+			"WHERE username = $2 AND disabled_at IS NULL", hash, username)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("no such enabled principal")
+	}
+	var id string
+	if err := db.QueryRowContext(ctx,
+		"SELECT id::text FROM kvmcloud_core.principals WHERE username = $1", username).Scan(&id); err != nil {
+		return err
+	}
+	_, _ = cache.Eval(ctx, bumpEpochLua, []string{epochKey(id)})
+	return nil
+}
+
+// BootstrapAdmin 惰性建号：env ADMIN_USERNAME/ADMIN_PASSWORD 配置且用户不存在
+// 时创建（owner membership）。幂等：已存在则跳过。
+func (a *API) BootstrapAdmin(ctx context.Context, username, password string) error {
+	if username == "" || password == "" {
+		return nil
+	}
+	username = strings.ToLower(strings.TrimSpace(username))
+	var exists bool
+	err := a.DB.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM kvmcloud_core.principals WHERE username = $1 AND password_hash IS NOT NULL)",
+		username).Scan(&exists)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	hash, err := hashPassword(password)
+	if err != nil {
+		return err
+	}
+	tx, err := a.DB.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx,
+		"SELECT set_config('app.tenant_id', $1, true), set_config('app.principal_id', '', true)",
+		coredb.PlatformTenantID); err != nil {
+		return err
+	}
+	pid := uuid.New()
+	if _, err = tx.ExecContext(ctx,
+		"INSERT INTO kvmcloud_core.principals (id, subject, username, password_hash, password_updated_at) "+
+			"VALUES ($1, $2, $3, $4, now()) ON CONFLICT (username) WHERE username IS NOT NULL DO NOTHING",
+		pid.String(), "user:"+username, username, hash); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx,
+		"INSERT INTO kvmcloud_core.tenant_memberships (tenant_id, principal_id, role) "+
+			"VALUES ($1, $2, 'owner') ON CONFLICT DO NOTHING",
+		coredb.PlatformTenantID, pid.String()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

@@ -27,7 +27,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql
+//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql 006_identity.sql
 var ddl embed.FS
 
 // 固定种子 UUID（部署内唯一；勿在运行期变更）。
@@ -84,6 +84,15 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if err := seed(ctx, db); err != nil {
 			return err
 		}
+		// 控制台登录体系（006）：principals 登录列/唯一索引/memberships
+		// 登录策略/授权，存量库幂等补建。
+		sqlText, err = ddl.ReadFile("006_identity.sql")
+		if err != nil {
+			return err
+		}
+		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
+			return fmt.Errorf("coredb identity: %w", err)
+		}
 		return nil
 	}
 	for _, step := range []struct{ name, file string }{
@@ -92,6 +101,7 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		{"images", "003_images.sql"},
 		{"worker_grants", "004_worker_grants.sql"},
 		{"console_settings", "005_console_settings.sql"},
+		{"identity", "006_identity.sql"},
 	} {
 		sqlText, err := ddl.ReadFile(step.file)
 		if err != nil {

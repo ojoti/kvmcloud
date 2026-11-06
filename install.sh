@@ -274,7 +274,7 @@ release_asset_url() { # $1=name $2=channel → 固定 https 主机 + 已校验�
     esac
 }
 
-verify_checksum() { # $1=tarball路径 $2=通道 → 0=校验通过或无清单
+verify_checksum() { # $1=tarball路径 $2=通道 → 0=校验通过（清单缺失时降级跳过）
     local tarball="$1"
     local sums="/tmp/kvmcloud-checksums-${VERSION}.txt"
     local fname
@@ -286,9 +286,15 @@ verify_checksum() { # $1=tarball路径 $2=通道 → 0=校验通过或无清单
         *)      url="https://gitee.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
     esac
     fetch "$url" "$sums" || { warn "checksums.txt 不可用，跳过校验（建议使用带清单的发行版）"; return 0; }
+    # 内容形态防御（Gitee 新附件传播延迟/错误页场景）：不像清单（无任何 hash 行）
+    # → 视为清单不可用，维持跳过；像清单但缺该文件条目 → fail-closed 拒装。
+    if ! grep -qE '^[0-9a-f]{64}[[:space:]]' "$sums"; then
+        warn "checksums.txt 内容异常（非清单），跳过校验"
+        return 0
+    fi
     local expected
     expected="$(grep -E "[[:space:]]${fname}\$" "$sums" | awk '{print $1}' | head -1)"
-    [[ -n "$expected" ]] || { warn "checksums.txt 无该文件条目，跳过校验"; return 0; }
+    [[ -n "$expected" ]] || die "checksums.txt 缺少 ${fname} 条目（发行包与清单不一致），拒绝安装"
     local actual
     actual="$(sha256sum "$tarball" | awk '{print $1}')"
     [[ "$actual" == "$expected" ]] || die "二进制 sha256 校验失败：${fname}"
@@ -334,9 +340,15 @@ pick_http_port() {
 
 write_control_env() {
     mkdir -p /etc/cloud /var/log/cloud
-    local console_token installer_sha
+    local console_token installer_sha admin_password
     # 控制台令牌：与 provision_database 的口令生成同源同形（0600 env 内）。
     console_token="$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 48)"
+    # 初始管理员密码（v0.6.0 登录体系）：主控启动时惰性建号 admin。
+    # 升级场景不覆盖已有密码（env 已存在时保留原值，见 pick_http_port 同模式）。
+    admin_password="$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 16)"
+    if [[ -f /etc/cloud/control.env ]] && grep -q '^ADMIN_PASSWORD=' /etc/cloud/control.env; then
+        admin_password="$(grep '^ADMIN_PASSWORD=' /etc/cloud/control.env | head -1 | cut -d= -f2-)"
+    fi
     # 安装器自校验和：两步式下载时 $0 即下载文件（与 verify_checksum 同源）。
     installer_sha="$(sha256sum "$0" | awk '{print $1}')"
     if [[ ! "$installer_sha" =~ ^[0-9a-f]{64}$ ]]; then installer_sha=""; fi
@@ -351,6 +363,10 @@ CONTROL_JOIN_TOKEN_SINGLE_USE=false
 # 入口路径自动生成并持久化在 /var/lib/kvmcloud/control-ui-path（cat 查看）。
 CONTROL_HTTP_ADDR=${http_addr}
 CONTROL_GRPC_ADDR=:9443
+# 控制台登录（v0.6.0）：初始管理员账号/密码，主控首次启动时自动建号；
+# 修改密码用：kvmcloud-control passwd <用户名> <新密码>（旧会话全体失效）。
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=${admin_password}
 # 内置 HTTPS（可选）：配好证书路径后取消注释，外部续期后热生效无需重启；
 # 也可以不做任何配置，稍后在控制台「系统设置」页上传证书（效果相同）。
 #CONTROL_TLS_CERT=/etc/cloud/tls/panel.example.com.fullchain.pem
@@ -361,7 +377,7 @@ DISK_FULL_PROTECT_THRESHOLD=0.95
 MONITOR_INTERVAL=10s
 NODE_STALE_AFTER=90s
 NODE_WATCHDOG_INTERVAL=30s
-# 控制台/新架构租户面（coreapi）：KVMCLOUD_CONSOLE_TOKEN 为控制台登录令牌
+# 控制台静态令牌（v0.6.0 起 fallback/break-glass 用，日常用账号密码登录）
 KVMCLOUD_CONSOLE_TOKEN=${console_token}
 KVMCLOUD_CORE_MIGRATE=true
 REDIS_URL=redis://127.0.0.1:6379
@@ -507,7 +523,8 @@ print_summary() {
     echo "${CYAN}──────────────────────────────────────────────────────────${NC}"
     case "$ROLE" in
         control)
-            echo "  控制台入口 : ${GREEN}${base_url}${NC}   （浏览器打开，首次粘贴令牌）"
+            echo "  控制台入口 : ${GREEN}${base_url}${NC}   （浏览器打开，账号密码登录）"
+            echo "  初始账号   : admin（密码见 /etc/cloud/control.env 的 ADMIN_PASSWORD）"
             [[ -n "$ui_path" ]] && echo "  入口找回   : cat /var/lib/kvmcloud/control-ui-path（隐身路径，/ 不再直接出面板）"
             echo "  健康检查   : curl http://127.0.0.1:${port}/healthz"
             echo "  gRPC 接入  : ${ip}:9443"
@@ -525,7 +542,8 @@ print_summary() {
             echo "      后 systemctl restart cloud-control（后续续期热生效无需再重启）"
             ;;
         all-in-one)
-            echo "  控制台入口 : ${GREEN}${base_url}${NC}   （浏览器打开，首次粘贴令牌）"
+            echo "  控制台入口 : ${GREEN}${base_url}${NC}   （浏览器打开，账号密码登录）"
+            echo "  初始账号   : admin（密码见 /etc/cloud/control.env 的 ADMIN_PASSWORD）"
             [[ -n "$ui_path" ]] && echo "  入口找回   : cat /var/lib/kvmcloud/control-ui-path（隐身路径，/ 不再直接出面板）"
             echo "  健康检查   : curl http://127.0.0.1:${port}/healthz"
             echo "  gRPC       : 127.0.0.1:9443（本机 Agent 已接入）"

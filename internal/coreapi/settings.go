@@ -20,7 +20,9 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
+	"github.com/kvm-cloud/platform/internal/coredb"
 	"github.com/kvm-cloud/platform/internal/tlsmgr"
 )
 
@@ -92,6 +94,8 @@ func (a *API) PutTLSSettings(c *gin.Context) {
 	}
 	// env 模式（ErrEnvMode）→ 409；校验失败（配对/域名）→ 422（错误文本只含
 	// 证书域名，不含密钥材料）。
+	p, _ := c.Get(principalKey)
+	principalValue, _ := p.(Principal)
 	st, err := a.tls.Upload(req.Domain, req.CertPEM, req.KeyPEM)
 	if err != nil {
 		if errors.Is(err, tlsmgr.ErrEnvMode) {
@@ -102,8 +106,9 @@ func (a *API) PutTLSSettings(c *gin.Context) {
 			gin.H{"cert_pem": err.Error()})
 		return
 	}
-	if err := a.settingPut(c.Request.Context(), settingsKeyTLS,
-		map[string]any{"domain": req.Domain}); err != nil {
+	// 设置落库 + 审计（改证书属敏感操作；单事务）。
+	if err := a.settingPutAudited(c.Request.Context(), principalValue, settingsKeyTLS,
+		map[string]any{"domain": req.Domain}, "settings.tls", req.Domain); err != nil {
 		databaseError(c, err)
 		return
 	}
@@ -142,4 +147,35 @@ func (a *API) settingPut(c context.Context, key string, value map[string]any) er
 		"INSERT INTO kvmcloud_core.console_settings (key, value) VALUES ($1, $2::jsonb) "+
 			"ON CONFLICT (key) DO UPDATE SET value = $2::jsonb, updated_at = now()", key, string(body))
 	return err
+}
+
+// settingPutAudited 设置落库 + 审计（单事务；敏感操作可追溯）。
+// console_settings 无 RLS（平台级），审计 tenant 绑定平台租户。
+func (a *API) settingPutAudited(c context.Context, p Principal, key string,
+	value map[string]any, action, resourceName string) error {
+	body, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	tx, err := a.DB.BeginTx(c, &sql.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rid := uuid.New()
+	if _, err = tx.ExecContext(c,
+		"INSERT INTO kvmcloud_core.console_settings (key, value) VALUES ($1, $2::jsonb) "+
+			"ON CONFLICT (key) DO UPDATE SET value = $2::jsonb, updated_at = now()", key, string(body)); err != nil {
+		return err
+	}
+	// 与 audit() 同形状（此处无 gin.Context，request_id 由调用链带 c.Set 注入后
+	// 不可达——直接生成；action/resource 白名单在调用方固定）。
+	if _, err = tx.ExecContext(c,
+		"INSERT INTO kvmcloud_core.audit_logs (id, tenant_id, actor_id, request_id, action, resource_type, resource_id, outcome, safe_metadata) "+
+			"VALUES ($1, $2, $3, $4, $5, 'setting', $6, 'accepted', '{}'::jsonb)",
+		uuid.NewString(), coredb.PlatformTenantID, p.ID.String(), rid.String(),
+		action, rid.String()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -37,6 +37,11 @@ a { color: var(--accent); text-decoration: none; }
   color: var(--text); background: var(--panel-2);
   border-left-color: var(--accent);
 }
+.sidebar-foot {
+  position: absolute; bottom: 12px; left: 0; right: 0;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 14px; border-top: 1px solid var(--border); padding-top: 10px;
+}
 .main { flex: 1; padding: 24px; max-width: 1200px; }
 h1 { font-size: 20px; margin: 0 0 16px; }
 

@@ -38,11 +38,14 @@ type Cache interface {
 // ErrCacheMiss 键不存在；errors.Is 判定。
 var ErrCacheMiss = errors.New("cache miss")
 
-// Principal 来自网关验签（OIDC / API Key SHA-256），禁止从请求体注入。
+// Principal 来自网关验签（OIDC / API Key SHA-256 / 用户名密码会话），
+// 禁止从请求体注入。
 type Principal struct {
 	ID       uuid.UUID
 	TenantID uuid.UUID
 	Scopes   map[string]bool
+	Username string // 登录用户名；静态令牌 fallback 主体为 "console"
+	Role     string // tenant_memberships.role（owner/operator/viewer/billing）；静态主体 = "console"
 }
 
 // API 租户面 HTTP 服务。DB 为 RLS 受限连接（kvmcloud_core_api），
@@ -118,7 +121,14 @@ func (a *API) Register(parent *gin.RouterGroup) {
 		agent.GET("/agent/commands/pending", a.agentCommandsPending)
 		agent.POST("/agent/commands/report", a.agentCommandsReport)
 	}
+	// 登录端点：公开（免 identity，内部自带限速与凭据校验）。
+	auth := parent.Group("")
+	{
+		auth.POST("/auth/login", a.Login)
+	}
 	v1 := parent.Group("", a.identity())
+	v1.POST("/auth/logout", a.Logout)
+	v1.GET("/auth/me", a.Me)
 	v1.GET("/tasks", a.ListTasks)
 	v1.GET("/tasks/:id", a.GetTask)
 	v1.POST("/vms", a.CreateVM)
