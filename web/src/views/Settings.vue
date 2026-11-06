@@ -79,12 +79,71 @@
       或改用 control.env 方式配置证书。
     </p>
   </div>
+
+  <!-- ==================== API 对接密钥 ==================== -->
+  <div class="card" style="max-width:760px; margin-top:16px;">
+    <div class="label" style="margin-bottom:10px;">API 对接密钥</div>
+    <p class="muted" style="font-size:13px;margin-top:0;">
+      供外部系统（计费/监控/CMDB 等）调用 API 的 256 位密钥。请求头使用
+      <span class="mono">Authorization: Bearer kc_...</span>。
+      密钥只显示一次，库里只存摘要。
+    </p>
+
+    <!-- 新签发的密钥（仅显示一次） -->
+    <div v-if="newKey" class="card" style="background:var(--panel-2);margin-bottom:12px;">
+      <div class="label" style="color:var(--warn);">⚠ 请立即复制保存，关闭后无法再次查看</div>
+      <pre class="code" style="margin:8px 0;word-break:break-all;">{{ newKey }}</pre>
+      <div class="form-row" style="margin:0;">
+        <button class="btn" @click="copyKey">一键复制</button>
+        <button class="btn ghost" @click="newKey = ''">我已保存</button>
+        <span class="muted" v-if="copied">已复制 ✓</span>
+      </div>
+    </div>
+
+    <div class="form-row" style="margin-top:0;">
+      <input v-model="keyName" placeholder="密钥名称，如 计费系统" style="width:200px" />
+      <input v-model.number="keyTtlDays" type="number" min="1" max="730" placeholder="有效天数"
+             style="width:110px" title="默认 365 天，最长 730 天" />
+      <button class="btn" :disabled="creatingKey || !keyName.trim()" @click="createKey">
+        {{ creatingKey ? '签发中…' : '签发密钥' }}
+      </button>
+      <button class="btn ghost" style="padding:3px 10px;" @click="loadKeys">刷新</button>
+    </div>
+    <p class="muted" style="font-size:12px;">
+      默认授予只读权限（虚拟机/云盘/镜像/节点/计费/审计查询）；管理类权限不对接密钥开放。
+    </p>
+
+    <table v-if="keys.length" style="margin-top:8px;">
+      <thead><tr>
+        <th>名称</th><th>权限</th><th>有效期</th><th>最近使用</th><th>状态</th><th>操作</th>
+      </tr></thead>
+      <tbody>
+        <tr v-for="k in keys" :key="k.id">
+          <td>{{ k.name || '—' }}</td>
+          <td class="mono" style="font-size:11px;">{{ (k.scopes || []).join(' ') }}</td>
+          <td class="mono" style="font-size:12px;">{{ fmtDate(k.expires_at) }}</td>
+          <td class="mono" style="font-size:12px;">{{ k.last_used_at ? fmtDate(k.last_used_at) : '从未' }}</td>
+          <td>
+            <span class="tag" :class="k.revoked_at ? 'bad' : (isExpired(k) ? 'warn' : 'ok')">
+              {{ k.revoked_at ? '已撤销' : (isExpired(k) ? '已过期' : '有效') }}
+            </span>
+          </td>
+          <td>
+            <button class="btn ghost" style="padding:2px 8px;font-size:12px;"
+                    :disabled="!!k.revoked_at" @click="revokeKey(k)">撤销</button>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <p v-else class="muted" style="font-size:13px;">还没有对接密钥。</p>
+    <p class="err" v-if="keyErr">{{ keyErr }}</p>
+  </div>
 </template>
 
 <script setup>
 import { ref, onMounted } from 'vue'
 import { api } from '../api.js'
-import { toastOk, toastErr, errText } from '../ui.js'
+import { toastOk, toastErr, errText, confirmDialog } from '../ui.js'
 
 const loading = ref(true)
 const tls = ref({})
@@ -96,6 +155,72 @@ const keyFile = ref('')
 const saving = ref(false)
 const err = ref('')
 const isHttps = window.location.protocol === 'https:'
+
+// ---- API 对接密钥 ----
+const keys = ref([])
+const keyName = ref('')
+const keyTtlDays = ref(365)
+const newKey = ref('')
+const creatingKey = ref(false)
+const keyErr = ref('')
+const copied = ref(false)
+
+const isExpired = k => k.expires_at && new Date(k.expires_at) < new Date()
+
+async function loadKeys() {
+  try {
+    const d = await api.list('/api/v1/api-keys')
+    keys.value = d && d.items ? d.items : (d || [])
+  } catch (e) {
+    keyErr.value = errText(e, '密钥列表加载失败')
+  }
+}
+
+async function createKey() {
+  creatingKey.value = true
+  keyErr.value = ''
+  copied.value = false
+  try {
+    const days = Math.min(Math.max(Number(keyTtlDays.value) || 365, 1), 730)
+    const res = await api.post('/api/v1/api-keys', {
+      name: keyName.value.trim(), ttl_hours: days * 24,
+    })
+    newKey.value = res.key
+    keyName.value = ''
+    await loadKeys()
+    toastOk('密钥已签发，请立即复制')
+  } catch (e) {
+    keyErr.value = errText(e, '签发失败')
+    toastErr(keyErr.value)
+  } finally {
+    creatingKey.value = false
+  }
+}
+
+async function copyKey() {
+  try {
+    await navigator.clipboard.writeText(newKey.value)
+    copied.value = true
+  } catch {
+    toastErr('复制失败，请手动选择文本复制')
+  }
+}
+
+async function revokeKey(k) {
+  const go = await confirmDialog({
+    title: '撤销对接密钥？',
+    body: `撤销后「${k.name || k.id}」立即失效，调用方会收到 401。此操作不可恢复。`,
+    danger: true, okText: '撤销',
+  })
+  if (!go) return
+  try {
+    await api.del(`/api/v1/api-keys/${k.id}`)
+    toastOk('密钥已撤销')
+    await loadKeys()
+  } catch (e) {
+    toastErr(errText(e, '撤销失败'))
+  }
+}
 
 const modeZh = m => ({ none: '未配置', env: 'control.env', upload: '网页上传' }[m] || m || '—')
 const fmtDate = s => (s ? new Date(s).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }) : '—')
@@ -148,5 +273,8 @@ async function save() {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  load()
+  loadKeys()
+})
 </script>

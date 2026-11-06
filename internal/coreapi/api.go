@@ -180,6 +180,10 @@ func (a *API) Register(parent *gin.RouterGroup) {
 	// 系统设置（模块 14）：控制台 TLS/域名。
 	v1.GET("/settings/tls", a.GetTLSSettings)
 	v1.PUT("/settings/tls", a.PutTLSSettings)
+	// API 对接密钥（模块 72，v0.7.0）：签发/列表/撤销（明文仅签发时返回）。
+	v1.GET("/api-keys", a.ListAPIKeys)
+	v1.POST("/api-keys", a.CreateAPIKey)
+	v1.DELETE("/api-keys/:id", a.RevokeAPIKey)
 }
 
 const (

@@ -391,23 +391,21 @@ func SetPassword(ctx context.Context, db *sql.DB, cache Cache, username, plain s
 	return nil
 }
 
-// BootstrapAdmin 惰性建号：env ADMIN_USERNAME/ADMIN_PASSWORD 配置且用户不存在
-// 时创建（owner membership）。幂等：已存在则跳过。
+// BootstrapAdmin 惰性建号 / 补密码（幂等）。
+//
+// 三种情形：
+//  1. 无该 username → 建 principals + owner membership；
+//  2. 有 username 但 password_hash 为空（老库升级：006 把 subject='console'
+//     改名 admin，但密码列仍为 NULL）→ 只补密码，不改 id/成员关系；
+//  3. 已有密码 → 完全不动（不覆盖用户自设密码）。
+//
+// 调用方负责决定初始密码来源（新装用 ADMIN_PASSWORD；老版本升级回退到
+// 静态访问令牌 KVMCLOUD_CONSOLE_TOKEN）。
 func (a *API) BootstrapAdmin(ctx context.Context, username, password string) error {
 	if username == "" || password == "" {
 		return nil
 	}
 	username = strings.ToLower(strings.TrimSpace(username))
-	var exists bool
-	err := a.DB.QueryRowContext(ctx,
-		"SELECT EXISTS (SELECT 1 FROM kvmcloud_core.principals WHERE username = $1 AND password_hash IS NOT NULL)",
-		username).Scan(&exists)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return nil
-	}
 	hash, err := hashPassword(password)
 	if err != nil {
 		return err
@@ -422,10 +420,41 @@ func (a *API) BootstrapAdmin(ctx context.Context, username, password string) err
 		coredb.PlatformTenantID); err != nil {
 		return err
 	}
+
+	// 情形 2/3：已存在该 username（含 006 改名后的老 admin）。
+	var existingID string
+	var hasPassword bool
+	err = tx.QueryRowContext(ctx,
+		"SELECT id::text, (password_hash IS NOT NULL AND password_hash <> '') "+
+			"FROM kvmcloud_core.principals WHERE username = $1 FOR UPDATE", username).
+		Scan(&existingID, &hasPassword)
+	switch {
+	case err == nil && hasPassword:
+		return nil // 已有密码：不覆盖
+	case err == nil:
+		// 只有用户名、没有密码（老库升级）：补密码；成员关系 006/seed 已就绪，
+		// 缺失时也一并补上 owner（幂等）。
+		if _, err = tx.ExecContext(ctx,
+			"UPDATE kvmcloud_core.principals SET password_hash = $1, password_updated_at = now() WHERE id = $2",
+			hash, existingID); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx,
+			"INSERT INTO kvmcloud_core.tenant_memberships (tenant_id, principal_id, role) "+
+				"VALUES ($1, $2, 'owner') ON CONFLICT DO NOTHING",
+			coredb.PlatformTenantID, existingID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	case !errors.Is(err, sql.ErrNoRows):
+		return err
+	}
+
+	// 情形 1：全新安装，建号 + owner 成员关系。
 	pid := uuid.New()
 	if _, err = tx.ExecContext(ctx,
 		"INSERT INTO kvmcloud_core.principals (id, subject, username, password_hash, password_updated_at) "+
-			"VALUES ($1, $2, $3, $4, now()) ON CONFLICT (username) WHERE username IS NOT NULL DO NOTHING",
+			"VALUES ($1, $2, $3, $4, now())",
 		pid.String(), "user:"+username, username, hash); err != nil {
 		return err
 	}

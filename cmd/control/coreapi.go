@@ -88,6 +88,14 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 			return coreapi.Principal{}, errors.New("missing bearer token")
 		}
 		tok := h[len(prefix):]
+		// ① 对接密钥（kc_ 前缀，256 bit）：外部系统 API 对接鉴权。
+		if coreapi.IsAPIKey(tok) {
+			if p, ok := coreapi.ResolveAPIKey(ctx, coreDB, tok); ok {
+				return p, nil
+			}
+			return coreapi.Principal{}, errors.New("invalid api key")
+		}
+		// ② 控制台会话令牌。
 		if p, ok := coreapi.ResolveSession(ctx, cache, tok); ok {
 			return p, nil
 		}
@@ -104,13 +112,25 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 		_ = rdb.Close()
 		return nil, err
 	}
-	// 初始管理员惰性建号：ADMIN_USERNAME（默认 admin）/ ADMIN_PASSWORD 已配置
-	// 且用户不存在时创建（安装器生成初始密码写入 control.env）。
-	if err := core.BootstrapAdmin(ctx, envOr("ADMIN_USERNAME", "admin"),
-		os.Getenv("ADMIN_PASSWORD")); err != nil {
+	// 初始管理员惰性建号 / 补密码（幂等，不覆盖已有密码）。
+	//
+	// 初始密码优先级：
+	//  1. ADMIN_PASSWORD（v0.6.0+ 安装器生成，写入 control.env）；
+	//  2. KVMCLOUD_CONSOLE_TOKEN（老版本升级兼容：v0.5.x 及更早只有静态访问
+	//     令牌——升级后直接用原令牌当初始密码登录，无需再翻 env 找新口令）；
+	//  3. 都没有 → 跳过（仍可用静态令牌 break-glass 登录，或 passwd 子命令设密）。
+	adminUser := envOr("ADMIN_USERNAME", "admin")
+	adminPassword := os.Getenv("ADMIN_PASSWORD")
+	if adminPassword == "" {
+		adminPassword = consoleToken
+		if consoleToken != "" {
+			log.Info("admin initial password falls back to KVMCLOUD_CONSOLE_TOKEN (legacy upgrade)")
+		}
+	}
+	if err := core.BootstrapAdmin(ctx, adminUser, adminPassword); err != nil {
 		log.Warn("admin bootstrap skipped", "err", err)
-	} else if os.Getenv("ADMIN_PASSWORD") != "" {
-		log.Info("admin bootstrap ensured", "username", envOr("ADMIN_USERNAME", "admin"))
+	} else if adminPassword != "" {
+		log.Info("admin bootstrap ensured", "username", adminUser)
 	}
 	// Agent 命令通道（004_worker_grants.sql）：领取/回报需要 outbox_events/tasks
 	// 的列级 UPDATE + worker 角色 RLS 策略。可选独立 DSN；缺省回退 coreDB
