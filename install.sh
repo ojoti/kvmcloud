@@ -33,7 +33,7 @@ die()   { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
 # ---------------- 默认值 ----------------
 ROLE="menu"
-VERSION="${KC_VERSION:-v0.9.1}"
+VERSION="${KC_VERSION:-v0.9.2}"
 KC_MIRROR="${KC_MIRROR:-auto}"           # auto | gitee | github | cdn
 SWAP_MIRRORS=true
 CONTROL_ADDR=""; JOIN_TOKEN=""; NODE_NAME="$(hostname 2>/dev/null || echo node)"; NO_DEPS=false
@@ -61,7 +61,7 @@ usage() {
   --token TOKEN         节点注册令牌（agent 必填；主控上 cat /etc/cloud/join-token）
   --node-name NAME      节点名（默认 $(hostname)）
   --mirror SRC          下载通道：gitee | github | cdn（默认 auto 探测；海外入口 install-overseas.sh 默认 cdn）
-  --version VER         发行版本（默认 v0.9.1）
+  --version VER         发行版本（默认 v0.9.2）
   --no-deps             路过系统依赖安装
   --no-mirror-swap      不替换国内镜像源
   --db-password PASS    自动建库口令（默认随机生成）
