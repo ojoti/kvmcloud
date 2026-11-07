@@ -94,11 +94,14 @@ func ResolveAPIKey(ctx context.Context, db *sql.DB, plain string) (Principal, bo
 	)
 	// 单条查询：api_keys（007 策略允许未绑定租户读有效行）→ 主体（无 RLS）
 	// → 成员关系（FORCE RLS，用子查询按 principal 精确取，避免绑定会话变量）。
+	// v0.9.6：子查询必须 COALESCE —— 本查询不绑 app.principal_id，RLS 下
+	// membership 子查询恒空 → NULL 扫进 string 直接报错 → 对接密钥自
+	// v0.7.0 起恒 401（审计 M-13，测试机探针实锤）。role 仅元数据，空可接受。
 	err := db.QueryRowContext(ctx,
 		"SELECT k.id::text, k.tenant_id::text, k.principal_id::text, k.scopes, "+
 			"COALESCE(p.username, ''), p.disabled_at, "+
-			"(SELECT tm.role FROM kvmcloud_core.tenant_memberships tm "+
-			" WHERE tm.tenant_id = k.tenant_id AND tm.principal_id = k.principal_id LIMIT 1) "+
+			"COALESCE((SELECT tm.role FROM kvmcloud_core.tenant_memberships tm "+
+			" WHERE tm.tenant_id = k.tenant_id AND tm.principal_id = k.principal_id LIMIT 1), '') "+
 			"FROM kvmcloud_core.api_keys k "+
 			"LEFT JOIN kvmcloud_core.principals p ON p.id = k.principal_id "+
 			"WHERE k.key_sha256 = $1 AND k.revoked_at IS NULL AND k.expires_at > now()",
