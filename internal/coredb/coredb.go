@@ -23,6 +23,8 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -54,6 +56,15 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 	}
 	if exists {
 		if err := ensureImageDescriptionColumn(ctx, db); err != nil {
+			return err
+		}
+		// image_sources.base_url 的 CHECK 约束在 v0.9.4 之前是错的：
+		// '^https://[A-Za-z0-9.:\[\]-]+(/$|/$[A-Za-z0-9/_.-]*$)' 里的 $ 是行尾
+		// 锚点而非斜杠，导致任何带路径的 URL（/ubuntu-releases/）都不合法
+		// —— 新装时 003 的预置源 INSERT 直接 23514 失败，整条迁移链中断，
+		// 后续 006（登录列）不执行 → 控制台登录 503 auth_backend_unavailable。
+		// 存量库的约束同样要修，否则运维手动登记镜像源会一直被拒。
+		if err := ensureImageSourceURLConstraint(ctx, db); err != nil {
 			return err
 		}
 		// 存量库升级路径：003_images.sql 的三张镜像表/列/授权/RLS（老库建库时
@@ -116,7 +127,9 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("coredb node_network: %w", err)
 		}
 		// 默认网络网段对齐 virbr0（009）：仅空账本时迁移旧网段。
-		sqlText, err = ddl.ReadFile("009_network_align.sql 010_platform_read.sql")
+		// 注意：ReadFile 一次只能读一个文件——曾误把 "009 010" 写成单个参数，
+		// 导致存量库升级每次都报 "file does not exist" 并跳过 010 策略。
+		sqlText, err = ddl.ReadFile("009_network_align.sql")
 		if err != nil {
 			return err
 		}
@@ -131,6 +144,10 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
 			return fmt.Errorf("coredb platform_read: %w", err)
 		}
+		// 登录成员关系查询策略：把实际连接角色补进去（v0.9.4）。
+		if err := ensureMembershipLookupPolicy(ctx, db); err != nil {
+			return err
+		}
 		return nil
 	}
 	for _, step := range []struct{ name, file string }{
@@ -142,7 +159,8 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		{"identity", "006_identity.sql"},
 		{"api_keys", "007_api_keys.sql"},
 		{"node_network", "008_node_network.sql"},
-		{"network_align", "009_network_align.sql 010_platform_read.sql"},
+		{"network_align", "009_network_align.sql"},
+		{"platform_read", "010_platform_read.sql"},
 	} {
 		sqlText, err := ddl.ReadFile(step.file)
 		if err != nil {
@@ -155,12 +173,93 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 	if err := seed(ctx, db); err != nil {
 		return err
 	}
+	// 登录成员关系查询策略：把实际连接角色（安装器用 kvmcloud 直连）补进去，
+	// 否则登录时 SELECT tenant_memberships 被 RLS 过滤成 0 行 → 503。
+	if err := ensureMembershipLookupPolicy(ctx, db); err != nil {
+		return err
+	}
 	// 新装库的预置源由 003 写入；这里补上补种标记，保证用户后续清空镜像源后
 	// 升级路径不会再次重灌（见 ensurePresetImageSources）。
 	_, err = db.ExecContext(ctx,
 		"INSERT INTO kvmcloud_core.console_settings (key, value) VALUES ($1, '{}'::jsonb) "+
 			"ON CONFLICT (key) DO NOTHING", presetSeedMarkerKey)
 	return err
+}
+
+// ensureMembershipLookupPolicy 把"实际连接角色"补进登录成员关系查询策略。
+//
+// 背景（v0.9.4）：006_identity.sql 的 auth_membership_lookup 只授予
+// kvmcloud_core_api。但安装器生成的 DATABASE_URL 用的是迁移属主 kvmcloud，
+// 运行时查询走不到该策略，只剩 tenant_isolation（要求 app.tenant_id 与行
+// 匹配），而登录事务只 set_config('app.principal_id')，于是 SELECT 返回 0 行
+// → ErrNoRows → 登录恒为 503 auth_backend_unavailable。
+//
+// 这里按 current_user 动态补角色（不硬编码角色名，兼容自定义部署），
+// 策略语义不变：只放行"principal_id = app.principal_id"的行。
+func ensureMembershipLookupPolicy(ctx context.Context, db *sql.DB) error {
+	var exists bool
+	if err := db.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM pg_policy WHERE polname = 'auth_membership_lookup' "+
+			"AND polrelid = 'kvmcloud_core.tenant_memberships'::regclass)").Scan(&exists); err != nil {
+		return fmt.Errorf("coredb membership policy probe: %w", err)
+	}
+	if !exists {
+		return nil // 006 尚未建策略（极早期库），由 006 负责
+	}
+	var cur string
+	if err := db.QueryRowContext(ctx, "SELECT current_user").Scan(&cur); err != nil {
+		return fmt.Errorf("coredb current_user: %w", err)
+	}
+	// current_user 已由数据库返回（非用户输入）；仍按标识符白名单校验后拼接。
+	if !identOK.MatchString(cur) {
+		return fmt.Errorf("coredb membership policy: unusual current_user %q", cur)
+	}
+	// 幂等：重复 ALTER 同一角色集不会报错。
+	stmt := "ALTER POLICY auth_membership_lookup ON kvmcloud_core.tenant_memberships " +
+		"TO kvmcloud_core_api, " + pgQuoteIdent(cur)
+	if _, err := db.ExecContext(ctx, stmt); err != nil {
+		return fmt.Errorf("coredb membership policy alter: %w", err)
+	}
+	return nil
+}
+
+// identOK 允许的 SQL 标识符形态（角色名）。
+var identOK = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
+
+// pgQuoteIdent 双引号转义（标识符已过 identOK）。
+func pgQuoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+
+// ensureImageSourceURLConstraint 存量库升级路径：修正 image_sources.base_url
+// 的 CHECK 约束（见 003_images.sql 中的说明）。
+//
+// 历史缺陷：'^https://[A-Za-z0-9.:\[\]-]+(/$|/$[A-Za-z0-9/_.-]*$)' 的第二分支
+// 里 $ 是行尾锚点而非斜杠字面量，实际语义退化成"斜杠后必须立即结束"，
+// 于是 /ubuntu-releases/ 这类正常路径全部非法（8 个预置源中 7 个违规）。
+//
+// 幂等：先删后加；约束不存在时 DROP 不报错。
+func ensureImageSourceURLConstraint(ctx context.Context, db *sql.DB) error {
+	const name = "image_sources_base_url_check"
+	const expr = `'^https://[A-Za-z0-9.:\[\]-]+(/[A-Za-z0-9/_-]*[A-Za-z0-9_-])?/?$'`
+	// 表可能尚未创建（极早期库）：跳过，由 003 新装路径负责。
+	var exists bool
+	if err := db.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM information_schema.tables "+
+			"WHERE table_schema='kvmcloud_core' AND table_name='image_sources')").Scan(&exists); err != nil {
+		return fmt.Errorf("coredb image source constraint probe: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx,
+		"ALTER TABLE kvmcloud_core.image_sources DROP CONSTRAINT IF EXISTS "+name); err != nil {
+		return fmt.Errorf("coredb image source constraint drop: %w", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		"ALTER TABLE kvmcloud_core.image_sources ADD CONSTRAINT "+name+
+			" CHECK (base_url ~ "+expr+")"); err != nil {
+		return fmt.Errorf("coredb image source constraint add: %w", err)
+	}
+	return nil
 }
 
 // ensureImageDescriptionColumn 存量库升级路径：image_sources.description 列

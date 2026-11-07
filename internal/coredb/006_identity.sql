@@ -29,6 +29,8 @@ UPDATE kvmcloud_core.principals SET username = 'admin'
     WHERE subject = 'console' AND (username IS NULL OR username = '');
 
 -- 登录查询通道：绑定 app.principal_id 后仅可见自己的成员关系行。
+-- 角色名单由 ensureMembershipLookupPolicy() 在迁移后按实际连接角色补全
+-- （安装器用迁移属主 kvmcloud 直连，而策略原先只列 kvmcloud_core_api）。
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_policy

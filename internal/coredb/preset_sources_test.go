@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"io"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -152,7 +153,52 @@ func TestEnsurePresetImageSourcesMarked(t *testing.T) {
 	}
 }
 
-// TestPresetSQLListsAllSources 预置源清单自检：8 条、含免责声明、均 https。
+// imageSourceURLPattern 是 image_sources.base_url 的 CHECK 约束正则
+// （与 003_images.sql、ensureImageSourceURLConstraint 保持同源）。
+// 提出来单测，避免再出现"约束写错 → 预置源 INSERT 失败 → 整条迁移链中断"。
+const imageSourceURLPattern = `^https://[A-Za-z0-9.:\[\]-]+(/[A-Za-z0-9/_-]*[A-Za-z0-9_-])?/?$`
+
+// TestImageSourceURLConstraintAcceptsPresetSources 全部预置源 URL 必须通过约束。
+//
+// 回归背景（v0.9.4）：原正则 '^https://[A-Za-z0-9.:\[\]-]+(/$|/$[A-Za-z0-9/_.-]*$)'
+// 里的 $ 是行尾锚点而非斜杠，语义退化为"斜杠后必须立即结束"，导致 8 个预置源
+// 中 7 个违反 CHECK；新装时 003 的 INSERT 直接 23514 失败，迁移链在 images
+// 步骤中断，006（登录列）不执行 → 控制台登录 503 auth_backend_unavailable。
+func TestImageSourceURLConstraintAcceptsPresetSources(t *testing.T) {
+	re := regexp.MustCompile(imageSourceURLPattern)
+	for _, u := range []string{
+		"https://mirrors.aliyun.com/ubuntu-releases/",
+		"https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases/",
+		"https://releases.ubuntu.com/",
+		"https://www.microsoft.com/en-us/evalcenter/",
+		"https://mirrors.ustc.edu.cn/ubuntu-releases/",
+		"https://mirrors.huaweicloud.com/ubuntu-releases/",
+		"https://mirrors.cloud.tencent.com/ubuntu-releases/",
+		"https://mirrors.nju.edu.cn/ubuntu-releases/",
+	} {
+		if !re.MatchString(u) {
+			t.Errorf("preset source URL rejected by CHECK constraint: %s", u)
+		}
+	}
+}
+
+// TestImageSourceURLConstraintRejectsBadInputs 约束仍须拒绝非 https 与点段穿越。
+func TestImageSourceURLConstraintRejectsBadInputs(t *testing.T) {
+	re := regexp.MustCompile(imageSourceURLPattern)
+	for _, u := range []string{
+		"http://insecure.example.com/x/",  // 非 https
+		"https://evil.com/../etc",         // 点段穿越
+		"https://evil.com/a..b/",          // 变体点段
+		"https://a.com/x y/",              // 空格
+		"ftp://files.example.com/pub/",    // 非 http(s)
+		"https://example.com/ok/\nhttps:", // 换行注入
+	} {
+		if re.MatchString(u) {
+			t.Errorf("CHECK constraint must reject: %q", u)
+		}
+	}
+}
+
 func TestPresetSQLListsAllSources(t *testing.T) {
 	if n := strings.Count(presetImageSourcesSQL, "::uuid, '"); n != 8 {
 		t.Fatalf("want 8 preset sources, got %d", n)

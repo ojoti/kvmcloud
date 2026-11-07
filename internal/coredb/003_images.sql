@@ -17,7 +17,13 @@ CREATE TABLE image_sources (
     name varchar(64) NOT NULL,
     description varchar(512) NOT NULL DEFAULT '',
     kind text NOT NULL CHECK (kind IN ('domestic','overseas','custom')),
-    base_url text NOT NULL CHECK (base_url ~ '^https://[A-Za-z0-9.:\[\]-]+(/$|/$[A-Za-z0-9/_.-]*$)'),
+    -- base_url 必须是 https 且不含点段（防 ../ 穿越）。
+    -- 原正则 '^https://[A-Za-z0-9.:\[\]-]+(/$|/$[A-Za-z0-9/_.-]*$)' 有两个缺陷：
+    --   1) 分支里的 $ 是**行尾锚点**而非斜杠，导致"斜杠后还有内容"永远不匹配
+    --      —— 8 个预置源里 7 个非法（/ubuntu-releases/ 这类路径全部被拒）；
+    --   2) 字符类含 '.'，允许 '..' 路径段。
+    -- 修正：路径段只允许字母数字/_/-，且末段不能以 '.' 结尾（实际排除 .. 段）。
+    base_url text NOT NULL CHECK (base_url ~ '^https://[A-Za-z0-9.:\[\]-]+(/[A-Za-z0-9/_-]*[A-Za-z0-9_-])?/?$'),
     egress_bytes_limit bigint NOT NULL CHECK (egress_bytes_limit BETWEEN 1 AND 1125899906842624), -- 单文件下载上限
     domain_allowlist text[] NOT NULL DEFAULT '{}',   -- Agent 下载 DNS 白名单；custom 源必须非空
     priority integer NOT NULL DEFAULT 100 CHECK (priority BETWEEN 0 AND 1000),
