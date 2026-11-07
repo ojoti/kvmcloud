@@ -524,6 +524,36 @@ paths:
                     type: array
                     items: { $ref: '#/components/schemas/SecurityGroupRule' }
         default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Network]
+      operationId: createSecurityGroup
+      summary: 创建安全组
+      x-scope: vms:write
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' }
+                description: { type: string, maxLength: 512 }
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { $ref: '#/components/schemas/UUID' }
+                  name: { type: string }
+                  version: { type: integer }
+        '409': { description: 同名安全组已存在（resource_conflict） }
+        default: { $ref: '#/components/responses/Error' }
   # ============================================================ Storage
   /volumes:
     get:
@@ -1011,6 +1041,710 @@ paths:
                         outcome: { type: string, enum: [accepted, denied, failed, completed] }
                         metadata: { type: object, description: safe_metadata（脱敏） }
                         created_at: { type: string, format: date-time }
+        default: { $ref: '#/components/responses/Error' }
+
+  # ==========================================================================
+  # v0.9.x 新增：财务/业务对接 + 平台基础数据 + 节点网络 + 密钥 + 认证
+  # 鉴权：Authorization: Bearer <对接密钥 kc_... | 会话令牌>
+  # scope 见各端点 x-scope；platform:read 表示可跨租户只读。
+  # 列表分页：keyset 游标 cursor=<rfc3339nano>|<uuid>，返回 next_cursor/has_more。
+  # ==========================================================================
+
+  /billing/ledger:
+    get:
+      tags: [Billing]
+      operationId: listBillingLedger
+      summary: 账单流水（append-only）
+      x-scope: billing:read
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: 默认近 30 天 }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: kind, in: query, schema: { type: string, enum: [purchase, overage, refund, topup] } }
+        - { name: order_id, in: query, schema: { $ref: '#/components/schemas/UUID' } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        tenant_id: { $ref: '#/components/schemas/UUID' }
+                        currency: { type: string, example: CNY }
+                        order_id: { $ref: '#/components/schemas/UUID' }
+                        report_id: { $ref: '#/components/schemas/UUID' }
+                        amount_minor: { type: integer, description: 分值；充值为正、消费为负 }
+                        kind: { type: string, enum: [purchase, overage, refund, topup] }
+                        created_at: { type: string, format: date-time }
+                  next_cursor: { type: string, description: 空串表示无更多 }
+                  has_more: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
+
+  /billing/orders:
+    get:
+      tags: [Billing]
+      operationId: listBillingOrders
+      summary: 流量包订单
+      x-scope: billing:read
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: state, in: query, schema: { type: string, enum: [paid, refunded] } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        tenant_id: { $ref: '#/components/schemas/UUID' }
+                        product_id: { $ref: '#/components/schemas/UUID' }
+                        quantity: { type: integer }
+                        amount_minor: { type: integer }
+                        currency: { type: string }
+                        state: { type: string, enum: [paid, refunded] }
+                        created_at: { type: string, format: date-time }
+                  next_cursor: { type: string }
+                  has_more: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
+
+  /billing/wallets:
+    get:
+      tags: [Billing]
+      operationId: listBillingWallets
+      summary: 钱包余额（含乐观锁 version）
+      x-scope: billing:read
+      parameters:
+        - { name: currency, in: query, schema: { type: string, minLength: 3, maxLength: 3 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        tenant_id: { $ref: '#/components/schemas/UUID' }
+                        currency: { type: string }
+                        balance_minor: { type: string, description: 字符串防精度丢失 }
+                        version: { type: integer }
+        default: { $ref: '#/components/responses/Error' }
+
+  /billing/wallets/{currency}/topups:
+    post:
+      tags: [Billing]
+      operationId: topupWallet
+      summary: 钱包充值（幂等必填；余额+账本+审计单事务）
+      x-scope: billing:write
+      parameters:
+        - { name: currency, in: path, required: true, schema: { type: string, minLength: 3, maxLength: 3 } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 16, maxLength: 128 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_minor]
+              properties:
+                amount_minor: { type: integer, minimum: 1, description: 充值金额（分） }
+                external_ref: { type: string, maxLength: 128, description: 外部支付流水号（对账关联） }
+                note: { type: string, maxLength: 512 }
+      responses:
+        '201':
+          description: 已入账
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ledger_id: { $ref: '#/components/schemas/UUID' }
+                  currency: { type: string }
+                  amount_minor: { type: integer }
+                  balance_after: { type: integer }
+        '404': { description: 钱包不存在（需部署期初始化币种） }
+        default: { $ref: '#/components/responses/Error' }
+
+  /billing/usage-reports:
+    get:
+      tags: [Billing]
+      operationId: listUsageReports
+      summary: 出向流量用量明细（Agent 上报的原始增量）
+      x-scope: billing:read
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: vm_id, in: query, schema: { $ref: '#/components/schemas/UUID' } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        tenant_id: { $ref: '#/components/schemas/UUID' }
+                        vm_id: { $ref: '#/components/schemas/UUID' }
+                        node_id: { $ref: '#/components/schemas/UUID' }
+                        egress_delta_bytes: { type: string }
+                        period_start: { type: string, format: date-time }
+                        period_end: { type: string, format: date-time }
+                        billed_at: { type: string, format: date-time, nullable: true }
+                        received_at: { type: string, format: date-time }
+                  next_cursor: { type: string }
+                  has_more: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
+
+  /billing/usage-summary:
+    get:
+      tags: [Billing]
+      operationId: getUsageSummary
+      summary: 用量汇总（按 VM 或租户分组，对账口径）
+      x-scope: billing:read
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: group_by, in: query, schema: { type: string, enum: [vm, tenant], default: vm } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key: { type: string, description: VM ID 或租户 ID }
+                        egress_bytes: { type: string }
+                        reports: { type: integer }
+                  group_by: { type: string }
+        default: { $ref: '#/components/responses/Error' }
+
+  /billing/traffic-debits:
+    get:
+      tags: [Billing]
+      operationId: listTrafficDebits
+      summary: 用量抵扣明细（包抵扣 / 超额）
+      x-scope: billing:read
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: kind, in: query, schema: { type: string, enum: [package, overage] } }
+        - { name: package_id, in: query, schema: { $ref: '#/components/schemas/UUID' } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        tenant_id: { $ref: '#/components/schemas/UUID' }
+                        report_id: { $ref: '#/components/schemas/UUID' }
+                        package_id: { $ref: '#/components/schemas/UUID', nullable: true }
+                        bytes: { type: string }
+                        kind: { type: string, enum: [package, overage] }
+                        created_at: { type: string, format: date-time }
+                  next_cursor: { type: string }
+                  has_more: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
+
+  /tenants:
+    get:
+      tags: [Platform]
+      operationId: listTenants
+      summary: 租户清单（platform:read 可看全部，否则只看自己）
+      x-scope: tenants:read
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [active, suspended] } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        name: { type: string }
+                        state: { type: string, enum: [active, suspended] }
+                        created_at: { type: string, format: date-time }
+                  next_cursor: { type: string }
+                  has_more: { type: boolean }
+                  platform_scope: { type: boolean, description: true 表示本密钥可跨租户 }
+        default: { $ref: '#/components/responses/Error' }
+
+  /networks:
+    get:
+      tags: [Platform]
+      operationId: listNetworks
+      summary: 可用网络（创建 VM 需要 network_id）
+      x-scope: vms:read
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        name: { type: string }
+                        ipv4_cidr: { type: string, nullable: true }
+                        ipv6_cidr: { type: string, nullable: true }
+                        state: { type: string }
+                        cluster_id: { $ref: '#/components/schemas/UUID' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /nodes/{id}/network:
+    get:
+      tags: [Network]
+      operationId: getNodeNetwork
+      summary: 节点网络配置（NAT/桥接 + 公网 IP + WAN 网卡）
+      x-scope: nodes:read
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  node_id: { $ref: '#/components/schemas/UUID' }
+                  hostname: { type: string }
+                  mode: { type: string, enum: [nat, bridge] }
+                  public_ip: { type: string }
+                  wan_iface: { type: string }
+                  public_ips:
+                    type: array
+                    items: { type: object }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      tags: [Network]
+      operationId: putNodeNetwork
+      summary: 保存节点网络配置并自动登记公网 IP
+      x-scope: settings:write
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode]
+              properties:
+                mode: { type: string, enum: [nat, bridge] }
+                public_ip: { type: string, description: 公网 IPv4（NAT 模式必填） }
+                wan_iface: { type: string, description: 主机承载公网地址的网卡（NAT 必需） }
+                description: { type: string, maxLength: 512 }
+      responses:
+        '200': { description: 已保存并登记 }
+        '422': { description: 参数校验失败（公网地址/网卡名非法） }
+        default: { $ref: '#/components/responses/Error' }
+
+  /public-ips:
+    get:
+      tags: [Network]
+      operationId: listPublicIPs
+      summary: 已登记公网 IP（端口转发下拉源）
+      x-scope: vms:read
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [active, disabled] } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        address: { type: string }
+                        state: { type: string }
+                        description: { type: string }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Network]
+      operationId: createPublicIP
+      summary: 显式登记公网 IPv4
+      x-scope: settings:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address, gateway_node_id]
+              properties:
+                address: { type: string }
+                gateway_node_id: { $ref: '#/components/schemas/UUID' }
+                description: { type: string, maxLength: 512 }
+      responses:
+        '201': { description: 已登记 }
+        default: { $ref: '#/components/responses/Error' }
+
+  /public-ips/{id}:
+    delete:
+      tags: [Network]
+      operationId: disablePublicIP
+      summary: 停用公网 IP（软删除，保留端口转发外键）
+      x-scope: settings:write
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '200': { description: 已停用 }
+        default: { $ref: '#/components/responses/Error' }
+
+  /api-keys:
+    get:
+      tags: [Auth]
+      operationId: listAPIKeys
+      summary: 对接密钥列表（永不含明文）
+      x-scope: settings:read
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        name: { type: string }
+                        scopes: { type: array, items: { type: string } }
+                        expires_at: { type: string, format: date-time }
+                        revoked_at: { type: string, format: date-time, nullable: true }
+                        created_at: { type: string, format: date-time }
+                        last_used_at: { type: string, format: date-time, nullable: true }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Auth]
+      operationId: createAPIKey
+      summary: 签发 256 位对接密钥（明文仅本次返回）
+      x-scope: settings:write
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 64 }
+                scopes:
+                  type: array
+                  items:
+                    type: string
+                    enum: [vms:read, vms:write, images:read, images:write,
+                           volumes:read, volumes:write, nodes:read, tenants:read,
+                           dashboard:read, billing:read, billing:write, audit:read,
+                           platform:read]
+                  description: 默认只读集合；管理类 scope（settings/nodes:enroll）不可签发
+                ttl_hours: { type: integer, maximum: 17520, description: 默认 8760（365 天），上限 730 天 }
+      responses:
+        '201':
+          description: 已签发
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { $ref: '#/components/schemas/UUID' }
+                  name: { type: string }
+                  key: { type: string, description: 明文密钥，仅此一次（Bearer 使用） }
+                  scopes: { type: array, items: { type: string } }
+                  expires_at: { type: string, format: date-time }
+        default: { $ref: '#/components/responses/Error' }
+
+  /api-keys/{id}:
+    delete:
+      tags: [Auth]
+      operationId: revokeAPIKey
+      summary: 撤销对接密钥（保留审计）
+      x-scope: settings:write
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '200': { description: 已撤销 }
+        default: { $ref: '#/components/responses/Error' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: 用户名密码登录（返回会话令牌，Bearer 使用）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, maxLength: 64 }
+                password: { type: string }
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string, description: 会话令牌（24h + 滑动续期） }
+                  expires_at: { type: string, format: date-time }
+                  principal: { type: object }
+        '429': { description: 失败次数过多，账号临时锁定（5 次 / 15 分钟） }
+        default: { $ref: '#/components/responses/Error' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: 退出登录（删除会话，幂等）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+        default: { $ref: '#/components/responses/Error' }
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: me
+      summary: 当前登录主体（用户名/租户/角色/权限）
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { $ref: '#/components/schemas/UUID' }
+                  tenant_id: { $ref: '#/components/schemas/UUID' }
+                  username: { type: string }
+                  role: { type: string }
+                  scopes: { type: array, items: { type: string } }
+        default: { $ref: '#/components/responses/Error' }
+
+  /settings/tls:
+    get:
+      tags: [Settings]
+      operationId: getTLSSettings
+      summary: 控制台 TLS 状态
+      x-scope: settings:read
+      responses:
+        '200': { description: OK }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      tags: [Settings]
+      operationId: putTLSSettings
+      summary: 上传证书并热生效（env 配置时 409）
+      x-scope: settings:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cert_pem, key_pem]
+              properties:
+                domain: { type: string }
+                cert_pem: { type: string }
+                key_pem: { type: string }
+      responses:
+        '200': { description: 已热加载 }
+        '409': { description: 证书由 control.env 配置（tls_env_mode） }
+        '422': { description: 证书与私钥不配对或域名不匹配 }
+        default: { $ref: '#/components/responses/Error' }
+
+  /node-overviews:
+    get:
+      tags: [Observability]
+      operationId: getNodeOverviews
+      summary: 节点概览（水位 + 虚拟机台数；仪表盘地图数据源）
+      x-scope: dashboard:read
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { $ref: '#/components/schemas/UUID' }
+                        hostname: { type: string }
+                        state: { type: string }
+                        vm_count: { type: integer }
+                        utilization:
+                          type: object
+                          properties:
+                            cpu: { type: number }
+                            memory: { type: number }
+                            disk: { type: number }
+                            bandwidth: { type: number }
+        default: { $ref: '#/components/responses/Error' }
+
+  /control-plane/status:
+    get:
+      tags: [Observability]
+      operationId: getControlPlaneStatus
+      summary: 主控自监控（进程 CPU/RSS、Go 堆、连接池、磁盘）
+      x-scope: dashboard:read
+      responses:
+        '200': { description: OK }
+        default: { $ref: '#/components/responses/Error' }
+
+  /snapshots/{id}:
+    delete:
+      tags: [Storage]
+      operationId: deleteSnapshot
+      summary: 删除卷快照（状态置 deleting，Agent 执行后置 deleted）
+      x-scope: volumes:write
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string } }
+      responses:
+        '202': { description: 任务已受理 }
+        default: { $ref: '#/components/responses/Error' }
+
+  /vms/{id}/port-forwardings/{fid}:
+    delete:
+      tags: [Network]
+      operationId: deletePortForwarding
+      summary: 删除端口转发规则（状态置 deleting，Agent 收敛 nft）
+      x-scope: vms:write
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+        - { name: fid, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string } }
+      responses:
+        '202': { description: 任务已受理 }
+        default: { $ref: '#/components/responses/Error' }
+
+  /agent/usage:
+    post:
+      tags: [Agent]
+      operationId: agentUsageReport
+      summary: Agent 出向用量上报（内网信任域，hostname 归属校验）
+      description: |
+        每条按 (vm_id, attachment_epoch, sequence) 唯一去重；服务端在同一事务
+        内入账并把增量按 FIFO 抵扣流量包，不足部分记 overage。
+      parameters:
+        - { name: hostname, in: query, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [entries]
+              properties:
+                entries:
+                  type: array
+                  maxItems: 200
+                  items:
+                    type: object
+                    required: [vm_id, attachment_epoch, sequence, egress_delta_bytes, period_start, period_end]
+                    properties:
+                      vm_id: { $ref: '#/components/schemas/UUID' }
+                      attachment_epoch: { $ref: '#/components/schemas/UUID' }
+                      sequence: { type: integer, minimum: 1 }
+                      egress_delta_bytes: { type: integer, minimum: 0 }
+                      period_start: { type: string, format: date-time }
+                      period_end: { type: string, format: date-time }
+      responses:
+        '200':
+          description: 逐条处理结果（accepted / duplicate / rejected）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        vm_id: { type: string }
+                        sequence: { type: integer }
+                        status: { type: string, enum: [accepted, duplicate, rejected, error] }
+                        reason: { type: string }
         default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:

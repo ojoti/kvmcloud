@@ -165,6 +165,16 @@ func main() {
 	cc := &commandClient{http: &http.Client{Timeout: 150 * time.Second}, baseURL: controlHTTP, hostname: nodeName}
 	go runCommandLoop(ctx, log, cc, prov, provInterval)
 
+	// 用量采集上报（v0.9.1）：周期读取各 VM 出向累计字节 → 控制面入账并
+	// FIFO 抵扣流量包。此前 usage_reports 无写入方，账单里没有用量条目。
+	if os.Getenv("USAGE_REPORT_DISABLED") != "true" {
+		reporter := newUsageReporter(controlHTTP, nodeName, prov)
+		go reporter.run(ctx, log)
+		log.Info("usage reporter enabled", "interval", usageInterval().String())
+	} else {
+		log.Info("usage reporter disabled (USAGE_REPORT_DISABLED=true)")
+	}
+
 	// --- 本体自动更新：定时检测新版本，auto 模式后台自更新（失败自动回滚） ---
 	selfUpdate, err := updater.FromEnv("agent", version, "cloud-agent.service", log)
 	if err != nil {

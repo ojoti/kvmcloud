@@ -207,6 +207,15 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 				payload = snapshot
 			}
 		}
+		// v0.9.1：为其余 kind 补齐 Agent 执行所需的派生字段（MAC / 目标地址 /
+		// 卷路径 / 镜像下载信息）。缺字段时 Agent 会确定性失败并回报，
+		// 这里只在能解析出来时补，解析失败保持原 payload。
+		if enrichment, eerr := a.enrichCommandPayload(ctx, tx, kind, ev.tenantID.String(),
+			vmUUID, payload); eerr != nil {
+			return nil, eerr
+		} else if enrichment != nil {
+			payload = enrichment
+		}
 
 		// 任务推进 running（仅 pending；终态不覆盖，回报侧幂等收敛）。
 		if _, err = exec(ctx, tx, query.Update("kvmcloud_core.tasks").
@@ -472,7 +481,117 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 			}
 		}
 	}
+	// —— v0.9.1：其余任务类型的成功/失败收敛 ——
+	// 没有这里，Agent 执行成功后业务数据仍停在中间态（resizing 永不结束、
+	// 快照永远 creating、镜像永远 pending、回收站永不置 deleted）。
+	if vmID != "" || kind == "volume.snapshot" {
+		if err = a.convergeKindStates(ctx, tx, taskTenant, kind, vmID, ok); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// convergeKindStates 统一收敛各任务类型对业务表的状态影响（幂等）。
+func (a *API) convergeKindStates(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID,
+	kind, vmID string, ok bool) error {
+	switch kind {
+	case "vm.resize":
+		if !ok {
+			return nil // 失败回退在上方处理
+		}
+		// 成功：结束 resizing，规格已在受理事务里写入，只需追平版本。
+		_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+			Set("state", "running").
+			Set("observed_version", sq.Expr("desired_version")).
+			Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
+			Where(sq.Eq{"state": "resizing"}))
+		return err
+
+	case "vm.migrate":
+		if !ok {
+			return nil
+		}
+		_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+			Set("state", "running").
+			Set("observed_version", sq.Expr("desired_version")).
+			Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
+			Where(sq.Eq{"state": "migrating"}))
+		return err
+
+	case "vm.recycle":
+		// 回收成功：VM 置 deleted（回收站），磁盘保留；失败置 error 提示。
+		newState := "deleted"
+		if !ok {
+			newState = "error"
+		}
+		_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+			Set("state", newState).Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
+			Where(sq.Eq{"state": "recycling"}))
+		return err
+
+	case "vm.restore":
+		if !ok {
+			// 恢复失败：留在回收站（recycled 语义由 deleted 表达）。
+			_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+				Set("state", "deleted").Set("updated_at", sq.Expr("now()")).
+				Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
+				Where(sq.Eq{"state": "restoring"}))
+			return err
+		}
+		_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+			Set("state", "running").
+			Set("deleted_at", nil).Set("purge_after", nil).
+			Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
+			Where(sq.Eq{"state": "restoring"}))
+		return err
+
+	case "volume.snapshot":
+		// 快照：成功 creating→available / deleting→deleted；失败→error。
+		var state, target string
+		switch ok {
+		case true:
+			// 两类动作：创建（creating→available）、删除（deleting→deleted）。
+			// 用一条 UPDATE 同时覆盖：按当前状态决定目标态。
+			if _, err := exec(ctx, tx, query.Update("kvmcloud_core.volume_snapshots").
+				Set("state", "available").
+				Set("retained_bytes", sq.Expr("COALESCE(retained_bytes, 0)")).
+				Where(sq.Eq{"tenant_id": tenantID.String()}).
+				Where(sq.Eq{"state": "creating"})); err != nil {
+				return err
+			}
+			_, err := exec(ctx, tx, query.Update("kvmcloud_core.volume_snapshots").
+				Set("state", "deleted").
+				Where(sq.Eq{"tenant_id": tenantID.String()}).
+				Where(sq.Eq{"state": "deleting"}))
+			return err
+		default:
+			_ = state
+			_ = target
+			_, err := exec(ctx, tx, query.Update("kvmcloud_core.volume_snapshots").
+				Set("state", "error").
+				Where(sq.Eq{"tenant_id": tenantID.String()}).
+				Where("state IN ('creating','deleting')"))
+			return err
+		}
+
+	case "image.pull":
+		// 镜像拉取：成功 pending→available；失败→failed。
+		newState := "available"
+		if !ok {
+			newState = "failed"
+		}
+		_, err := exec(ctx, tx, query.Update("kvmcloud_core.local_images").
+			Set("pull_state", newState).Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"tenant_id": tenantID.String()}).
+			Where(sq.Eq{"pull_state": "pending"}))
+		return err
+	}
+	return nil
 }
 
 // convergeCreateState 建机结果收敛。
@@ -538,6 +657,142 @@ func (a *API) convergeCreateState(ctx context.Context, tx *sql.Tx, tenantID uuid
 	_, err = exec(ctx, tx, query.Delete("kvmcloud_core.resource_reservations").
 		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String(), "purpose": "create"}))
 	return err
+}
+
+// enrichCommandPayload 为各任务类型补齐 Agent 执行所需的派生字段。
+//
+// 为什么要富化：控制面创建任务时只写声明式标识（可审计、无秘密），而 Agent
+// 需要的是"可执行参数"——网卡 MAC（定位 tap）、迁移目标 libvirt URI、
+// 卷的本地路径、镜像下载地址与白名单。这些只能在领取时从库中派生。
+//
+// 返回 nil 表示无需富化或解析不到（Agent 侧会确定性失败）。
+func (a *API) enrichCommandPayload(ctx context.Context, tx *sql.Tx, kind, tenantID string,
+	vmID uuid.UUID, payload []byte) ([]byte, error) {
+	switch kind {
+	case "vm.bandwidth", "vm.security":
+		// 需要主 NIC 的 MAC（Agent 用它定位 tap 设备）。
+		if vmID == uuid.Nil {
+			return nil, nil
+		}
+		var mac sql.NullString
+		err := row(ctx, tx, query.Select("mac::text").From("kvmcloud_core.vm_nics").
+			Where(sq.Eq{"vm_id": vmID.String(), "tenant_id": tenantID}).
+			OrderBy("primary_nic DESC").Limit(1), &mac)
+		if errors.Is(err, sql.ErrNoRows) || !mac.Valid {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return mergePayloadField(payload, "mac", mac.String)
+
+	case "vm.migrate":
+		// 目标节点 → libvirt 连接 URI。需要目标节点的管理地址；core.nodes 目前
+		// 只有 hostname，故用 hostname 作为主机名（qemu+ssh 由 Agent 侧免密通道承载）。
+		var body struct {
+			TargetNodeID string `json:"target_node_id"`
+		}
+		if json.Unmarshal(payload, &body) != nil || body.TargetNodeID == "" {
+			return nil, nil
+		}
+		var hostname string
+		err := row(ctx, tx, query.Select("hostname").From("kvmcloud_core.nodes").
+			Where(sq.Eq{"id": body.TargetNodeID}), &hostname)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if hostname == "" {
+			return nil, nil
+		}
+		return mergePayloadField(payload, "target_uri", "qemu+ssh://"+hostname+"/system")
+
+	case "volume.snapshot":
+		// 卷路径（本地 qcow2）与快照名（用 snapshot UUID，避免重名冲突）。
+		var body struct {
+			VolumeID   string `json:"volume_id"`
+			SnapshotID string `json:"snapshot_id"`
+			Action     string `json:"action"`
+		}
+		if json.Unmarshal(payload, &body) != nil || body.VolumeID == "" {
+			return nil, nil
+		}
+		var backend, backendRef, tenant string
+		err := row(ctx, tx, query.Select("backend", "COALESCE(backend_ref, '')", "tenant_id::text").
+			From("kvmcloud_core.volumes").
+			Where(sq.Eq{"id": body.VolumeID, "tenant_id": tenantID}),
+			&backend, &backendRef, &tenant)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		out, err := mergePayloadField(payload, "backend", backend)
+		if err != nil {
+			return nil, err
+		}
+		// backend_ref 对 qcow2 是卷文件绝对路径（控制面创建时写入）；
+		// 为空时 Agent 会明确报"卷文件不存在"，属可诊断失败。
+		if out, err = mergePayloadField(out, "volume_ref", backendRef); err != nil {
+			return nil, err
+		}
+		if body.SnapshotID != "" {
+			out, err = mergePayloadField(out, "snapshot_name", body.SnapshotID)
+		}
+		return out, err
+
+	case "image.pull":
+		// 本地镜像拉取：从 remote_images + image_sources 解析下载地址与白名单。
+		var body struct {
+			LocalImageID string `json:"local_image_id"`
+		}
+		if json.Unmarshal(payload, &body) != nil || body.LocalImageID == "" {
+			return nil, nil
+		}
+		var url, sha, format sql.NullString
+		var sizeLimit sql.NullInt64
+		var domains []byte
+		var name sql.NullString
+		err := row(ctx, tx, query.Select(
+			"r.download_url", "r.sha256", "r.format", "s.egress_bytes_limit",
+			"s.domain_allowlist", "li.name").
+			From("kvmcloud_core.local_images li").
+			Join("kvmcloud_core.remote_images r ON r.id = li.remote_image_id").
+			Join("kvmcloud_core.image_sources s ON s.id = li.source_id").
+			Where(sq.Eq{"li.id": body.LocalImageID}),
+			&url, &sha, &format, &sizeLimit, &domains, &name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		out := payload
+		if out, err = mergePayloadField(out, "url", url.String); err != nil {
+			return nil, err
+		}
+		if out, err = mergePayloadField(out, "sha256", sha.String); err != nil {
+			return nil, err
+		}
+		if out, err = mergePayloadField(out, "format", format.String); err != nil {
+			return nil, err
+		}
+		if out, err = mergePayloadField(out, "size_limit", sizeLimit.Int64); err != nil {
+			return nil, err
+		}
+		if out, err = mergePayloadField(out, "name", name.String); err != nil {
+			return nil, err
+		}
+		var allow []string
+		if len(domains) > 0 {
+			_ = json.Unmarshal(domains, &allow)
+		}
+		return mergePayloadField(out, "allow_domains", allow)
+	}
+	return nil, nil
 }
 
 // convergeNATStates 收敛某节点公网 IP 下的端口映射状态。

@@ -158,6 +158,94 @@ type createPayload struct {
 	} `json:"spec"`
 }
 
+// —— v0.9.1：补齐任务类型的 payload（与控制面 outbox 载荷字段一一对应）——
+
+type resetPasswordPayload struct {
+	EventID  string `json:"event_id"`
+	TaskID   string `json:"task_id"`
+	VMID     string `json:"vm_id"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+type resizePayload struct {
+	EventID     string `json:"event_id"`
+	TaskID      string `json:"task_id"`
+	VMID        string `json:"vm_id"`
+	VCPUs       int64  `json:"vcpus"`
+	MemoryMiB   int64  `json:"memory_mib"`
+	RootDiskGiB int64  `json:"root_disk_gib"`
+}
+
+type migratePayload struct {
+	EventID   string `json:"event_id"`
+	TaskID    string `json:"task_id"`
+	VMID      string `json:"vm_id"`
+	TargetURI string `json:"target_uri"`
+}
+
+// recyclePayload 回收与恢复共用（仅需 VM 标识）。
+type recyclePayload struct {
+	EventID string `json:"event_id"`
+	TaskID  string `json:"task_id"`
+	VMID    string `json:"vm_id"`
+}
+
+type bandwidthPayload struct {
+	EventID  string `json:"event_id"`
+	TaskID   string `json:"task_id"`
+	VMID     string `json:"vm_id"`
+	NICID    string `json:"nic_id"`
+	MAC      string `json:"mac"`
+	MinKbps  int64  `json:"min_kbps"`
+	MaxKbps  int64  `json:"max_kbps"`
+	Priority int    `json:"priority"`
+}
+
+type sgRule struct {
+	GroupID    string `json:"group_id"`
+	Direction  string `json:"direction"`
+	EtherType  int    `json:"ethertype"`
+	Protocol   string `json:"protocol"`
+	RemoteCIDR string `json:"remote_cidr"`
+	PortFrom   *int   `json:"port_from,omitempty"`
+	PortTo     *int   `json:"port_to,omitempty"`
+	ICMPType   *int   `json:"icmp_type,omitempty"`
+	ICMPCode   *int   `json:"icmp_code,omitempty"`
+}
+
+type securityPayload struct {
+	EventID string   `json:"event_id"`
+	TaskID  string   `json:"task_id"`
+	VMID    string   `json:"vm_id"`
+	NICID   string   `json:"nic_id"`
+	MAC     string   `json:"mac"`
+	Rules   []sgRule `json:"rules"`
+}
+
+type snapshotPayload struct {
+	EventID      string `json:"event_id"`
+	TaskID       string `json:"task_id"`
+	VolumeID     string `json:"volume_id"`
+	SnapshotID   string `json:"snapshot_id"`
+	VolumeRef    string `json:"volume_ref"`    // 本地路径或 rbd 引用（控制面解析后下发）
+	SnapshotName string `json:"snapshot_name"` // 后端快照名（snapshot UUID）
+	Backend      string `json:"backend"`       // qcow2 | rbd
+	Action       string `json:"action"`        // 空 = 创建；delete = 删除
+}
+
+type imagePullPayload struct {
+	EventID      string   `json:"event_id"`
+	TaskID       string   `json:"task_id"`
+	LocalImageID string   `json:"local_image_id"`
+	Name         string   `json:"name"`
+	URL          string   `json:"url"`
+	SHA256       string   `json:"sha256"`
+	Format       string   `json:"format"`
+	SizeLimit    int64    `json:"size_limit"`
+	AllowDomains []string `json:"allow_domains"`
+}
+
 // handleCommand 分发执行单条命令并回报（成败都回报，含 unsupported_kind）。
 func (cc *commandClient) handleCommand(ctx context.Context, log *slog.Logger,
 	prov *agentlib.Provisioner, cmd agentCommand) {
@@ -289,8 +377,208 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		log.Info("nat applied", "task_id", cmd.TaskID, "wan_iface", p.WANIFace,
 			"public_ip", p.PublicIP, "mappings", len(mappings), "deleting", len(p.Deleting))
 		return true, "", ""
+
+	// —— v0.9.1：补齐此前 Control Plane 已下发、Agent 未实现的全部任务类型 ——
+
+	case "vm.reset_password":
+		var p resetPasswordPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "reset_password_payload_invalid", ""
+		}
+		vmID := p.VMID
+		if vmID == "" {
+			vmID = cmd.VMID
+		}
+		if vmID == "" {
+			return false, "reset_password_vm_missing", ""
+		}
+		agentMu.Lock()
+		err := prov.ResetPassword(vmID, p.Username, p.Password)
+		agentMu.Unlock()
+		if err != nil {
+			log.Warn("reset password failed", "vm_id", vmID, "task_id", cmd.TaskID, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("password reset applied via guest agent", "vm_id", vmID, "task_id", cmd.TaskID)
+		return true, "", ""
+
+	case "vm.resize":
+		var p resizePayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "resize_payload_invalid", ""
+		}
+		vmID := p.VMID
+		if vmID == "" {
+			vmID = cmd.VMID
+		}
+		agentMu.Lock()
+		err := prov.Resize(vmID, p.VCPUs, p.MemoryMiB, p.RootDiskGiB)
+		agentMu.Unlock()
+		if err != nil {
+			log.Warn("resize failed", "vm_id", vmID, "task_id", cmd.TaskID, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("vm resized", "vm_id", vmID, "vcpus", p.VCPUs,
+			"mem_mib", p.MemoryMiB, "disk_gib", p.RootDiskGiB, "task_id", cmd.TaskID)
+		return true, "", ""
+
+	case "vm.migrate":
+		var p migratePayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "migrate_payload_invalid", ""
+		}
+		vmID := p.VMID
+		if vmID == "" {
+			vmID = cmd.VMID
+		}
+		if p.TargetURI == "" {
+			return false, "migrate_target_missing", ""
+		}
+		agentMu.Lock()
+		err := prov.Migrate(vmID, p.TargetURI)
+		agentMu.Unlock()
+		if err != nil {
+			log.Warn("migrate failed", "vm_id", vmID, "target", p.TargetURI, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("vm migrated", "vm_id", vmID, "target", p.TargetURI, "task_id", cmd.TaskID)
+		return true, "", ""
+
+	case "vm.recycle":
+		var p recyclePayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "recycle_payload_invalid", ""
+		}
+		vmID := p.VMID
+		if vmID == "" {
+			vmID = cmd.VMID
+		}
+		agentMu.Lock()
+		err := prov.Recycle(vmID)
+		agentMu.Unlock()
+		if err != nil {
+			log.Warn("recycle failed", "vm_id", vmID, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("vm recycled (undefined, disks kept)", "vm_id", vmID, "task_id", cmd.TaskID)
+		return true, "", "stopped"
+
+	case "vm.restore":
+		var p recyclePayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "restore_payload_invalid", ""
+		}
+		vmID := p.VMID
+		if vmID == "" {
+			vmID = cmd.VMID
+		}
+		agentMu.Lock()
+		err := prov.Restore(vmID)
+		agentMu.Unlock()
+		if err != nil {
+			log.Warn("restore failed", "vm_id", vmID, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("vm restored", "vm_id", vmID, "task_id", cmd.TaskID)
+		return true, "", "running"
+
+	case "vm.bandwidth":
+		var p bandwidthPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "bandwidth_payload_invalid", ""
+		}
+		vmID := p.VMID
+		if vmID == "" {
+			vmID = cmd.VMID
+		}
+		if p.MAC == "" {
+			return false, "bandwidth_mac_missing", ""
+		}
+		agentMu.Lock()
+		err := prov.SetBandwidth(vmID, p.MAC, p.MinKbps, p.MaxKbps)
+		agentMu.Unlock()
+		if err != nil {
+			log.Warn("bandwidth apply failed", "vm_id", vmID, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("bandwidth applied", "vm_id", vmID, "min_kbps", p.MinKbps,
+			"max_kbps", p.MaxKbps, "task_id", cmd.TaskID)
+		return true, "", ""
+
+	case "vm.security":
+		var p securityPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "security_payload_invalid", ""
+		}
+		vmID := p.VMID
+		if vmID == "" {
+			vmID = cmd.VMID
+		}
+		if p.MAC == "" {
+			return false, "security_mac_missing", ""
+		}
+		rules := make([]agentlib.SecGroupRule, 0, len(p.Rules))
+		for _, r := range p.Rules {
+			rules = append(rules, agentlib.SecGroupRule{
+				GroupID: r.GroupID, Direction: r.Direction, EtherType: r.EtherType,
+				Protocol: r.Protocol, RemoteCIDR: r.RemoteCIDR,
+				PortFrom: r.PortFrom, PortTo: r.PortTo,
+				ICMPType: r.ICMPType, ICMPCode: r.ICMPCode,
+			})
+		}
+		agentMu.Lock()
+		err := prov.SetSecurityGroups(vmID, p.MAC, rules)
+		agentMu.Unlock()
+		if err != nil {
+			log.Warn("security groups apply failed", "vm_id", vmID, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("security groups applied", "vm_id", vmID, "rules", len(rules), "task_id", cmd.TaskID)
+		return true, "", ""
+
+	case "volume.snapshot":
+		var p snapshotPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "snapshot_payload_invalid", ""
+		}
+		var err error
+		if p.Action == "delete" {
+			err = agentlib.RemoveVolumeSnapshot(p.Backend, p.VolumeRef, p.SnapshotName)
+		} else {
+			err = agentlib.VolumeSnapshot(p.Backend, p.VolumeRef, p.SnapshotName)
+		}
+		if err != nil {
+			log.Warn("volume snapshot failed", "volume_ref", p.VolumeRef,
+				"action", p.Action, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("volume snapshot done", "volume_ref", p.VolumeRef,
+			"snapshot", p.SnapshotName, "action", p.Action, "task_id", cmd.TaskID)
+		return true, "", ""
+
+	case "image.pull":
+		var p imagePullPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "image_pull_payload_invalid", ""
+		}
+		pipe := &agentlib.ImagePipeline{
+			R:       agentlib.ExecRunner{},
+			DataDir: filepath.Join(prov.DataDir, "images"),
+		}
+		path, err := pipe.Prepare(agentlib.ImagePullSpec{
+			LocalImageID: p.LocalImageID, Name: p.Name, Format: p.Format,
+			DownloadURL: p.URL, SHA256: p.SHA256, SizeLimit: p.SizeLimit,
+			AllowDomains: p.AllowDomains,
+		})
+		if err != nil {
+			log.Warn("image pull failed", "name", p.Name, "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("image pulled", "name", p.Name, "path", path, "task_id", cmd.TaskID)
+		return true, "", path
+
 	default:
-		// 未支持的 kind（如 reset_password）：确定性失败，避免任务永久悬挂。
+		// 仍未支持的 kind：确定性失败，避免任务永久悬挂。
 		log.Warn("unsupported command kind", "kind", cmd.Kind, "task_id", cmd.TaskID)
 		return false, "unsupported_kind", ""
 	}

@@ -29,8 +29,10 @@ func TestCommandLoop_UnsupportedKindFailsDeterministically(t *testing.T) {
 				"event_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
 				"task_id":  "tttttttt-tttt-4ttt-8ttt-tttttttttttt",
 				"vm_id":    "vvvvvvvv-vvvv-4vvv-8vvv-vvvvvvvvvvvv",
-				"kind":     "vm.reset_password",
-				"payload":  json.RawMessage(`{"event_id":"e","task_id":"t","vm_id":"v","username":"root","password":"x"}`),
+				// v0.9.1：vm.reset_password 已实现；这里用仍未支持的类型
+				// （跨集群存储复制属独立工程）验证"未知 kind 确定性失败"。
+				"kind":     "volume.replicate",
+				"payload":  json.RawMessage(`{"event_id":"e","task_id":"t","volume_id":"v"}`),
 			}}})
 		case "/api/v1/agent/commands/report":
 			_ = json.NewDecoder(r.Body).Decode(&reportBody)
@@ -52,7 +54,7 @@ func TestCommandLoop_UnsupportedKindFailsDeterministically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(commands) != 1 || commands[0].Kind != "vm.reset_password" {
+	if len(commands) != 1 || commands[0].Kind != "volume.replicate" {
 		t.Fatalf("unexpected commands: %+v", commands)
 	}
 	cc.handleCommand(ctx, log, prov, commands[0])

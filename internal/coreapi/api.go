@@ -126,6 +126,12 @@ func (a *API) Register(parent *gin.RouterGroup) {
 	{
 		auth.POST("/auth/login", a.Login)
 	}
+	// Agent 内部通道（内网信任域）：命令领取/回报 + 用量上报（v0.9.1）。
+	// 用量上报与命令通道同一信任层级（hostname 归属校验）。
+	agentAuth := parent.Group("")
+	{
+		agentAuth.POST("/agent/usage", a.AgentUsageReport)
+	}
 	v1 := parent.Group("", a.identity())
 	v1.POST("/auth/logout", a.Logout)
 	v1.GET("/auth/me", a.Me)
@@ -196,6 +202,7 @@ func (a *API) Register(parent *gin.RouterGroup) {
 	v1.GET("/billing/wallets", a.ListBillingWallets)
 	v1.GET("/billing/usage-reports", a.ListUsageReports)
 	v1.GET("/billing/traffic-debits", a.ListTrafficDebits)
+	v1.GET("/billing/usage-summary", a.GetUsageSummary)
 	v1.POST("/billing/wallets/:currency/topups", a.TopupWallet)
 	v1.GET("/tenants", a.ListTenants)
 	v1.GET("/networks", a.ListNetworks)

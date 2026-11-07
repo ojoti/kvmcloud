@@ -77,11 +77,26 @@ func combined(c *exec.Cmd) (string, error) {
 type FakeRunner struct {
 	Calls []string
 	Out   string
+	// Responses 按 "命令 + 参数" 精确匹配的预设输出（v0.9.1：支持多命令场景）。
+	// 未命中时回退 Out。ErrByCmd 可为指定命令返回错误。
+	Responses map[string]string
+	ErrByCmd  map[string]error
 }
 
 // Run 记录并返回预设输出。
 func (f *FakeRunner) Run(name string, args ...string) (string, error) {
-	f.Calls = append(f.Calls, name+" "+strings.Join(args, " "))
+	line := name + " " + strings.Join(args, " ")
+	f.Calls = append(f.Calls, line)
+	if f.ErrByCmd != nil {
+		if err, ok := f.ErrByCmd[line]; ok {
+			return f.Responses[line], err
+		}
+	}
+	if f.Responses != nil {
+		if out, ok := f.Responses[line]; ok {
+			return out, nil
+		}
+	}
 	return f.Out, nil
 }
 
