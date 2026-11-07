@@ -25,7 +25,8 @@ import (
 
 // nodeCredentials enroll 签发的节点凭据（落盘 0600）。
 type nodeCredentials struct {
-	CoreNodeID string `json:"core_node_id"`
+	// CoreNodeID kvmcloud_core.nodes 的 ID（服务端 enroll 响应字段 node_id）。
+	CoreNodeID string `json:"node_id"`
 	Secret     string `json:"secret"`
 }
 
