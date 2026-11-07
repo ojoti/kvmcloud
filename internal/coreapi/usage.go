@@ -33,13 +33,19 @@ import (
 // maxUsageBatch 单次上报的最大条目数（Agent 每次心跳携带增量）。
 const maxUsageBatch = 200
 
+// maxUsageDelta 单条增量的合理性上限（防伪造计量，M-05）：
+// 1 TiB ≈ 10Gbps 满跑 14 分钟。Agent 默认 5 分钟上报，
+// 正常增量远低于此；超出视为异常数据拒绝入账（攻击者伪造巨额增量
+// 可直接扣光租户流量包/制造天价 overage）。
+const maxUsageDelta = 1 << 40
+
 type usageEntry struct {
-	VMID          string `json:"vm_id"`
-	Epoch         string `json:"attachment_epoch"`
-	Sequence      int64  `json:"sequence"`
-	EgressDelta   int64  `json:"egress_delta_bytes"`
-	PeriodStart   string `json:"period_start"` // RFC3339
-	PeriodEnd     string `json:"period_end"`
+	VMID        string `json:"vm_id"`
+	Epoch       string `json:"attachment_epoch"`
+	Sequence    int64  `json:"sequence"`
+	EgressDelta int64  `json:"egress_delta_bytes"`
+	PeriodStart string `json:"period_start"` // RFC3339
+	PeriodEnd   string `json:"period_end"`
 }
 
 // AgentUsageReport POST /api/v1/agent/usage?hostname=
@@ -98,6 +104,9 @@ func (a *API) recordUsage(ctx context.Context, nodeID uuid.UUID, e usageEntry) (
 	}
 	if e.Sequence <= 0 || e.EgressDelta < 0 {
 		return "rejected", "invalid_sequence_or_delta"
+	}
+	if e.EgressDelta > maxUsageDelta {
+		return "rejected", "delta_unreasonable"
 	}
 	start, err1 := time.Parse(time.RFC3339, e.PeriodStart)
 	end, err2 := time.Parse(time.RFC3339, e.PeriodEnd)

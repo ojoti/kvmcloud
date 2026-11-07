@@ -13,10 +13,10 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
-	cloudv1 "github.com/kvm-cloud/platform/internal/pb/cloudv1"
 	"github.com/kvm-cloud/platform/internal/auth"
 	"github.com/kvm-cloud/platform/internal/model"
 	"github.com/kvm-cloud/platform/internal/monitor"
+	cloudv1 "github.com/kvm-cloud/platform/internal/pb/cloudv1"
 	"github.com/kvm-cloud/platform/internal/store"
 )
 
@@ -42,8 +42,17 @@ type Server struct {
 	mon      *monitor.Monitor
 	joinAuth *auth.Validator
 	log      *slog.Logger
-	coreSync CoreNodeSyncer // 可选：nil 时仅写 legacy 节点表（降级）
+	coreSync CoreNodeSyncer    // 可选：nil 时仅写 legacy 节点表（降级）
+	credAuth NodeCredValidator // 可选：nil 时心跳不校验凭据（降级兼容）
 }
+
+// NodeCredValidator 心跳凭据校验（coreapi.API 实现；未 enroll 的节点放行）。
+type NodeCredValidator interface {
+	ValidateNodeCredentialByHostname(ctx context.Context, hostname, idHeader, secret string) error
+}
+
+// SetCredentialValidator 注入心跳凭据校验器（coreapi 在位时接线；nil 安全）。
+func (s *Server) SetCredentialValidator(v NodeCredValidator) { s.credAuth = v }
 
 // New 构造。
 func New(st *store.Store, mon *monitor.Monitor, joinAuth *auth.Validator, log *slog.Logger) *Server {
@@ -159,6 +168,17 @@ func (s *Server) Heartbeat(ctx context.Context, req *cloudv1.HeartbeatRequest) (
 	n, err := s.st.GetNode(ctx, req.GetNodeId())
 	if err != nil {
 		return nil, status.Error(codes.NotFound, "node not registered")
+	}
+	// 心跳凭据（v0.9.6，H-01）：token 字段携带节点 enroll 签发的 secret。
+	// 未 enroll（hash 空）时 ValidateNodeCredential 放行 —— 存量 Agent 的
+	// 心跳（带的是 JOIN_TOKEN）继续工作；一旦该节点 enroll 过（新版 Agent
+	// 启动即 enroll），伪造心跳（含容量覆盖）即被拒，容量不再可被污染。
+	if s.credAuth != nil && n.Hostname != "" {
+		if err := s.credAuth.ValidateNodeCredentialByHostname(ctx, n.Hostname,
+			"", req.GetToken()); err != nil {
+			s.log.Warn("heartbeat credential rejected", "node", n.ID, "err", err)
+			return nil, status.Error(codes.PermissionDenied, "node credential mismatch")
+		}
 	}
 	s.touchSeen(n.ID)
 	if n.Status != model.NodeStatusOnline {

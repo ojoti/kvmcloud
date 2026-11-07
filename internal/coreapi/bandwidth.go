@@ -133,6 +133,46 @@ func (a *API) SetVMBandwidth(c *gin.Context) {
 		}
 	}
 
+	// 保障带宽账本同步（v0.9.6）：min_kbps 决定节点/租户的"保障"占用量，
+	// 改带宽不更新账本会让节点 used_min_kbps 与租户配额长期偏离真实值，
+	// 从而绕过四维超开里的带宽维度（CreateVM 只扣一次，后续调整不计）。
+	if dMin := request.MinKbps - oldMinKbps; dMin != 0 {
+		// 节点侧：带守卫，超额即回滚整个事务。
+		result, err := exec(ctx, tx, query.Update("kvmcloud_core.nodes").
+			Set("used_min_kbps", sq.Expr("used_min_kbps + ?", dMin)).
+			Where(sq.Eq{"id": nodeID}).
+			Where(sq.Expr("used_min_kbps + ? >= 0", dMin)).
+			Where(sq.Expr("used_min_kbps::numeric + ? <= floor(physical_nic_kbps::numeric * bandwidth_ratio)", dMin)))
+		if err != nil {
+			databaseError(c, err)
+			return
+		}
+		if ok, err := changed(result, err); err != nil {
+			databaseError(c, err)
+			return
+		} else if !ok {
+			fail(c, http.StatusConflict, "capacity_unavailable")
+			return
+		}
+		// 租户侧配额：同样带守卫（缩容时允许减）。
+		result, err = exec(ctx, tx, query.Update("kvmcloud_core.tenant_quotas").
+			Set("used_min_kbps", sq.Expr("used_min_kbps + ?", dMin)).
+			Where(sq.Eq{"tenant_id": p.TenantID.String()}).
+			Where(sq.Expr("used_min_kbps::numeric + ? >= 0", dMin)).
+			Where(sq.Expr("used_min_kbps::numeric + ? <= max_min_kbps", dMin)))
+		if err != nil {
+			databaseError(c, err)
+			return
+		}
+		if ok, err := changed(result, err); err != nil {
+			databaseError(c, err)
+			return
+		} else if !ok {
+			fail(c, http.StatusConflict, "quota_exceeded")
+			return
+		}
+	}
+
 	taskID, eventID := uuid.New(), uuid.New()
 	body, _, err := digestJSON(struct {
 		EventID      uuid.UUID  `json:"event_id"`

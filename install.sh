@@ -25,6 +25,10 @@
 #   版本号强校验；注册令牌与数据库口令 0600 落盘，不进源码、不进日志。
 # ============================================================================
 set -euo pipefail
+# 默认收紧权限：本脚本会写 DATABASE_URL / ADMIN_PASSWORD / JOIN_TOKEN 等凭据，
+# 历史实现是 "cat > file" 之后再 chmod 0600，中间有一段 0644 可读窗口
+# （同机低权用户轮询 /etc/cloud 即可读到）。umask 077 让新建文件默认 0600。
+umask 077
 
 RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; CYAN=$'\e[36m'; NC=$'\e[0m'
 info()  { echo "${GREEN}[INFO]${NC} $*"; }
@@ -38,6 +42,7 @@ KC_MIRROR="${KC_MIRROR:-auto}"           # auto | gitee | github | cdn
 SWAP_MIRRORS=true
 CONTROL_ADDR=""; JOIN_TOKEN=""; NODE_NAME="$(hostname 2>/dev/null || echo node)"; NO_DEPS=false
 NODE_ID=""; CLUSTER_ID=""
+LOCAL_PKG=""; LOCAL_SHA256=""     # 离线安装：显式指定包与摘要（不再信任 /tmp 同名文件）
 CPU_RATIO="4"; MEM_RATIO="1.5"; DISK_RATIO="2"; BW_RATIO="1"
 DB_PASSWORD="${KC_DB_PASSWORD:-}"
 
@@ -61,6 +66,8 @@ usage() {
   --token TOKEN         节点注册令牌（agent 必填；主控上 cat /etc/cloud/join-token）
   --node-name NAME      节点名（默认 $(hostname)）
   --mirror SRC          下载通道：gitee | github | cdn（默认 auto 探测；海外入口 install-overseas.sh 默认 cdn）
+  --local-pkg PATH      离线安装：使用本地发行包（必须同时给 --local-sha256）
+  --local-sha256 HEX    本地包 sha256（64 位小写十六进制；离线安装同样强制校验）
   --version VER         发行版本（默认 v0.9.5）
   --no-deps             路过系统依赖安装
   --no-mirror-swap      不替换国内镜像源
@@ -84,6 +91,8 @@ while [[ $# -gt 0 ]]; do
         --cluster-id)   CLUSTER_ID="$2"; shift 2 ;;
         --mirror)       KC_MIRROR="$2"; shift 2 ;;
         --version)      VERSION="$2"; shift 2 ;;
+        --local-pkg)    LOCAL_PKG="$2"; shift 2 ;;
+        --local-sha256) LOCAL_SHA256="$2"; shift 2 ;;
         --no-deps)      NO_DEPS=true; shift ;;
         --no-mirror-swap) SWAP_MIRRORS=false; shift ;;
         --db-password)  DB_PASSWORD="$2"; shift 2 ;;
@@ -110,9 +119,12 @@ http_probe() { # $1=url → 0=可达
 
 fetch() { # $1=url $2=dest（仅 https，由调用方保证主机白名单）
     if command -v curl >/dev/null; then
-        curl -fsSL --proto '=https' --retry 3 --connect-timeout 10 -o "$2" "$1"
+        # --proto/--proto-redir 双约束：初始请求与所有重定向都必须是 https，
+        # 防止 30x 降级到明文 HTTP（C-05 的横向问题）。
+        curl -fsSL --proto '=https' --proto-redir '=https' \
+            --retry 3 --connect-timeout 10 -o "$2" "$1"
     else
-        wget -q -T 20 -t 3 -O "$2" "$1"
+        wget -q --https-only -T 20 -t 3 -O "$2" "$1"
     fi
 }
 
@@ -308,7 +320,10 @@ verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
     #   - /tmp 临时包名带版本号（kvmcloud-control-v0.6.0.tar.gz），basename 匹配不上清单；
     #   - 清单条目无版本号（kvmcloud-control_linux_amd64.tar.gz），推导路径会双重前缀。
     local fname="$1" tarball="$2"
-    local sums="/tmp/kvmcloud-checksums-${VERSION}.txt"
+    # 清单落盘用 mktemp（0700），不用 /tmp 固定名——固定名可被预置/覆盖。
+    local sums root
+    sums="$(mktemp)" || die "无法创建临时文件"
+    trap 'rm -f "'"$sums"'"' RETURN
     local url
     case "$3" in
         github) url="https://github.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
@@ -322,20 +337,25 @@ verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
         # CDN 的版本目录清单可能缺失（同步滞后于 Gitee 发版）：
         # 站点根清单覆盖所有已同步版本，条目形如 "dist/<版本>/<资产>"，
         # 过滤出本版本后仍走同一套 sha256 校验（不降级为"跳过校验"）。
-        local root="/tmp/kvmcloud-checksums-cdn-root.txt"
+        local root
+        root="$(mktemp)" || die "无法创建临时文件"
         if fetch "https://cdn.kvm.mianyun.cloud/checksums.txt" "$root" \
             && grep -E "[[:space:]]dist/${VERSION}/${fname}\$" "$root" > "$sums" \
             && [[ -s "$sums" ]]; then
             got=true
             info "版本目录清单缺失，改用 CDN 站点根清单校验"
         fi
+        rm -f "$root"
     fi
-    $got || { warn "checksums.txt 不可用，跳过校验（建议使用带清单的发行版）"; return 0; }
-    # 内容形态防御（Gitee 新附件传播延迟/错误页场景）：不像清单（无任何 hash 行）
-    # → 视为清单不可用，维持跳过；像清单但缺该文件条目 → fail-closed 拒装。
+    # fail-closed（C-05）：清单拿不到 = 拒绝安装。
+    # 历史实现打印一句 warn 后 return 0 继续 tar 解包 —— 而"让清单拿不到"
+    # 恰恰是供应链攻击最容易做到的一步，等于校验形同虚设。
+    if ! $got; then
+        die "无法获取 ${VERSION} 的 checksums.txt，拒绝安装（离线安装请用 --local-pkg + --local-sha256）"
+    fi
+    # 内容形态防御（Gitee 新附件传播延迟/错误页场景）：不像清单即拒装。
     if ! grep -qE '^[0-9a-f]{64}[[:space:]]' "$sums"; then
-        warn "checksums.txt 内容异常（非清单），跳过校验"
-        return 0
+        die "checksums.txt 内容异常（不是有效清单），拒绝安装"
     fi
     local expected
     # 条目形态有两种：`<hash>  <资产名>`（版本目录/发行页清单）与
@@ -352,13 +372,36 @@ verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
 fetch_binary() {
     local name="$1"
     [[ "$ARCH" != "unsupported" ]] || die "不支持的 CPU 架构：$(uname -m)（发布含 amd64/arm64）"
-    local tmp="/tmp/kvmcloud-${name}-${VERSION}.tar.gz" ch
-    # 离线优先：/tmp 已有同名包（如 SFTP 预传/内网拷贝）直接使用
-    if [[ -s "$tmp" ]]; then
-        info "使用已存在的本地包 ${tmp}"
-        tar -xzf "$tmp" -C /usr/local/bin/ && chmod 0755 "/usr/local/bin/kvmcloud-${name}" && return 0
-        warn "本地包损坏，转为在线下载"
+    # 工作目录：mktemp -d（0700），不再使用 /tmp 固定文件名。
+    local workdir tmp ch
+    workdir="$(mktemp -d)" || die "无法创建临时目录"
+    trap 'rm -rf "'"$workdir"'"' EXIT
+    tmp="$workdir/kvmcloud-${name}-${VERSION}.tar.gz"
+
+    # 离线安装：必须显式 --local-pkg 指定包 + --local-sha256 指定摘要。
+    # 历史实现会无条件信任 /tmp/kvmcloud-<name>-<version>.tar.gz：
+    # /tmp 是 1777，文件名可预测，任何本地低权用户预先放置同名包即可在
+    # 管理员重装时以 root 执行恶意二进制（C-04 本地提权）。
+    if [[ -n "$LOCAL_PKG" ]]; then
+        [[ -f "$LOCAL_PKG" ]] || die "本地包不存在：$LOCAL_PKG"
+        [[ -n "$LOCAL_SHA256" ]] || die "使用 --local-pkg 必须同时提供 --local-sha256（离线包同样要校验）"
+        [[ "$LOCAL_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "--local-sha256 必须是 64 位小写十六进制"
+        local actual
+        actual="$(sha256sum "$LOCAL_PKG" | awk '{print $1}')"
+        [[ "$actual" == "$LOCAL_SHA256" ]] || die "本地包 sha256 校验失败：$LOCAL_PKG"
+        info "本地包 sha256 校验通过"
+        # tar 安全解包：拒绝绝对路径/父目录穿越；不还原属主。
+        if ! tar -xzf "$LOCAL_PKG" -C /usr/local/bin/ \
+                --no-same-owner --no-same-permissions 2>/dev/null; then
+            # 旧版 tar 不支持上述选项时回退，但先做成员名检查。
+            tar -tzf "$LOCAL_PKG" | grep -qE '(^/|(^|/)\.\.(/|$))' \
+                && die "本地包包含非法路径成员，拒绝解包"
+            tar -xzf "$LOCAL_PKG" -C /usr/local/bin/
+        fi
+        chmod 0755 "/usr/local/bin/kvmcloud-${name}"
+        return 0
     fi
+
     for ch in $(fallback_channels); do
         info "下载 kvmcloud-${name}（${ch}）"
         if fetch "$(release_asset_url "$name" "$ch")" "$tmp" \
@@ -370,7 +413,7 @@ fetch_binary() {
         rm -f "$tmp"
         warn "通道 ${ch} 不可用，尝试下一个通道"
     done
-    die "二进制下载失败（gitee/cdn/github 均不可达）。备选：make build 后手动安装，或 --mirror 指定通道"
+    die "二进制下载失败（gitee/cdn/github 均不可达）。备选：--local-pkg 指定本地包，或 --mirror 指定通道"
 }
 
 # ---------------- 内联配置与 systemd 单元（独立执行无仓库依赖） ----------------
@@ -388,6 +431,8 @@ pick_http_port() {
 
 write_control_env() {
     mkdir -p /etc/cloud /var/log/cloud
+    # 目录本身也收紧（默认 mkdir 是 0755，即使文件 0600，文件名与存在性仍可枚举）。
+    chmod 0700 /etc/cloud 2>/dev/null || true
     local console_token installer_sha admin_password
     # 控制台令牌：与 provision_database 的口令生成同源同形（0600 env 内）。
     console_token="$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 48)"
@@ -433,13 +478,25 @@ INSTALLER_URL=https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh
 INSTALLER_SHA256=${installer_sha}
 EOF
     chmod 0600 /etc/cloud/control.env
+    require_private_perms /etc/cloud/control.env
 }
 
-write_agent_env() { # $1=control_addr $2=join_token
+write_agent_env() { # $1=control_addr $2=join_token $3=control_http_url（可空）
     mkdir -p /etc/cloud /var/log/cloud /var/lib/kvmcloud
+    # 控制面 HTTP 地址（v0.9.6，M-14）：Agent 的命令/建机通道走 HTTP，
+    # 历史上不写此行时 Agent 从 gRPC 地址猜 http://<host>:8080 —— 而安装器
+    # 的 HTTP 端口是随机的，通道从来就不通。本机安装必写真实地址；
+    # 远程节点由接入命令或运维显式提供（KC_CONTROL_HTTP_URL）。
+    local http_line=""
+    if [[ -n "${KC_CONTROL_HTTP_URL:-}" ]]; then
+        http_line="CONTROL_HTTP_ADDR=${KC_CONTROL_HTTP_URL}"
+    elif [[ -n "$3" ]]; then
+        http_line="CONTROL_HTTP_ADDR=$3"
+    fi
     cat > /etc/cloud/agent.env <<EOF
 # kvmcloud-agent 配置（0600；由安装器生成）
 CONTROL_ADDR=$1
+${http_line}
 JOIN_TOKEN=$2
 NODE_NAME=${NODE_NAME}
 # 接入向导下发的 core 节点身份（可选；控制面按 hostname 关联，留空亦可）
@@ -460,6 +517,17 @@ MEM_BALLOON_ENABLED=false
 KSM_ENABLED=false
 EOF
     chmod 0600 /etc/cloud/agent.env
+    require_private_perms /etc/cloud/agent.env
+}
+
+# control_http_url 本机控制面的 HTTP 基址（从 control.env 读取端口）。
+control_http_url() {
+    local port
+    if [[ -f /etc/cloud/control.env ]] && grep -q '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env; then
+        port="$(grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2 | sed 's/^[:a-zA-Z]*//')"
+    fi
+    [[ -n "$port" ]] || return 0
+    echo "http://127.0.0.1:${port}"
 }
 
 write_systemd_units() {
@@ -512,6 +580,27 @@ mask_url() { # 摘要中隐藏数据库口令
     sed -E 's#//([^:]+):[^@]+@#//\1:***@#' <<<"$1"
 }
 
+# require_private_perms 确认凭据文件不对外开放（组/其他位必须为 0）。
+# 写后自检：即使某条路径漏了 chmod，也不会把 0644 的凭据留在盘上。
+require_private_perms() { # $1=path
+    local p="$1" mode
+    [[ -f "$p" ]] || return 0
+    # 权限模型只在目标平台（Linux/GNU coreutils）上可靠；macOS 的 stat 语义不同、
+    # Windows/NTFS 上 chmod 基本无效，这两种情况下不强制（本脚本目标平台是 Linux）。
+    [[ "$(uname -s)" == "Linux" ]] || return 0
+    mode="$(stat -c '%a' "$p" 2>/dev/null || echo "")"
+    [[ -n "$mode" ]] || return 0
+    case "$mode" in
+        600|400) return 0 ;;
+    esac
+    chmod 0600 "$p" 2>/dev/null || true
+    mode="$(stat -c '%a' "$p" 2>/dev/null || echo "")"
+    case "$mode" in
+        600|400) return 0 ;;
+    esac
+    die "凭据文件权限无法收紧到 0600：$p（当前 ${mode:-unknown}）"
+}
+
 # ---------------- control 侧 ----------------
 install_control() {
     [[ "$NO_DEPS" == false ]] && install_deps_control
@@ -524,6 +613,7 @@ install_control() {
         info "已生成注册令牌 /etc/cloud/join-token"
         echo -n "${CONTROL_JOIN_TOKEN}" > /etc/cloud/join-token
         chmod 0600 /etc/cloud/join-token
+        require_private_perms /etc/cloud/join-token
     fi
     write_control_env
     write_systemd_units
@@ -538,7 +628,7 @@ install_control() {
 install_agent_local() {
     [[ "$NO_DEPS" == false ]] && install_deps_agent
     fetch_binary "agent"
-    write_agent_env "127.0.0.1:9443" "$(cat /etc/cloud/join-token)"
+    write_agent_env "127.0.0.1:9443" "$(cat /etc/cloud/join-token)" "$(control_http_url)"
     write_systemd_units
     systemctl enable --now cloud-agent
     sleep 3

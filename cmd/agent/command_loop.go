@@ -22,6 +22,15 @@ import (
 // agentMu 串行化 qemu-img/virsh：建机循环与命令循环共用一把锁。
 var agentMu sync.Mutex
 
+// errType 错误的类型名（日志脱敏用：不含错误正文 —— 正文可能携带命令参数，
+// 如 guest-set-user-password 的明文口令 JSON）。
+func errType(err error) string {
+	if err == nil {
+		return ""
+	}
+	return fmt.Sprintf("%T", err)
+}
+
 // agentCommand 对应控制面 GET /api/v1/agent/commands/pending 的条目。
 type agentCommand struct {
 	EventID string          `json:"event_id"`
@@ -36,6 +45,7 @@ type commandClient struct {
 	baseURL  string
 	nodeID   string
 	hostname string
+	creds    *nodeCredentials
 }
 
 // runCommandLoop 命令主循环（串行执行，间隔同建机轮询）。
@@ -66,6 +76,7 @@ func (cc *commandClient) fetchPending(ctx context.Context) ([]agentCommand, erro
 	if err != nil {
 		return nil, err
 	}
+	applyNodeCreds(req, cc.creds)
 	resp, err := cc.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -396,8 +407,12 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		err := prov.ResetPassword(vmID, p.Username, p.Password)
 		agentMu.Unlock()
 		if err != nil {
-			log.Warn("reset password failed", "vm_id", vmID, "task_id", cmd.TaskID, "err", err)
-			return false, err.Error(), ""
+			// 脱敏（M-11）：ResetPassword 内部会拼 guest-set-user-password 的
+			// 命令 JSON，err 原文含明文口令 —— 只记错误类型不记参数，
+			// journald/日志聚合里不落口令。回报给控制面用同样的净化文案。
+			log.Warn("reset password failed", "vm_id", vmID, "task_id", cmd.TaskID,
+				"err_type", errType(err))
+			return false, "reset_password_failed", ""
 		}
 		log.Info("password reset applied via guest agent", "vm_id", vmID, "task_id", cmd.TaskID)
 		return true, "", ""
@@ -602,6 +617,7 @@ func (cc *commandClient) report(ctx context.Context, log *slog.Logger,
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	applyNodeCreds(req, cc.creds)
 	resp, err := cc.http.Do(req)
 	if err != nil {
 		log.Error("report command result", "task_id", cmd.TaskID, "err", err)
@@ -610,6 +626,11 @@ func (cc *commandClient) report(ctx context.Context, log *slog.Logger,
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		if nodeCredError(resp.StatusCode, b) {
+			log.Error("report command result rejected (credential)", "task_id", cmd.TaskID,
+				"status", resp.StatusCode, "hint", fmtCredHint())
+			return
+		}
 		log.Error("report command result rejected", "task_id", cmd.TaskID,
 			"status", resp.StatusCode, "body", string(b))
 	}

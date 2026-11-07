@@ -6,9 +6,9 @@ import "testing"
 
 func TestNodeNetworkValidation(t *testing.T) {
 	cases := []struct {
-		name    string
-		in      nodeNetworkRequest
-		wantOK  bool
+		name      string
+		in        nodeNetworkRequest
+		wantOK    bool
 		wantField string
 	}{
 		{
@@ -67,8 +67,8 @@ func TestNodeNetworkValidation(t *testing.T) {
 			wantOK: true,
 		},
 		{
-			name:   "备注超长拒绝",
-			in:     nodeNetworkRequest{Mode: "nat", PublicIP: "38.55.252.16", WANIFace: "eth0",
+			name: "备注超长拒绝",
+			in: nodeNetworkRequest{Mode: "nat", PublicIP: "38.55.252.16", WANIFace: "eth0",
 				PublicIPNote: string(make([]byte, 513))},
 			wantOK: false, wantField: "description",
 		},

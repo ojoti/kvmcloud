@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
@@ -58,9 +59,17 @@ type API struct {
 	Authenticate    func(ctx context.Context, r *http.Request) (Principal, error)
 	InstallerURL    string
 	InstallerSHA256 string
-	Now             func() time.Time
-	tls             *tlsmgr.Manager // 内置 HTTPS 证书管理器（nil = 未启用内置 HTTPS）
-	router          *gin.Engine
+	// JoinToken 节点接入共享令牌（CONTROL_JOIN_TOKEN）：Agent enroll 节点凭据
+	// 时校验。空 = enroll 禁用（与注册通道一致）。
+	JoinToken string
+	// PrincipalStatusFn 主体禁用状态检查（M-12）：identity 每请求调用；
+	// known=false 表示状态未知（放行，鉴权不因状态查询故障而阻断）。
+	// 生产构造默认 principalDisabledCached（DB + 30s 进程内缓存）；
+	// nil = 跳过检查（测试桩）。
+	PrincipalStatusFn func(ctx context.Context, id uuid.UUID) (disabled, known bool)
+	Now               func() time.Time
+	tls       *tlsmgr.Manager // 内置 HTTPS 证书管理器（nil = 未启用内置 HTTPS）
+	router    *gin.Engine
 }
 
 // SetTLSManager 注入内置 HTTPS 证书管理器（控制面启动时接线；nil 安全）。
@@ -76,6 +85,7 @@ func New(db, adminDB *sql.DB, cache Cache,
 	installerURL, installerSHA256 string) (*API, error) {
 	a := &API{DB: db, AdminDB: adminDB, Redis: cache, Authenticate: authenticate,
 		Now: func() time.Time { return time.Now().UTC() }}
+	a.PrincipalStatusFn = a.principalDisabledCached
 	if installerURL != "" || installerSHA256 != "" {
 		parsed, err := url.Parse(installerURL)
 		if err != nil {
@@ -112,25 +122,26 @@ func (a *API) buildRouter() *gin.Engine {
 }
 
 // Register 将全部租户面路由挂载到给定路由组（控制面共享引擎时使用）。
-// 鉴权中间件只作用于本组内注册的路由，不影响同组 legacy 路由；
-// Agent 命令通道（/agent/commands/*）独立子组：内网信任域 + node 归属校验，
-// 与 legacy /agent/tasks/* 同一信任层级（节点级凭据随 auth 演进补齐）。
+// 鉴权中间件只作用于本组内注册的路由，不影响同组 legacy 路由。
+// Agent 命令通道（v0.9.6）：/agent/enroll 公开（自带 join token 校验），
+// 命令领取/回报与用量上报挂 nodeAuth —— 节点 enroll 后强制 X-Node-Secret，
+// 未 enroll 的存量 Agent 兼容放行（滚动升级窗口）。
 func (a *API) Register(parent *gin.RouterGroup) {
-	agent := parent.Group("")
+	// 节点凭据签发：公开端点，内部校验 JOIN_TOKEN（Header Bearer）。
+	enroll := parent.Group("")
+	{
+		enroll.POST("/agent/enroll", a.EnrollNode)
+	}
+	agent := parent.Group("", a.nodeAuth())
 	{
 		agent.GET("/agent/commands/pending", a.agentCommandsPending)
 		agent.POST("/agent/commands/report", a.agentCommandsReport)
+		agent.POST("/agent/usage", a.AgentUsageReport)
 	}
 	// 登录端点：公开（免 identity，内部自带限速与凭据校验）。
 	auth := parent.Group("")
 	{
 		auth.POST("/auth/login", a.Login)
-	}
-	// Agent 内部通道（内网信任域）：命令领取/回报 + 用量上报（v0.9.1）。
-	// 用量上报与命令通道同一信任层级（hostname 归属校验）。
-	agentAuth := parent.Group("")
-	{
-		agentAuth.POST("/agent/usage", a.AgentUsageReport)
 	}
 	v1 := parent.Group("", a.identity())
 	v1.POST("/auth/logout", a.Logout)
@@ -214,6 +225,9 @@ const (
 )
 
 // identity 每请求鉴权一次，注入 Principal 与 request_id。
+// v0.9.6（M-12）：会话/静态令牌/密钥鉴权通过后，再查主体的当前状态 ——
+// 管理员禁用账号（principals.disabled_at）后，已签发的 24h 会话必须立即失效，
+// 而不是等 TTL 自然过期。轻量单行查询 + 30s 进程内缓存，避免每请求打 DB。
 func (a *API) identity() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		requestID := uuid.NewString()
@@ -225,9 +239,60 @@ func (a *API) identity() gin.HandlerFunc {
 				gin.H{"error": gin.H{"code": "unauthorized", "request_id": requestID}})
 			return
 		}
+		// 主体状态检查（M-12）：可注入替换（测试桩注入 no-op）。
+		if a.PrincipalStatusFn != nil {
+			if disabled, known := a.PrincipalStatusFn(c.Request.Context(), p.ID); known && disabled {
+				c.AbortWithStatusJSON(http.StatusForbidden,
+					gin.H{"error": gin.H{"code": "principal_disabled", "request_id": requestID}})
+				return
+			}
+		}
 		c.Set(principalKey, p)
 		c.Next()
 	}
+}
+
+// principalDisabledCache 进程内禁用状态缓存（30s）：鉴权热路径的折中。
+// 禁用操作即刻生效的上限是 30s 延迟 —— 相比"24h 会话照常工作"是数量级改善；
+// 需要立即生效时可重启控制面（缓存清空）。
+var (
+	principalDisabledMu    sync.Mutex
+	principalDisabledState = map[uuid.UUID]cachedDisabled{}
+)
+
+type cachedDisabled struct {
+	disabled bool
+	ok       bool
+	at       time.Time
+}
+
+const principalDisabledTTL = 30 * time.Second
+
+func (a *API) principalDisabledCached(ctx context.Context, id uuid.UUID) (disabled, ok bool) {
+	principalDisabledMu.Lock()
+	if c, found := principalDisabledState[id]; found && time.Since(c.at) < principalDisabledTTL {
+		principalDisabledMu.Unlock()
+		return c.disabled, c.ok
+	}
+	principalDisabledMu.Unlock()
+
+	var raw sql.NullTime
+	err := a.DB.QueryRowContext(ctx,
+		"SELECT disabled_at FROM kvmcloud_core.principals WHERE id = $1",
+		id.String()).Scan(&raw)
+	result := cachedDisabled{disabled: raw.Valid, ok: err == nil, at: time.Now()}
+	principalDisabledMu.Lock()
+	principalDisabledState[id] = result
+	// 顺手清理过期项（map 只增不减会缓慢泄漏；条目数 = 登录主体数，量小）。
+	if len(principalDisabledState) > 1024 {
+		for k, v := range principalDisabledState {
+			if time.Since(v.at) > principalDisabledTTL {
+				delete(principalDisabledState, k)
+			}
+		}
+	}
+	principalDisabledMu.Unlock()
+	return result.disabled, result.ok
 }
 
 // principal 返回当前主体并强制 scope / 租户归属。fail-closed。

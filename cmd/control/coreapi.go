@@ -89,6 +89,7 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 	}
 	// 双轨鉴权：用户名密码会话（v0.6.0 主路径）优先，静态令牌 fallback
 	//（break-glass 运维通道；节点接入向导从不使用控制台令牌）。
+	// v0.9.6（H-08）：静态令牌增加撤销与过期控制（见 consoleTokenUsable）。
 	cache := coreapi.NewRedisCache(rdb)
 	authenticate := func(ctx context.Context, r *http.Request) (coreapi.Principal, error) {
 		const prefix = "Bearer "
@@ -108,7 +109,10 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 		if p, ok := coreapi.ResolveSession(ctx, cache, tok); ok {
 			return p, nil
 		}
-		// 常数时间比较，防时序侧信道。
+		// ③ 静态 break-glass 令牌：撤销/过期控制后常数时间比较。
+		if !consoleTokenUsable(log, consoleToken) {
+			return coreapi.Principal{}, errors.New("console token disabled or expired")
+		}
 		if subtle.ConstantTimeCompare([]byte(tok), []byte(consoleToken)) != 1 {
 			return coreapi.Principal{}, errors.New("invalid console token")
 		}
@@ -121,19 +125,23 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 		_ = rdb.Close()
 		return nil, err
 	}
+	// 节点凭据签发（enroll）与注册通道共用同一 join token 语义。
+	core.JoinToken = os.Getenv("CONTROL_JOIN_TOKEN")
 	// 初始管理员惰性建号 / 补密码（幂等，不覆盖已有密码）。
 	//
-	// 初始密码优先级：
-	//  1. ADMIN_PASSWORD（v0.6.0+ 安装器生成，写入 control.env）；
-	//  2. KVMCLOUD_CONSOLE_TOKEN（老版本升级兼容：v0.5.x 及更早只有静态访问
-	//     令牌——升级后直接用原令牌当初始密码登录，无需再翻 env 找新口令）；
-	//  3. 都没有 → 跳过（仍可用静态令牌 break-glass 登录，或 passwd 子命令设密）。
+	// 初始密码来源：ADMIN_PASSWORD（v0.6.0+ 安装器生成，写入 control.env）。
+	// v0.9.6（H-08）：不再回退 KVMCLOUD_CONSOLE_TOKEN —— 静态令牌是全权
+	// break-glass 凭据，拿它当初始密码等于把"口令"与"应急通道"耦合：
+	// 任何一处泄露即两处全失，且改密码无法吊销令牌。缺 ADMIN_PASSWORD 时
+	// 生成随机密码落盘（0600），管理员从文件读取。
 	adminUser := envOr("ADMIN_USERNAME", "admin")
 	adminPassword := os.Getenv("ADMIN_PASSWORD")
 	if adminPassword == "" {
-		adminPassword = consoleToken
-		if consoleToken != "" {
-			log.Info("admin initial password falls back to KVMCLOUD_CONSOLE_TOKEN (legacy upgrade)")
+		if generated, gerr := ensureGeneratedAdminPassword(); gerr == nil && generated != "" {
+			adminPassword = generated
+			log.Info("admin initial password generated (no ADMIN_PASSWORD configured); read /var/lib/kvmcloud/admin-password (0600)")
+		} else {
+			log.Warn("admin initial password unavailable (ADMIN_PASSWORD empty and generation failed)", "err", gerr)
 		}
 	}
 	if err := core.BootstrapAdmin(ctx, adminUser, adminPassword); err != nil {

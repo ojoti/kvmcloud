@@ -24,22 +24,42 @@ func agentResolveStep(rowValue any) sqlStep {
 	return sqlStep{query: true, contains: "kvmcloud_core.nodes", rows: [][]driver.Value{{rowValue}}}
 }
 
+// nodeAuthSteps nodeAuth 中间件的事务外查询（hostname 解析 + 凭据哈希）。
+// 凭据哈希返回空串 = 节点未 enroll（兼容窗口放行）。
+// coreNodeID 为 nil 表示 hostname 未纳管：解析查询返回空结果集
+// （→ ErrNoRows → uuid.Nil），中间件放行、不查凭据。
+func nodeAuthSteps(coreNodeID any) []sqlStep {
+	step := sqlStep{query: true, contains: "SELECT id FROM kvmcloud_core.nodes WHERE hostname"}
+	if coreNodeID != nil {
+		step.rows = [][]driver.Value{{coreNodeID}}
+	}
+	steps := []sqlStep{step}
+	if coreNodeID == nil {
+		return steps
+	}
+	return append(steps, sqlStep{
+		query: true, contains: "SELECT node_secret_hash FROM kvmcloud_core.nodes WHERE id",
+		rows: [][]driver.Value{{""}},
+	})
+}
+
 func TestAgentCommandsPending_EnrichesReinstall(t *testing.T) {
 	payload := `{"event_id":"` + testEvent.String() + `","task_id":"` + testTask.String() +
 		`","vm_id":"` + testVM.String() + `","image_id":"","image_source_name":"` + testLocalImage + `"}`
-	steps := []sqlStep{
-		agentResolveStep(testCoreNode.String()),
-		{query: true, contains: "FOR UPDATE SKIP LOCKED", rows: [][]driver.Value{{
-			testEvent.String(), testTenant.String(), testTask.String(), []byte(payload),
-		}}},
-		{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.reinstall", testVM.String()}}},
-		{query: true, contains: "kvmcloud_core.vms", rows: [][]driver.Value{{int64(40)}}},
-		{query: true, contains: "kvmcloud_core.local_images", rows: [][]driver.Value{{
-			"https://mirror.example/ubuntu-24.04.qcow2", nil, "qcow2", int64(1 << 30),
-			int64(10 << 30), []byte(`["mirror.example"]`), "linux", nil,
-		}}},
-		{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
-	}
+	steps := append(nodeAuthSteps(testCoreNode.String()),
+		[]sqlStep{
+			agentResolveStep(testCoreNode.String()),
+			{query: true, contains: "FOR UPDATE SKIP LOCKED", rows: [][]driver.Value{{
+				testEvent.String(), testTenant.String(), testTask.String(), []byte(payload),
+			}}},
+			{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.reinstall", testVM.String()}}},
+			{query: true, contains: "kvmcloud_core.vms", rows: [][]driver.Value{{int64(40)}}},
+			{query: true, contains: "kvmcloud_core.local_images", rows: [][]driver.Value{{
+				"https://mirror.example/ubuntu-24.04.qcow2", nil, "qcow2", int64(1 << 30),
+				int64(10 << 30), []byte(`["mirror.example"]`), "linux", nil,
+			}}},
+			{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
+		}...)
 	a, script, _ := testAPI(t, steps)
 	response := requestAPI(a, http.MethodGet,
 		"/api/v1/agent/commands/pending?hostname=node-01&limit=2", "", "")
@@ -83,7 +103,9 @@ func TestAgentCommandsPending_EnrichesReinstall(t *testing.T) {
 }
 
 func TestAgentCommandsPending_UnknownHostnameEmptyList(t *testing.T) {
-	steps := []sqlStep{agentResolveStep(nil)}
+	// nodeAuth：未纳管 hostname 放行（无凭据可查）；handler 内 resolve 短事务
+	// 再次解析并返回空队列（存量语义）。
+	steps := append(nodeAuthSteps(nil), agentResolveStep(nil))
 	a, script, _ := testAPI(t, steps)
 	response := requestAPI(a, http.MethodGet,
 		"/api/v1/agent/commands/pending?hostname=ghost-01", "", "")
@@ -99,14 +121,15 @@ func TestAgentCommandsPending_UnknownHostnameEmptyList(t *testing.T) {
 }
 
 func TestAgentCommandsReport_SuccessAdvancesTaskAndVM(t *testing.T) {
-	steps := []sqlStep{
-		agentResolveStep(testCoreNode.String()),
-		{contains: "kvmcloud_core.outbox_events", affected: 1},
-		// v0.9.0：回报收敛需要 task 的 tenant_id（建机配额释放 / NAT 归属）。
-		{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.power", testVM.String(), testTenant.String()}}},
-		{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
-		{contains: "kvmcloud_core.vms", affected: 1},
-	}
+	steps := append(nodeAuthSteps(testCoreNode.String()),
+		[]sqlStep{
+			agentResolveStep(testCoreNode.String()),
+			{contains: "kvmcloud_core.outbox_events", affected: 1},
+			// v0.9.0：回报收敛需要 task 的 tenant_id（建机配额释放 / NAT 归属）。
+			{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.power", testVM.String(), testTenant.String()}}},
+			{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
+			{contains: "kvmcloud_core.vms", affected: 1},
+		}...)
 	a, script, _ := testAPI(t, steps)
 	body := `{"event_id":"` + testEvent.String() + `","task_id":"` + testTask.String() +
 		`","ok":true,"error":"","vm_state":"running"}`
@@ -121,10 +144,11 @@ func TestAgentCommandsReport_SuccessAdvancesTaskAndVM(t *testing.T) {
 }
 
 func TestAgentCommandsReport_UnknownEventIs404(t *testing.T) {
-	steps := []sqlStep{
-		agentResolveStep(testCoreNode.String()),
-		{contains: "kvmcloud_core.outbox_events", affected: 0},
-	}
+	steps := append(nodeAuthSteps(testCoreNode.String()),
+		[]sqlStep{
+			agentResolveStep(testCoreNode.String()),
+			{contains: "kvmcloud_core.outbox_events", affected: 0},
+		}...)
 	a, script, _ := testAPI(t, steps)
 	body := `{"event_id":"` + testEvent.String() + `","task_id":"` + testTask.String() + `","ok":true}`
 	response := requestAPI(a, http.MethodPost,
@@ -136,11 +160,12 @@ func TestAgentCommandsReport_UnknownEventIs404(t *testing.T) {
 
 func TestAgentCommandsReport_TerminalTaskIdempotent(t *testing.T) {
 	// 事件发布成功，但任务已是终态 → 幂等 200（ack 丢失后的重试路径）。
-	steps := []sqlStep{
-		agentResolveStep(testCoreNode.String()),
-		{contains: "kvmcloud_core.outbox_events", affected: 1},
-		{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{}},
-	}
+	steps := append(nodeAuthSteps(testCoreNode.String()),
+		[]sqlStep{
+			agentResolveStep(testCoreNode.String()),
+			{contains: "kvmcloud_core.outbox_events", affected: 1},
+			{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{}},
+		}...)
 	a, script, _ := testAPI(t, steps)
 	body := `{"event_id":"` + testEvent.String() + `","task_id":"` + testTask.String() + `","ok":true}`
 	response := requestAPI(a, http.MethodPost,
@@ -151,7 +176,9 @@ func TestAgentCommandsReport_TerminalTaskIdempotent(t *testing.T) {
 }
 
 func TestAgentCommandsPending_RejectsBadInput(t *testing.T) {
-	a, _, _ := testAPI(t, nil)
+	// 第一个请求缺 hostname → nodeAuth 直接 400（无 SQL）；
+	// 第二个请求 hostname 合法 → nodeAuth 两条查询后才被 handler 拒。
+	a, _, _ := testAPI(t, nodeAuthSteps(testCoreNode.String()))
 	if requestAPI(a, http.MethodGet, "/api/v1/agent/commands/pending", "", "").Code !=
 		http.StatusBadRequest {
 		t.Fatal("missing hostname accepted")

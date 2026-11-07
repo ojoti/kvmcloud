@@ -135,11 +135,11 @@ func (a *API) GetTenantQuotas(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"tenant_id": tenantID,
 		"quota": gin.H{
-			"vms": gin.H{"max": mVms, "used": uVms},
-			"vcpus": gin.H{"max": mVcpus, "used": uVcpus},
+			"vms":        gin.H{"max": mVms, "used": uVms},
+			"vcpus":      gin.H{"max": mVcpus, "used": uVcpus},
 			"memory_mib": gin.H{"max": mMem, "used": uMem},
-			"disk_gib": gin.H{"max": mDisk, "used": uDisk},
-			"min_kbps": gin.H{"max": mKbps, "used": uKbps},
+			"disk_gib":   gin.H{"max": mDisk, "used": uDisk},
+			"min_kbps":   gin.H{"max": mKbps, "used": uKbps},
 		},
 	})
 }

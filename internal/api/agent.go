@@ -32,6 +32,8 @@ type pendingTask struct {
 }
 
 // agentPendingTasks GET /api/v1/agent/tasks/pending?node_id=
+// 节点凭据（v0.9.6，C-02）：coreapi 在位时要求 X-Node-Secret 与该节点
+// enroll 签发的凭据匹配；节点尚未 enroll（存量 Agent）兼容放行。
 func (s *Server) agentPendingTasks(c *gin.Context) {
 	nodeID := c.Query("node_id")
 	if nodeID == "" {
@@ -39,9 +41,17 @@ func (s *Server) agentPendingTasks(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	if _, err := s.st.GetNode(ctx, nodeID); err != nil {
+	node, err := s.st.GetNode(ctx, nodeID)
+	if err != nil {
 		errStatus(c, err)
 		return
+	}
+	if s.core != nil {
+		if err := s.core.ValidateNodeCredentialByHostname(ctx, node.Hostname,
+			c.GetHeader("X-Node-ID"), c.GetHeader("X-Node-Secret")); err != nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "node credential required"})
+			return
+		}
 	}
 	vms, err := s.st.ListPendingVMs(ctx, nodeID)
 	if err != nil {
@@ -86,6 +96,17 @@ func (s *Server) agentReportTask(c *gin.Context) {
 	if vm.NodeID != q.NodeID {
 		c.JSON(http.StatusForbidden, gin.H{"error": "vm belongs to another node"})
 		return
+	}
+	// 节点凭据（v0.9.6）：回报同样必须证明节点身份（node_id 在请求体里，
+	// 仅凭它可被匿名伪造终态）。
+	if s.core != nil {
+		if node, nerr := s.st.GetNode(ctx, q.NodeID); nerr == nil {
+			if verr := s.core.ValidateNodeCredentialByHostname(ctx, node.Hostname,
+				c.GetHeader("X-Node-ID"), c.GetHeader("X-Node-Secret")); verr != nil {
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "node credential required"})
+				return
+			}
+		}
 	}
 
 	if q.Ok {

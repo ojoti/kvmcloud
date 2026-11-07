@@ -156,18 +156,33 @@ func TestResolveSessionGarbage(t *testing.T) {
 }
 
 // TestRoleScopes 角色 → scope 映射：owner 全量含 settings:write，viewer 只读。
+// v0.9.6（H-09）：平台级 scope 只授予平台租户主体。
 func TestRoleScopes(t *testing.T) {
-	owner := roleScopes("owner")
+	platformTenant := coredb.PlatformTenantID
+	owner := roleScopes("owner", platformTenant)
 	if !containsStr(owner, "settings:write") || !containsStr(owner, "vms:write") {
 		t.Fatalf("owner missing write scopes: %v", owner)
 	}
-	viewer := roleScopes("viewer")
+	// 平台租户 owner：附加平台级 scope
+	for _, s := range platformOnlyScopes {
+		if !containsStr(owner, s) {
+			t.Fatalf("平台租户 owner 缺平台级 scope %s: %v", s, owner)
+		}
+	}
+	// 非平台租户 owner：不得持有平台级 scope（租户管理员≠平台管理员）
+	tenantOwner := roleScopes("owner", "99999999-9999-4999-8999-999999999999")
+	for _, s := range platformOnlyScopes {
+		if containsStr(tenantOwner, s) {
+			t.Fatalf("非平台租户 owner 不应持有 %s: %v", s, tenantOwner)
+		}
+	}
+	viewer := roleScopes("viewer", platformTenant)
 	for _, s := range viewer {
 		if strings.HasSuffix(s, ":write") || s == "settings:write" {
 			t.Fatalf("viewer must be read-only, got %v", viewer)
 		}
 	}
-	if roleScopes("unknown") != nil {
+	if roleScopes("unknown", platformTenant) != nil {
 		t.Fatal("unknown role must map to no scopes")
 	}
 }

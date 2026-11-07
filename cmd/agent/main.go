@@ -137,7 +137,8 @@ func main() {
 	//     当前版本 Agent 轮询控制面 HTTP 获取 pending 变更，保持简单可靠） ---
 
 	// --- 建机任务循环：拉取本节点 pending → qemu-img/virsh 建机 → 回报结果 ---
-	controlHTTP := envOr("CONTROL_HTTP_ADDR", deriveHTTPAddr(controlAddr, envOr("CONTROL_HTTP_PORT", "8080")))
+	controlHTTP := resolveControlHTTP(os.Getenv("CONTROL_HTTP_ADDR"),
+		controlAddr, envOr("CONTROL_HTTP_PORT", "8080"))
 	prov := &agentlib.Provisioner{
 		R:         runner,
 		DataDir:   envOr("AGENT_DATA_DIR", "/var/lib/kvmcloud"),
@@ -158,17 +159,23 @@ func main() {
 			provInterval = d
 		}
 	}
-	pc := &provisionClient{http: &http.Client{Timeout: 120 * time.Second}, baseURL: controlHTTP, nodeID: nodeID}
+	// --- 节点凭据（v0.9.6，C-02）：JOIN_TOKEN 换 per-node secret，
+	//     之后命令/建机/用量三个 HTTP 通道全部携带 X-Node-Secret。 ---
+	dataDir := envOr("AGENT_DATA_DIR", "/var/lib/kvmcloud")
+	nodeCreds := enrollNodeCredentials(ctx, log, &http.Client{Timeout: 30 * time.Second},
+		controlHTTP, joinToken, nodeName, dataDir)
+
+	pc := &provisionClient{http: &http.Client{Timeout: 120 * time.Second}, baseURL: controlHTTP, nodeID: nodeID, creds: nodeCreds}
 	go runProvisionLoop(ctx, log, pc, prov, provInterval)
 
 	// --- 命令任务循环：outbox 投递通道（重装/电源等），与建机共享 virsh 串行锁 ---
-	cc := &commandClient{http: &http.Client{Timeout: 150 * time.Second}, baseURL: controlHTTP, hostname: nodeName}
+	cc := &commandClient{http: &http.Client{Timeout: 150 * time.Second}, baseURL: controlHTTP, hostname: nodeName, creds: nodeCreds}
 	go runCommandLoop(ctx, log, cc, prov, provInterval)
 
 	// 用量采集上报（v0.9.1）：周期读取各 VM 出向累计字节 → 控制面入账并
 	// FIFO 抵扣流量包。此前 usage_reports 无写入方，账单里没有用量条目。
 	if os.Getenv("USAGE_REPORT_DISABLED") != "true" {
-		reporter := newUsageReporter(controlHTTP, nodeName, prov)
+		reporter := newUsageReporter(controlHTTP, nodeName, nodeCreds, prov)
 		go reporter.run(ctx, log)
 		log.Info("usage reporter enabled", "interval", usageInterval().String())
 	} else {
@@ -215,7 +222,9 @@ func main() {
 			}
 			resp, err := nodeClient.Heartbeat(ctx, &cloudv1.HeartbeatRequest{
 				NodeId: nodeID,
-				Token:  joinToken,
+				// 心跳凭据（v0.9.6，H-01）：已 enroll 时带节点 secret；
+				// 未 enroll（旧控制面/签发失败）回退 JOIN_TOKEN（服务端忽略）。
+				Token: heartbeatToken(nodeCreds, joinToken),
 				Snapshot: &cloudv1.ResourceSnapshot{
 					PhysicalVcpus:            snap.PhysicalVCPUs,
 					PhysicalMemMb:            snap.PhysicalMemMB,

@@ -183,7 +183,7 @@ func (a *API) GetVM(c *gin.Context) {
 		"image_id": imageID.String, "created_at": createdAt,
 		"private_ipv4": privateIPv4.String, "mac": mac.String,
 		"desired_version": desiredVersion, "observed_version": observedVersion,
-		"capabilities": vmCapabilities(state),
+		"capabilities":   vmCapabilities(state),
 		"active_task_id": activeTask.String, // nullable
 	}
 	if deletedAt.Valid {
@@ -250,7 +250,7 @@ func (a *API) ListVMAddresses(c *gin.Context) {
 		databaseError(c, err)
 		return
 	}
-	pubSQL, pubArgs, err := query.Select("p.address::text", "pf.protocol",
+	pubSQL, pubArgs, err := query.Select("host(p.address) AS public_address", "pf.protocol",
 		"pf.external_port", "pf.internal_port", "pf.state").
 		From("kvmcloud_core.port_forwardings pf").
 		Join("kvmcloud_core.public_ips p ON p.id = pf.public_ip_id").
@@ -301,7 +301,7 @@ func (a *API) ListVMPortForwardings(c *gin.Context) {
 		return
 	}
 	b := query.Select("pf.id", "pf.protocol", "pf.external_port", "pf.internal_port",
-		"pf.state", "p.address::text AS public_address").
+		"pf.state", "host(p.address) AS public_address").
 		From("kvmcloud_core.port_forwardings pf").
 		LeftJoin("kvmcloud_core.public_ips p ON p.id = pf.public_ip_id").
 		Where(sq.Eq{"pf.tenant_id": p.TenantID.String()}).
@@ -381,17 +381,17 @@ func (a *API) ListSecurityGroups(c *gin.Context) {
 	}
 	rules := []map[string]any{}
 	if len(ids) > 0 {
-	rulesSQL, rulesArgs, err := query.Select("r.group_id", "r.direction",
-		"r.ethertype", "r.protocol", "r.remote_cidr::text", "r.port_from", "r.port_to").
-		From("kvmcloud_core.security_group_rules r").
-		Where(sq.Eq{"r.tenant_id": p.TenantID.String()}).
-		Where(sq.Eq{"r.group_id": ids}).
-		OrderBy("r.group_id", "r.id").Limit(400).ToSql()
-	if err != nil {
-		databaseError(c, err)
-		return
-	}
-	ruleRows, err := tx.QueryContext(ctx, rulesSQL, rulesArgs...)
+		rulesSQL, rulesArgs, err := query.Select("r.group_id", "r.direction",
+			"r.ethertype", "r.protocol", "r.remote_cidr::text", "r.port_from", "r.port_to").
+			From("kvmcloud_core.security_group_rules r").
+			Where(sq.Eq{"r.tenant_id": p.TenantID.String()}).
+			Where(sq.Eq{"r.group_id": ids}).
+			OrderBy("r.group_id", "r.id").Limit(400).ToSql()
+		if err != nil {
+			databaseError(c, err)
+			return
+		}
+		ruleRows, err := tx.QueryContext(ctx, rulesSQL, rulesArgs...)
 		if err != nil {
 			databaseError(c, err)
 			return
@@ -670,6 +670,16 @@ func rowsJSONList(c *gin.Context, a *API, p Principal, b sq.SelectBuilder, cols 
 	for i := range values {
 		ptrs[i] = &values[i]
 	}
+	// 数组列标记：pgx 把 text[] 扫进 *any 时给的是 Postgres 数组字面量字符串
+	// （如 "{vms:read,volumes:read}"），不是 []string → 前端拿到字符串后调
+	// .join() 会 TypeError，整个页面白屏（v0.9.6 修的对接密钥黑屏）。
+	// ColumnTypes 的 DatabaseTypeName 对数组返回前导下划线（_TEXT/_UUID…）。
+	isArray := make([]bool, len(cols))
+	for i, ct := range mustColumnTypes(rows) {
+		if i < len(isArray) && strings.HasPrefix(ct, "_") {
+			isArray[i] = true
+		}
+	}
 	items := []map[string]any{}
 	for rows.Next() {
 		if err = rows.Scan(ptrs...); err != nil {
@@ -678,7 +688,7 @@ func rowsJSONList(c *gin.Context, a *API, p Principal, b sq.SelectBuilder, cols 
 		}
 		item := make(map[string]any, len(cols))
 		for i, col := range cols {
-			item[col] = normalizeCell(values[i])
+			item[col] = normalizeCellWithType(values[i], isArray[i])
 		}
 		for _, fn := range enrich {
 			fn(item)
@@ -694,6 +704,92 @@ func rowsJSONList(c *gin.Context, a *API, p Principal, b sq.SelectBuilder, cols 
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "request_id": c.GetString(requestIDKey)})
+}
+
+// mustColumnTypes 取列数据库类型名；驱动不提供时返回 nil（调用方按非数组处理）。
+func mustColumnTypes(rows *sql.Rows) []string {
+	cts, err := rows.ColumnTypes()
+	if err != nil {
+		return nil
+	}
+	out := make([]string, len(cts))
+	for i, ct := range cts {
+		out[i] = ct.DatabaseTypeName()
+	}
+	return out
+}
+
+// normalizeCellWithType 在 normalizeCell 基础上处理数组列。
+// pgx 对 text[] 的 *any 扫描给出 Postgres 数组字面量字符串，这里解析成 []string，
+// 保证 JSON 里是数组。解析失败时回退原值（不让展示层因格式异常整页崩）。
+func normalizeCellWithType(v any, isArray bool) any {
+	if !isArray || v == nil {
+		return normalizeCell(v)
+	}
+	var s string
+	switch t := v.(type) {
+	case string:
+		s = t
+	case []byte:
+		s = string(t)
+	default:
+		return normalizeCell(v) // 驱动已给出切片（如 []string）
+	}
+	elems, ok := parsePGArray(s)
+	if !ok {
+		return s
+	}
+	return elems
+}
+
+// parsePGArray 解析 Postgres 一维数组字面量 `{a,b,"c,d"}`。
+// 支持双引号内的逗号/转义（"" 表示字面量双引号）；NULL 元素按空串处理。
+func parsePGArray(s string) ([]string, bool) {
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return nil, false
+	}
+	body := s[1 : len(s)-1]
+	if body == "" {
+		return []string{}, true
+	}
+	var (
+		out    []string
+		cur    strings.Builder
+		inQuot bool
+		esc    bool // 上一个字符是 \（反斜杠转义）
+	)
+	flush := func() {
+		out = append(out, cur.String())
+		cur.Reset()
+	}
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if esc {
+			cur.WriteByte(c)
+			esc = false
+			continue
+		}
+		switch {
+		case c == '\\' && !inQuot:
+			esc = true
+		case c == '"':
+			if inQuot && i+1 < len(body) && body[i+1] == '"' {
+				cur.WriteByte('"') // "" → 字面量双引号
+				i++
+			} else {
+				inQuot = !inQuot
+			}
+		case c == ',' && !inQuot:
+			flush()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if inQuot || esc {
+		return nil, false // 引号/转义未闭合 → 不是合法数组字面量
+	}
+	flush()
+	return out, true
 }
 
 // normalizeCell 驱动返回值 → JSON 友好类型（time/[]byte/nil 处理）。

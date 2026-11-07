@@ -111,17 +111,32 @@ func (a *API) CreatePortForwarding(c *gin.Context) {
 		return
 	}
 	// 公网 IP 归属校验（RLS + 显式租户条件）。
-	var publicAddress, gatewayNodeID string
-	err = row(ctx, tx, query.Select("address::text", "gateway_node_id").
+	// host() 去掩码：该地址随后会拼进 Agent 的 vm.nat payload（nft DNAT 目标），
+	// "1.2.3.4/32" 这种带前缀长度的形态在 nft 里不是合法单一地址。
+	// v0.9.6（M-06）：同时校验 state='active' 与网关节点一致性 ——
+	// 停用 IP/其他节点的 IP 不允许新建转发；网关与 VM 不同节点时 DNAT
+	// 会被下发到错误主机（转发静默不通）。
+	var publicAddress, gatewayNodeID, publicIPState string
+	err = row(ctx, tx, query.Select("host(address)", "gateway_node_id", "state").
 		From("kvmcloud_core.public_ips").
 		Where(sq.Eq{"id": request.PublicIPID.String(), "tenant_id": p.TenantID.String()}),
-		&publicAddress, &gatewayNodeID)
+		&publicAddress, &gatewayNodeID, &publicIPState)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "public_ip_not_found")
 		return
 	}
 	if err != nil {
 		databaseError(c, err)
+		return
+	}
+	if publicIPState != "active" {
+		fail(c, http.StatusConflict, "public_ip_disabled")
+		return
+	}
+	if gatewayNodeID != nodeID {
+		failWithDetails(c, http.StatusUnprocessableEntity, "gateway_node_mismatch",
+			gin.H{"reason": "公网 IP 登记在其它节点，VM 不在该节点上，转发不会生效",
+				"gateway_node_id": gatewayNodeID, "vm_node_id": nodeID})
 		return
 	}
 

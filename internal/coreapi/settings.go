@@ -151,13 +151,19 @@ func (a *API) settingPut(c context.Context, key string, value map[string]any) er
 
 // settingPutAudited 设置落库 + 审计（单事务；敏感操作可追溯）。
 // console_settings 无 RLS（平台级），审计 tenant 绑定平台租户。
+// 但 audit_logs 是 FORCE RLS 表：事务必须先绑定 app.tenant_id，否则审计
+// INSERT 被策略拒绝（M-04：历史上 TLS 上传等敏感操作审计静默丢失）。
 func (a *API) settingPutAudited(c context.Context, p Principal, key string,
 	value map[string]any, action, resourceName string) error {
 	body, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	tx, err := a.DB.BeginTx(c, &sql.TxOptions{})
+	platformTenant, err := uuid.Parse(coredb.PlatformTenantID)
+	if err != nil {
+		return err
+	}
+	tx, err := beginTenant(c, a.DB, platformTenant)
 	if err != nil {
 		return err
 	}

@@ -45,6 +45,7 @@ func TestIdentityNilTenantPrincipal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	api.PrincipalStatusFn = nil // 测试桩：不做主体状态 DB 查询
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/api/v1/settings/tls", nil)
 	api.Router().ServeHTTP(rec, req)

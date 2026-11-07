@@ -12,7 +12,6 @@ package coreapi
 // 有效未过期未撤销 → 还原 Principal）。007 的 api_key_auth_lookup 策略
 // 让该查询在未绑定租户时也能命中。
 
-
 import (
 	"context"
 	"crypto/rand"
@@ -48,7 +47,7 @@ var apiKeyScopesAllowed = map[string]bool{
 	"volumes:read": true, "volumes:write": true,
 	"nodes:read": true, "tenants:read": true,
 	"dashboard:read": true, "billing:read": true, "billing:write": true,
-	"audit:read": true,
+	"audit:read":    true,
 	"platform:read": true,
 }
 
@@ -137,9 +136,9 @@ func ResolveAPIKey(ctx context.Context, db *sql.DB, plain string) (Principal, bo
 // ---------------- 管理端点（控制台用，需 settings:write） ----------------
 
 type createAPIKeyRequest struct {
-	Name      string   `json:"name"`
-	Scopes    []string `json:"scopes"`
-	TTLHours  int      `json:"ttl_hours"` // 0 = 默认 365 天
+	Name     string   `json:"name"`
+	Scopes   []string `json:"scopes"`
+	TTLHours int      `json:"ttl_hours"` // 0 = 默认 365 天
 }
 
 // CreateAPIKey POST /api/v1/api-keys — 签发对接密钥（明文仅本次返回）。
@@ -167,12 +166,32 @@ func (a *API) CreateAPIKey(c *gin.Context) {
 	}
 	scopes := req.Scopes
 	if len(scopes) == 0 {
-		scopes = append([]string(nil), apiKeyScopesDefault...)
+		// 默认集合也要收敛到调用者权限内：调用者缺某 scope 时不能借"默认值"
+		// 拿到它（M-03 的另一半）。
+		scopes = make([]string, 0, len(apiKeyScopesDefault))
+		for _, s := range apiKeyScopesDefault {
+			if p.Scopes[s] {
+				scopes = append(scopes, s)
+			}
+		}
+		if len(scopes) == 0 {
+			failWithDetails(c, http.StatusForbidden, "invalid_api_key",
+				gin.H{"field": "scopes", "reason": "caller_has_no_assignable_scope"})
+			return
+		}
 	}
 	for _, s := range scopes {
 		if !apiKeyScopesAllowed[s] {
 			failWithDetails(c, http.StatusUnprocessableEntity, "invalid_api_key",
 				gin.H{"field": "scopes", "reason": "scope_not_allowed", "scope": s})
+			return
+		}
+		// 权限放大防护（M-03）：只能签发"自己已拥有"的 scope。
+		// 之前只对照全局白名单，于是任何持 settings:write 的调用方（含
+		// 不含 platform:read 的静态 console token）都能铸造更高权限的密钥。
+		if !p.Scopes[s] {
+			failWithDetails(c, http.StatusForbidden, "invalid_api_key",
+				gin.H{"field": "scopes", "reason": "scope_exceeds_caller", "scope": s})
 			return
 		}
 	}

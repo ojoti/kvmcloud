@@ -63,7 +63,19 @@
         </template>
       </div>
       <template v-if="authed">
-        <RouterView />
+        <!-- 页面级错误边界：某个页面渲染抛异常时只在该区域显示错误，
+             不再让整个视图区白屏（侧边栏仍在，可切到别的页面自救）。 -->
+        <div v-if="viewError" class="card" style="max-width:760px;">
+          <div class="label" style="color:var(--warn);">当前页面渲染失败</div>
+          <p class="muted" style="font-size:13px;">{{ viewError }}</p>
+          <div class="form-row" style="margin-bottom:0;">
+            <button class="btn" @click="resetViewError">重新加载此页</button>
+            <button class="btn ghost" @click="$router.push('/')">回仪表盘</button>
+          </div>
+        </div>
+        <RouterView v-else v-slot="{ Component }">
+          <component :is="Component" :key="routeKey" />
+        </RouterView>
       </template>
     </main>
   </div>
@@ -87,13 +99,29 @@
 </template>
 
 <script setup>
-import { ref, onMounted, computed, reactive } from 'vue'
+import { ref, onMounted, computed, reactive, onErrorCaptured, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { hasToken, setToken, setUnauthorizedHandler, api } from './api.js'
 import {
   toastState, confirmState, confirmAnswer, toastOk, toastErr, errText,
 } from './ui.js'
 
 const authed = ref(hasToken())
+
+// ---- 视图级错误边界 ----
+// Vue 默认行为：组件渲染期抛异常会卸载整棵子树 → 视图区变白（侧边栏尚在，
+// 看起来就是「黑屏」）。v0.9.4 的对接密钥页就是这样：后端把 text[] 返回成
+// 字符串，模板里 .join() 抛 TypeError，整页没了。
+const viewError = ref('')
+const routeKey = ref(0)
+const route = useRoute()
+onErrorCaptured((e) => {
+  viewError.value = errText(e, '页面渲染出错') +
+    '（此信息用于排查；可先切到其它页面，或点下方按钮重试）'
+  return false // 已处理，阻止继续冒泡
+})
+function resetViewError() { viewError.value = ''; routeKey.value++ }
+watch(() => route.fullPath, () => { viewError.value = '' })
 const username = ref('')
 const password = ref('')
 const tokenInput = ref('')

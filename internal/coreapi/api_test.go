@@ -82,10 +82,11 @@ func (t scriptTx) Rollback() error {
 }
 func (s *sqlScript) next(sqlText string, args []driver.NamedValue, isQuery bool) (sqlStep, error) {
 	s.t.Helper()
-	if !s.active || len(s.steps) == 0 {
-		s.t.Errorf("unexpected SQL outside the expected transaction: %s", sqlText)
+	if len(s.steps) == 0 {
+		s.t.Errorf("no expected SQL step for: %s", sqlText)
 		return sqlStep{}, errors.New("unexpected SQL")
 	}
+	// 事务内外的语句都按声明顺序消费（nodeAuth 中间件在事务外查节点凭据）。
 	step := s.steps[0]
 	s.steps = s.steps[1:]
 	if step.query != isQuery || !strings.Contains(sqlText, step.contains) {
@@ -174,6 +175,29 @@ func (r *memoryRedis) Eval(_ context.Context, script string, keys []string, args
 	if r.err != nil {
 		return nil, r.err
 	}
+	// 登录失败计数（INCR + 首次 EXPIRE）：只关心返回值语义，TTL 略。
+	if script == luaLoginFail && len(keys) == 1 {
+		var n int64
+		if raw, ok := r.items[keys[0]]; ok {
+			for _, ch := range raw {
+				if ch < '0' || ch > '9' {
+					n = 0
+					break
+				}
+				n = n*10 + int64(ch-'0')
+			}
+		}
+		n++
+		r.items[keys[0]] = itoa64(n)
+		return n, nil
+	}
+	// 会话删除 / 计数清零：删除键并返回 1。
+	if script == luaSessionDel && len(keys) >= 1 {
+		for _, k := range keys {
+			delete(r.items, k)
+		}
+		return int64(1), nil
+	}
 	if script != consumeJoinScript || len(keys) != 1 || len(args) != 3 {
 		return nil, errors.New("unexpected Lua script")
 	}
@@ -217,6 +241,9 @@ func testAPI(t *testing.T, steps []sqlStep, scopes ...string) (*API, *sqlScript,
 		t.Fatal(err)
 	}
 	api.Now = func() time.Time { return testNow }
+	// 测试桩不做主体禁用状态查询（identity 的 M-12 检查依赖真实 DB，
+	// 这里置 nil 保持既有 SQL 序列断言不变；状态检查自身的单测独立覆盖）。
+	api.PrincipalStatusFn = nil
 	return api, script, cache
 }
 

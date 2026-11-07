@@ -23,6 +23,8 @@ import (
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/gin-gonic/gin"
+
+	"github.com/kvm-cloud/platform/internal/coredb"
 	"github.com/google/uuid"
 )
 
@@ -478,6 +480,14 @@ func (a *API) TopupWallet(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// 充值只允许平台管理员执行（v0.9.6，H-07）：此前任何持 billing:write 的
+	// 主体（含租户自己的 billing 角色与对接密钥）都能凭空给自己加余额。
+	// 平台管理员代充 = 线下收款后的入账动作；在线支付网关接入前不存在
+	// "租户自助充值"这个合法入口。
+	if p.TenantID.String() != coredb.PlatformTenantID {
+		fail(c, http.StatusForbidden, "topup_platform_only")
+		return
+	}
 	currency := strings.ToUpper(strings.TrimSpace(c.Param("currency")))
 	if len(currency) != 3 {
 		failWithDetails(c, http.StatusUnprocessableEntity, "invalid_currency",
@@ -496,6 +506,13 @@ func (a *API) TopupWallet(c *gin.Context) {
 	if req.AmountMinor <= 0 || req.AmountMinor > 100_000_000_00 {
 		failWithDetails(c, http.StatusUnprocessableEntity, "invalid_topup",
 			gin.H{"field": "amount_minor", "reason": "must_be_positive_and_reasonable"})
+		return
+	}
+	// external_ref 必填（对账凭证）：与迁移 012 的唯一索引配合，
+	// 同一笔支付流水只能入账一次 —— 重复提交同一 ref 直接 409。
+	if strings.TrimSpace(req.ExternalRef) == "" {
+		failWithDetails(c, http.StatusUnprocessableEntity, "invalid_topup",
+			gin.H{"field": "external_ref", "reason": "required（支付流水/凭证号）"})
 		return
 	}
 	if len(req.ExternalRef) > 128 || len(req.Note) > 512 {
@@ -550,8 +567,9 @@ func (a *API) TopupWallet(c *gin.Context) {
 		return
 	}
 	if _, err = exec(ctx, tx, query.Insert("kvmcloud_core.billing_ledger").
-		Columns("id", "tenant_id", "currency", "amount_minor", "kind").
-		Values(ledgerID.String(), p.TenantID.String(), currency, req.AmountMinor, "topup")); err != nil {
+		Columns("id", "tenant_id", "currency", "amount_minor", "kind", "external_ref").
+		Values(ledgerID.String(), p.TenantID.String(), currency, req.AmountMinor, "topup",
+			strings.TrimSpace(req.ExternalRef))); err != nil {
 		databaseError(c, err)
 		return
 	}

@@ -36,9 +36,9 @@ var nodeIfaceRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,14}$`)
 
 // nodeNetworkRequest PUT /api/v1/nodes/{id}/network 请求体。
 type nodeNetworkRequest struct {
-	Mode       string `json:"mode"`        // nat | bridge
-	PublicIP   string `json:"public_ip"`   // 可空（桥接或纯内网）
-	WANIFace   string `json:"wan_iface"`   // 可空（bridge 模式不用）
+	Mode         string `json:"mode"`        // nat | bridge
+	PublicIP     string `json:"public_ip"`   // 可空（桥接或纯内网）
+	WANIFace     string `json:"wan_iface"`   // 可空（bridge 模式不用）
 	PublicIPNote string `json:"description"` // 可选备注，写入 public_ips.description
 }
 
@@ -99,8 +99,9 @@ func (a *API) GetNodeNetwork(c *gin.Context) {
 		return
 	}
 	// 该节点已登记的公网 IP（端口转发页数据源）。
+	// host() 去掉 inet 掩码，否则界面显示成 1.2.3.4/32。
 	rows, err := a.DB.QueryContext(ctx,
-		"SELECT id, address::text, state, COALESCE(description,'') FROM kvmcloud_core.public_ips "+
+		"SELECT id, host(address), state, COALESCE(description,'') FROM kvmcloud_core.public_ips "+
 			"WHERE gateway_node_id = $1 AND tenant_id = $2 ORDER BY address",
 		nodeID.String(), p.TenantID.String())
 	if err != nil {
@@ -229,6 +230,15 @@ type createPublicIPRequest struct {
 	Description   string `json:"description"`
 }
 
+// isInCGNAT 100.64.0.0/10（RFC 6598 运营商级 NAT）：不可路由的"伪公网"。
+func isInCGNAT(addr netip.Addr) bool {
+	if !addr.Is4() {
+		return false
+	}
+	b := addr.As4()
+	return b[0] == 100 && b[1] >= 64 && b[1] <= 127
+}
+
 // CreatePublicIP POST /api/v1/public-ips — 显式登记公网 IPv4（管理员）。
 func (a *API) CreatePublicIP(c *gin.Context) {
 	p, ok := principal(c, "settings:write", true)
@@ -240,7 +250,11 @@ func (a *API) CreatePublicIP(c *gin.Context) {
 		return
 	}
 	addr, err := netip.ParseAddr(strings.TrimSpace(req.Address))
-	if err != nil || !addr.Is4() || addr.IsLoopback() || addr.IsPrivate() || addr.IsUnspecified() {
+	// v0.9.6（M-06）：补拒绝链路本地（169.254）、组播/保留段与 CGNAT
+	//（100.64/10，运营商 NAT 不可能作为公网转发出口）。
+	if err != nil || !addr.Is4() || addr.IsLoopback() || addr.IsPrivate() ||
+		addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() || addr.Is4In6() || isInCGNAT(addr) {
 		failWithDetails(c, http.StatusUnprocessableEntity, "invalid_public_ip",
 			gin.H{"field": "address", "reason": "must_be_public_ipv4"})
 		return

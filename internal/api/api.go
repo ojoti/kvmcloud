@@ -77,58 +77,69 @@ func (s *Server) Router() *gin.Engine {
 
 	r.GET("/healthz", func(c *gin.Context) {
 		if err := s.st.Ping(c.Request.Context()); err != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "db_unreachable", "error": err.Error()})
+			// 只给状态码，不透出 err 细节（L-01：DB 错误可能含主机/表名）；
+			// 具体原因在服务端日志，鉴权后的 /api/v1/control-plane/status 也有。
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "db_unreachable"})
 			return
 		}
-		// core_api 状态对运维很关键：降级时控制台登录与大部分端点都不可用，
-		// 但此前只有服务端日志可见，外部无从判断（v0.9.3 暴露到这里）。
+		// core_api 状态对运维很关键：降级时控制台登录与大部分端点都不可用。
+		// v0.9.6（L-01）：core_api_error 的内部细节不再进公开响应——它可能
+		// 含 DB 主机/schema 名等指纹；details 移到鉴权后的 control-plane/status。
 		coreState := "mounted"
 		body := gin.H{"status": "ok", "version": s.version, "time": time.Now().UTC(),
 			"core_api": coreState}
 		if s.core == nil {
 			body["core_api"] = "disabled"
-			if s.coreErr != "" {
-				body["core_api_error"] = s.coreErr
-			}
 		}
 		c.JSON(http.StatusOK, body)
 	})
 
 	api := r.Group("/api/v1")
 	{
-		// 节点
-		api.GET("/nodes", s.listNodes)
-		api.GET("/nodes/:id", s.getNode)
-		api.POST("/nodes", s.createNode)
-		api.PUT("/nodes/:id/ratios", s.setNodeRatios)   // 超开比调优
-		api.PUT("/nodes/:id/region", s.setNodeRegion)   // 位置标签（仪表盘地图定位）
-		api.GET("/nodes/:id/watermarks", s.nodeWatermarks)
+		// legacy 管理面（v0.9.6 加认证，C-01）：此前与 Agent 端点同组裸奔，
+		// 匿名即可读节点/VM 清单、改超开比、建池。现在统一要求 coreapi 凭据
+		// （控制台会话 / 静态令牌 / API Key）。
+		guarded := api.Group("", s.requireCoreAuth())
+		{
+			// 节点
+			guarded.GET("/nodes", s.listNodes)
+			guarded.GET("/nodes/:id", s.getNode)
+			guarded.POST("/nodes", s.createNode)
+			guarded.PUT("/nodes/:id/ratios", s.setNodeRatios) // 超开比调优
+			guarded.PUT("/nodes/:id/region", s.setNodeRegion) // 位置标签（仪表盘地图定位）
+			guarded.GET("/nodes/:id/watermarks", s.nodeWatermarks)
 
-		// 经典模式 VM（public schema）只读可见；创建/生命周期走新架构 coreapi
-		//（POST /vms、任务轮询等由 SetCoreAPI 注入后挂载）。
-		api.GET("/legacy/vms", s.listVMs)
+			// 经典模式 VM（public schema）只读可见；创建/生命周期走新架构 coreapi
+			//（POST /vms、任务轮询等由 SetCoreAPI 注入后挂载）。
+			guarded.GET("/legacy/vms", s.listVMs)
 
-		// Agent 内部 API：建机任务拉取与结果回报（见 agent.go）
-		api.GET("/agent/tasks/pending", s.agentPendingTasks)
-		api.POST("/agent/tasks/report", s.agentReportTask)
+			// 共享带宽池
+			guarded.POST("/pools", s.createPool)
+			guarded.GET("/pools", s.listPools)
+			guarded.GET("/pools/:id", s.getPool)
 
-		// 共享带宽池
-		api.POST("/pools", s.createPool)
-		api.GET("/pools", s.listPools)
-		api.GET("/pools/:id", s.getPool)
+			// 端口带宽策略（三场景之一：创建时保障总量校验）
+			guarded.POST("/policies", s.createPolicy)
+			guarded.GET("/policies", s.listPolicies)
+			guarded.GET("/policies/:id", s.getPolicy)
 
-		// 端口带宽策略（三场景之一：创建时保障总量校验）
-		api.POST("/policies", s.createPolicy)
-		api.GET("/policies", s.listPolicies)
-		api.GET("/policies/:id", s.getPolicy)
+			// 借用仲裁（场景 2/3）与回收
+			guarded.POST("/policies/:id/borrow", s.requestBorrow)
+			guarded.POST("/policies/:id/release", s.releaseBorrow)
+			guarded.GET("/events", s.listEvents)
 
-		// 借用仲裁（场景 2/3）与回收
-		api.POST("/policies/:id/borrow", s.requestBorrow)
-		api.POST("/policies/:id/release", s.releaseBorrow)
-		api.GET("/events", s.listEvents)
+			// 超开水位告警
+			guarded.GET("/alerts", s.listAlerts)
+		}
 
-		// 超开水位告警
-		api.GET("/alerts", s.listAlerts)
+		// Agent 内部 API：建机任务拉取与结果回报（见 agent.go）。
+		// coreapi 在位时走节点凭据校验（X-Node-Secret，兼容未 enroll 的存量
+		// Agent）；coreapi 降级时保持旧行为（整体降级场景）。
+		agentAPI := api.Group("")
+		{
+			agentAPI.GET("/agent/tasks/pending", s.agentPendingTasks)
+			agentAPI.POST("/agent/tasks/report", s.agentReportTask)
+		}
 	}
 	if s.core != nil {
 		s.core.Register(api)
@@ -139,6 +150,25 @@ func (s *Server) Router() *gin.Engine {
 	}
 	s.mountWebUI(r)
 	return r
+}
+
+// requireCoreAuth legacy 管理面认证（v0.9.6，C-01）。
+// 委托 coreapi 的统一鉴权（控制台会话 / 静态令牌 / API Key）。
+// coreapi 降级时返回 503：无鉴权的管理面不能因为降级而重新变成匿名可达。
+func (s *Server) requireCoreAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if s.core == nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error": gin.H{"code": "core_api_unavailable",
+					"message": "核心服务未就绪，legacy 管理面已关闭匿名访问"}})
+			return
+		}
+		if !s.core.Authorize(c) {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		c.Next()
+	}
 }
 
 // registerCoreUnavailable 在 coreapi 降级时注册明确错误响应（v0.9.3）。
@@ -201,6 +231,13 @@ func (s *Server) mountWebUI(r *gin.Engine) {
 		// 浏览器会把相对路径解析成 `/kc-xxxx/assets/...`，而嵌入的 FS 里
 		// 只有 `assets/...` —— 不剥前缀就找不到（v0.9.2 白屏修复）。
 		if name, found := resolveStatic(webFS, reqPath, s.uiPrefix); found {
+			// 隐身模式（L-02）：index.html 只能经 <prefix>/ 进入 —— 直接访问
+			// /index.html 会绕过随机前缀把面板暴露给扫描器。
+			if hasUIPrefix && name == "index.html" && !strings.HasPrefix(reqPath, s.uiPrefix+"/") &&
+				reqPath != s.uiPrefix && reqPath != s.uiPrefix+"/" {
+				c.JSON(http.StatusNotFound, gin.H{"error": "no such resource"})
+				return
+			}
 			serveEmbedded(c, webFS, name)
 			return
 		}
@@ -267,7 +304,7 @@ func looksLikeAsset(p string) bool {
 	return strings.Contains(base, ".")
 }
 
-// serveEmbedded 从嵌入 FS 输出文件（显式 MIME + 分级缓存）。
+// serveEmbedded 从嵌入 FS 输出文件（显式 MIME + 分级缓存 + 安全头）。
 func serveEmbedded(c *gin.Context, webFS fs.FS, name string) {
 	data, err := fs.ReadFile(webFS, name)
 	if err != nil {
@@ -278,6 +315,11 @@ func serveEmbedded(c *gin.Context, webFS fs.FS, name string) {
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
+	// 安全头（v0.9.6，L-02）：nosniff 防 MIME 混淆型 XSS；DENY 防点击劫持；
+	// Referrer-Policy 防隐身前缀经 Referer 泄露。HSTS 由 TLS 监听层加。
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("X-Frame-Options", "DENY")
+	c.Header("Referrer-Policy", "no-referrer")
 	// 带内容 hash 的构建产物可长缓存；index.html 必须不缓存，
 	// 否则升级后浏览器仍加载旧资源清单。
 	if name == "index.html" {
@@ -299,7 +341,15 @@ func (s *Server) ListenAndServeTLS(ctx context.Context, addr string) error {
 	if s.tls == nil {
 		return nil
 	}
-	srv := &http.Server{Addr: addr, Handler: s.Router(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second,
+	// HSTS（H-02）：HTTPS 响应声明"一年内本主机只用 https"，
+	// 防 SSL-strip 把管理员降级到明文监听。
+	hsts := func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+			h.ServeHTTP(w, r)
+		})
+	}
+	srv := &http.Server{Addr: addr, Handler: hsts(s.Router()), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: s.tls.GetCertificate}}
 	go func() {
 		<-ctx.Done()
@@ -316,8 +366,28 @@ func (s *Server) ListenAndServeTLS(ctx context.Context, addr string) error {
 }
 
 // ListenAndServe 阻塞提供 HTTP 服务。
+// 内置 HTTPS 已就绪时（H-02）：浏览器入口（非 /api/、非 /healthz 的 GET）
+// 301 到 https 同路径 —— 防管理员停在明文会话；/api/ 不跳（Agent 明文通道
+// 兼容，POST 跳转会破坏语义），/healthz 不跳（探活）。
 func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
-	srv := &http.Server{Addr: addr, Handler: s.Router(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
+	var handler http.Handler = s.Router()
+	if s.tls != nil && s.tls.Enabled() {
+		// 跳转目标主机：优先证书域名（公网可信）；无域名则不跳
+		//（https 的 IP 访问会证书告警，跳了反而吓用户，保持原路径可用）。
+		domain := s.tls.Status().Domain
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && !strings.HasPrefix(r.URL.Path, "/api/") &&
+				r.URL.Path != "/healthz" && domain != "" {
+				target := *r.URL
+				target.Scheme = "https"
+				target.Host = domain
+				http.Redirect(w, r, target.String(), http.StatusMovedPermanently)
+				return
+			}
+			s.Router().ServeHTTP(w, r)
+		})
+	}
+	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

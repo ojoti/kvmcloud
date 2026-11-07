@@ -42,7 +42,16 @@ const (
 	bcryptCost      = 12
 	loginFailMax    = 5
 	loginLockWindow = 15 * time.Minute
+	// 单 IP 维度阈值更宽松：同一 NAT 出口常有多个合法用户，
+	// 太紧会误伤；但足以挡住"换用户名刷爆"的来源。
+	loginIPFailMax = 30
 )
+
+// dummyBcryptHash 用于"用户不存在"分支的等时校验。
+// bcrypt 的耗时由 cost 决定、与输入无关，对任意口令比一次即可让
+// 存在/不存在用户的分支耗时接近，消除用户名枚举的时序侧信道。
+// 这是固定测试向量，不含任何真实凭据。
+const dummyBcryptHash = "$2a$12$C6UzMDM.H6dfI/f/IKcEe.7Pz0eC4YQZ0ZLBnF0mPJ0lK0Q6n8XEi"
 
 // 登录限速：INCR + 首次 EXPIRE（原子）。
 const luaLoginFail = `local c = redis.call('INCR', KEYS[1])
@@ -82,33 +91,100 @@ func loginFailKey(username string) string {
 	return "kvmcloud:login-fail:v1:" + hex.EncodeToString(sum[:])
 }
 
+// loginFailIPKey 按来源 IP 计数的失败键（与用户名键分离，双维度限速）。
+func loginFailIPKey(ip string) string {
+	return "kvmcloud:login-fail-ip:v1:" + ip
+}
+
+// clientIP 取请求来源地址（gin 已按可信代理设置解析）。
+func clientIP(c *gin.Context) string {
+	ip := c.ClientIP()
+	if ip == "" {
+		return "unknown"
+	}
+	return ip
+}
+
+// loginBlocked 判断是否处于锁定期（只读检查，不写计数）。
+// 用户名维度与 IP 维度任一超阈值即拒绝。
+func (a *API) loginBlocked(ctx context.Context, username, ip string) bool {
+	read := func(key string, max int64) bool {
+		raw, err := a.Redis.Get(ctx, key)
+		if err != nil {
+			return false // Redis 不可用时不阻断登录（可用性优先，鉴权仍靠 bcrypt）
+		}
+		var n int64
+		for _, ch := range raw {
+			if ch < '0' || ch > '9' {
+				return false
+			}
+			n = n*10 + int64(ch-'0')
+		}
+		return n >= max
+	}
+	return read(loginFailKey(username), loginFailMax) || read(loginFailIPKey(ip), loginIPFailMax)
+}
+
+// noteLoginFailure 记一次失败（两个维度都记）。
+// 只在"密码确实错误"时调用——历史上每次请求（含成功）都先自增，
+// 导致匿名 6 次请求就能把 admin 锁死 15 分钟（M-02）。
+func (a *API) noteLoginFailure(ctx context.Context, username, ip string) {
+	win := int(loginLockWindow.Seconds())
+	_, _ = a.Redis.Eval(ctx, luaLoginFail, []string{loginFailKey(username)}, win)
+	_, _ = a.Redis.Eval(ctx, luaLoginFail, []string{loginFailIPKey(ip)}, win)
+}
+
+// clearLoginFailures 登录成功后清两个维度的计数。
+func (a *API) clearLoginFailures(ctx context.Context, username, ip string) {
+	_, _ = a.Redis.Eval(ctx, luaSessionDel, []string{loginFailKey(username)})
+	_, _ = a.Redis.Eval(ctx, luaSessionDel, []string{loginFailIPKey(ip)})
+}
+
 // roleScopesVersion scope 集合的版本号。角色 scope 有增删时递增：
 // 旧会话（版本落后）在下次请求即被判失效，强制重新登录拿到新 scope——
 // 避免"升级后老会话缺新权限，页面莫名 403"。
-const roleScopesVersion = 2
+// v3：owner 拆分平台级 scope（H-09），旧 owner 会话登录重取。
+const roleScopesVersion = 3
 
-// roleScopes membership 角色 → scope 全集。
+// platformOnlyScopes 仅平台租户（平台管理员）可持有的 scope：
+//   - platform:read   跨租户对账/平台数据
+//   - settings:*      全局 TLS/系统设置（影响整面）
+//   - nodes:enroll    签发节点接入令牌（可注册任意节点）
+//
+// 租户 owner 持有它们 = 租户管理员能替换全平台证书/读全部租户账务（H-09）。
+var platformOnlyScopes = []string{"platform:read", "settings:read", "settings:write", "nodes:enroll"}
+
+// roleScopes membership 角色 → scope 全集（tenantID 用于平台管理员附加）。
 // 注意：新增/使用的 scope 必须在对应角色里出现，否则 handler 的
 // principal(c, "<scope>") 会 403——历史上 owner 漏了 volumes:read 导致
 // 云盘页 403（见 v0.6.1）。
-func roleScopes(role string) []string {
+// 平台租户（PlatformTenantID）的主体附加 platformOnlyScopes；其他租户的
+// owner/operator 只拿租户级 scope。
+func roleScopes(role, tenantID string) []string {
+	var base []string
 	switch role {
 	case "owner":
-		return []string{"vms:write", "vms:read", "nodes:enroll", "nodes:read", "tenants:read",
+		base = []string{"vms:write", "vms:read", "nodes:read", "tenants:read",
 			"images:read", "images:write", "dashboard:read", "billing:write", "billing:read",
-			"audit:read", "volumes:read", "volumes:write", "bandwidth:priority:high",
-			"settings:read", "settings:write", "platform:read"}
+			"audit:read", "volumes:read", "volumes:write", "bandwidth:priority:high"}
 	case "operator":
-		return []string{"vms:write", "vms:read", "nodes:read", "tenants:read",
+		base = []string{"vms:write", "vms:read", "nodes:read", "tenants:read",
 			"images:read", "images:write", "dashboard:read", "billing:read",
 			"audit:read", "volumes:read", "volumes:write"}
 	case "viewer":
-		return []string{"vms:read", "nodes:read", "tenants:read", "images:read",
+		base = []string{"vms:read", "nodes:read", "tenants:read", "images:read",
 			"dashboard:read", "billing:read", "audit:read", "volumes:read"}
 	case "billing":
-		return []string{"billing:read", "billing:write", "dashboard:read"}
+		base = []string{"billing:read", "billing:write", "dashboard:read"}
+	default:
+		return nil
 	}
-	return nil
+	// 平台附加只给 owner（平台管理员的成员关系角色）：
+	// viewer/operator/billing 即使在平台租户下也不该拿到 settings:write。
+	if tenantID == coredb.PlatformTenantID && role == "owner" {
+		base = append(append([]string{}, base...), platformOnlyScopes...)
+	}
+	return base
 }
 
 // hashPassword bcrypt（cost 12）。
@@ -140,14 +216,13 @@ func (a *API) Login(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
+	ip := clientIP(c)
 
-	// 限速：锁定期内直接 429（不查库，不暴露账号存在性差异）。
-	if n, err := a.Redis.Eval(ctx, luaLoginFail, []string{loginFailKey(req.Username)},
-		int(loginLockWindow.Seconds())); err == nil {
-		if count, ok := n.(int64); ok && count > loginFailMax {
-			fail(c, http.StatusTooManyRequests, "login_locked")
-			return
-		}
+	// 限速：锁定期内直接 429（只读检查，不自增——自增即会被匿名请求滥用）。
+	// 用户名维度挡定向爆破，IP 维度挡"换用户名刷爆"（M-02）。
+	if a.loginBlocked(ctx, req.Username, ip) {
+		fail(c, http.StatusTooManyRequests, "login_locked")
+		return
 	}
 
 	p, err := a.verifyPassword(ctx, req.Username, req.Password)
@@ -159,10 +234,11 @@ func (a *API) Login(c *gin.Context) {
 			fail(c, http.StatusServiceUnavailable, "auth_backend_unavailable")
 			return
 		}
-		if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, errBadCredentials) && !errors.Is(err, errPrincipalDisabled) {
-			// 其余业务性拒绝：计一次失败（用户不存在与密码错误同语义，防枚举）。
-			_, _ = a.Redis.Eval(ctx, luaLoginFail, []string{loginFailKey(req.Username)},
-				int(loginLockWindow.Seconds()))
+		// 只在"确实是凭据问题"时计数：用户不存在 / 密码错 / 账号禁用 / 未设密码。
+		// 后端故障与审计异常不计（否则运维一故障就把管理员锁在门外）。
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errBadCredentials) ||
+			errors.Is(err, errPrincipalDisabled) || errors.Is(err, errNoPasswordSet) {
+			a.noteLoginFailure(ctx, req.Username, ip)
 		}
 		fail(c, http.StatusUnauthorized, "invalid_credentials")
 		return
@@ -173,8 +249,8 @@ func (a *API) Login(c *gin.Context) {
 		fail(c, http.StatusServiceUnavailable, "session_unavailable")
 		return
 	}
-	// 成功登录清失败计数。
-	_, _ = a.Redis.Eval(ctx, luaSessionDel, []string{loginFailKey(req.Username)})
+	// 成功登录清两个维度的失败计数。
+	a.clearLoginFailures(ctx, req.Username, ip)
 	// 审计（append-only）：actor = 登录主体。
 	if err := a.auditNoTx(ctx, p, "logins", "principal", p.ID); err != nil {
 		// 审计失败不阻断登录（append-only 表不可用属部署级异常，已记日志层）。
@@ -187,9 +263,9 @@ func (a *API) Login(c *gin.Context) {
 
 // errBadCredentials / errPrincipalDisabled 业务性拒绝（与后端故障区分）。
 var (
-	errBadCredentials     = errors.New("password mismatch")
-	errPrincipalDisabled  = errors.New("principal disabled")
-	errNoPasswordSet      = errors.New("no password set")
+	errBadCredentials    = errors.New("password mismatch")
+	errPrincipalDisabled = errors.New("principal disabled")
+	errNoPasswordSet     = errors.New("no password set")
 )
 
 // isBackendFailure 判断错误是否属"后端不可用"（连接/权限/表缺失），
@@ -206,7 +282,7 @@ func isBackendFailure(err error) bool {
 	if errors.As(err, &pe) {
 		switch pe.Code {
 		case "42P01", "3F000", // undefined_table / invalid_schema_name
-			"42501", // insufficient_privilege
+			"42501",                                              // insufficient_privilege
 			"08000", "08003", "08006", "08001", "08004", "08007": // connection exceptions
 			return true
 		}
@@ -226,6 +302,9 @@ func (a *API) verifyPassword(ctx context.Context, username, password string) (Pr
 		"SELECT id, password_hash, disabled_at FROM kvmcloud_core.principals WHERE username = $1",
 		username).Scan(&id, &hash, &disabled)
 	if err != nil {
+		// 等时处理（M-01）：用户不存在时也跑一次 bcrypt，使两条分支耗时接近，
+		// 避免攻击者按响应时间枚举账号。耗时与口令内容无关，只为消耗同等 CPU。
+		_ = bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(password))
 		return Principal{}, err // sql.ErrNoRows → 上层按失败计数
 	}
 	if disabled.Valid {
@@ -262,7 +341,7 @@ func (a *API) verifyPassword(ctx context.Context, username, password string) (Pr
 		return Principal{}, err
 	}
 	scopes := map[string]bool{}
-	for _, s := range roleScopes(role) {
+	for _, s := range roleScopes(role, tenantID) {
 		scopes[s] = true
 	}
 	return Principal{ID: id, TenantID: tid, Scopes: scopes, Username: username, Role: role}, nil
@@ -396,12 +475,23 @@ func sortedScopes(m map[string]bool) []string {
 
 // auditNoTx 无事务审计（登录等非业务事务路径；append-only 单条 INSERT）。
 func (a *API) auditNoTx(ctx context.Context, p Principal, action, resourceType string, resourceID uuid.UUID) error {
-	_, err := a.DB.ExecContext(ctx,
-		"INSERT INTO kvmcloud_core.audit_logs (id, tenant_id, actor_id, request_id, action, resource_type, resource_id, outcome, safe_metadata) "+
-			"VALUES ($1, $2, $3, $4, $5, $6, $7, 'accepted', '{}'::jsonb)",
-		uuid.NewString(), p.TenantID.String(), p.ID.String(), uuid.NewString(),
-		action, resourceType, resourceID.String())
-	return err
+	// audit_logs 是 FORCE RLS 表，策略要求 app.tenant_id 与行匹配。
+	// 裸 ExecContext 没有绑定 GUC → INSERT 被策略拒绝，且调用方吞掉错误，
+	// 于是登录/TLS 审计长期静默丢失（M-04）。这里显式在事务内绑定租户。
+	tx, err := beginTenant(ctx, a.DB, p.TenantID)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// 该路径没有 HTTP 上下文（登录成功/CLI），request_id 生成独立值。
+	if _, err = exec(ctx, tx, query.Insert("kvmcloud_core.audit_logs").
+		Columns("id", "tenant_id", "actor_id", "request_id", "action",
+			"resource_type", "resource_id", "outcome", "safe_metadata").
+		Values(uuid.NewString(), p.TenantID.String(), p.ID.String(), uuid.NewString(),
+			action, resourceType, resourceID.String(), "accepted", "{}")); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetPassword 重置密码（CLI/管理路径）：写哈希 + bump epoch（旧会话全体失效）。

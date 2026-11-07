@@ -52,12 +52,9 @@ fetch "$RAW/install.sh"          "$ROOT/install.sh"
 fetch "$RAW/install-overseas.sh" "$ROOT/install-overseas.sh"
 for f in kvmcloud-control_linux_amd64.tar.gz kvmcloud-control_linux_arm64.tar.gz \
          kvmcloud-agent_linux_amd64.tar.gz kvmcloud-agent_linux_arm64.tar.gz; do
-    # 离线优先：/tmp 预传包（SFTP/内网拷贝）直接使用
-    if [[ -s "/tmp/kc-pkg-$f" ]]; then
-        mv "/tmp/kc-pkg-$f" "$ROOT/dist/$V/$f"
-        info "使用预传包 $f"
-        continue
-    fi
+    # 只从发行页拉取。历史实现在此接受 /tmp/kc-pkg-<资产名> 预置包并直接
+    # mv 进 dist/ 再写入"官方" checksums —— CDN 主机上任一本地用户都能投毒，
+    # 且校验和由被控端现算，无法发现（C-06）。离线分发请改用已签名产物。
     info "拉取 $f"
     fetch "${API}/releases/${V}/attach_files?filename=${f}" "$ROOT/dist/$V/$f" \
         || fetch "https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/download/${V}/${f}" "$ROOT/dist/$V/$f" \

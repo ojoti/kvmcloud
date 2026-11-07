@@ -418,21 +418,21 @@ func (a *API) CreateVM(c *gin.Context) {
 	// mac（DB 权威值，替代 Agent 侧按 VMID 推导）、local_image_storage_ref
 	// （本地镜像路径）、bridge（节点网络配置）。
 	payload, _, err := digestJSON(struct {
-		EventID      uuid.UUID       `json:"event_id"`
-		TaskID       uuid.UUID       `json:"task_id"`
-		TenantID     uuid.UUID       `json:"tenant_id"`
-		NodeID       string          `json:"node_id"`
-		VMID         uuid.UUID       `json:"vm_id"`
-		NICID        uuid.UUID       `json:"nic_id"`
-		RootVolumeID uuid.UUID       `json:"root_volume_id"`
-		Generation   int64           `json:"generation"`
-		Kind         string          `json:"kind"`
-		MAC          string          `json:"mac"`
-		PrivateIPv4  string          `json:"private_ipv4,omitempty"`
-		LocalImageID string          `json:"local_image_id,omitempty"`
-		LocalImageRef string         `json:"local_image_storage_ref,omitempty"`
-		Bridge       string          `json:"bridge,omitempty"`
-		Spec         CreateVMRequest `json:"spec"`
+		EventID       uuid.UUID       `json:"event_id"`
+		TaskID        uuid.UUID       `json:"task_id"`
+		TenantID      uuid.UUID       `json:"tenant_id"`
+		NodeID        string          `json:"node_id"`
+		VMID          uuid.UUID       `json:"vm_id"`
+		NICID         uuid.UUID       `json:"nic_id"`
+		RootVolumeID  uuid.UUID       `json:"root_volume_id"`
+		Generation    int64           `json:"generation"`
+		Kind          string          `json:"kind"`
+		MAC           string          `json:"mac"`
+		PrivateIPv4   string          `json:"private_ipv4,omitempty"`
+		LocalImageID  string          `json:"local_image_id,omitempty"`
+		LocalImageRef string          `json:"local_image_storage_ref,omitempty"`
+		Bridge        string          `json:"bridge,omitempty"`
+		Spec          CreateVMRequest `json:"spec"`
 	}{eventID, taskID, p.TenantID, nodeID, vmID, nicID, volumeID, 1, "vm.create",
 		mac, privateIPv4, localImageID, localImageStorageRef, nodeBridge, request})
 	if err != nil {

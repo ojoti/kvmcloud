@@ -175,7 +175,7 @@
       <tbody>
         <tr v-for="k in keys" :key="k.id">
           <td>{{ k.name || '—' }}</td>
-          <td class="mono" style="font-size:11px;">{{ (k.scopes || []).join(' ') }}</td>
+          <td class="mono" style="font-size:11px;">{{ scopeText(k.scopes) }}</td>
           <td class="mono" style="font-size:12px;">{{ fmtDate(k.expires_at) }}</td>
           <td class="mono" style="font-size:12px;">{{ k.last_used_at ? fmtDate(k.last_used_at) : '从未' }}</td>
           <td>
@@ -221,8 +221,15 @@ const netErr = ref('')
 
 async function loadNodes() {
   try {
-    const d = await api.list('/api/v1/node-overviews')
+    // schedulable=1：排除 seed 的控制面占位节点（control-plane 不跑虚拟机，
+    // 把公网 IP 登记到它上面会导致 NAT 转发下发不到真实主机）。
+    const d = await api.list('/api/v1/node-overviews?schedulable=1')
     nodes.value = d && d.items ? d.items : (d || [])
+    // 已选节点在新列表里不存在（例如被移除）时清空，避免后续请求打到错误节点。
+    if (netNodeId.value && !nodes.value.some(n => n.id === netNodeId.value)) {
+      netNodeId.value = ''
+      nodePublicIPs.value = []
+    }
     if (!netNodeId.value && nodes.value.length) {
       netNodeId.value = nodes.value[0].id
       await loadNodeNetwork()
@@ -287,6 +294,18 @@ const keyErr = ref('')
 const copied = ref(false)
 
 const isExpired = k => k.expires_at && new Date(k.expires_at) < new Date()
+
+// scopeText 兼容三种形态：正常数组、后端误给 Postgres 数组字面量字符串、
+// 缺失/其他类型。渲染函数里绝不能假设是数组——一旦抛异常整个页面白屏
+// （v0.9.4 的对接密钥黑屏就是 .join 打在字符串上）。
+function scopeText(v) {
+  if (Array.isArray(v)) return v.join(' ')
+  if (typeof v === 'string') {
+    const s = v.trim().replace(/^\{|\}$/g, '')
+    return s ? s.split(',').map(x => x.replace(/^"|"$/g, '').trim()).filter(Boolean).join(' ') : ''
+  }
+  return '—'
+}
 
 async function loadKeys() {
   try {

@@ -33,6 +33,7 @@ type usageReporter struct {
 	http     *http.Client
 	baseURL  string
 	hostname string
+	creds    *nodeCredentials
 	prov     *agentlib.Provisioner
 	interval time.Duration
 
@@ -66,11 +67,12 @@ func usageInterval() time.Duration {
 	return 5 * time.Minute
 }
 
-func newUsageReporter(baseURL, hostname string, prov *agentlib.Provisioner) *usageReporter {
+func newUsageReporter(baseURL, hostname string, creds *nodeCredentials, prov *agentlib.Provisioner) *usageReporter {
 	return &usageReporter{
 		http:     &http.Client{Timeout: 30 * time.Second},
 		baseURL:  baseURL,
 		hostname: hostname,
+		creds:    creds,
 		prov:     prov,
 		interval: usageInterval(),
 		state:    make(map[string]*vmUsageState),
@@ -189,6 +191,7 @@ func (r *usageReporter) flush(ctx context.Context, log *slog.Logger) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	applyNodeCreds(req, r.creds)
 	resp, err := r.http.Do(req)
 	if err != nil {
 		log.Warn("usage: report failed (will retry)", "entries", len(batch), "err", err)

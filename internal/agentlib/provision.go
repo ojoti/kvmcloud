@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -41,10 +42,61 @@ type ProvisionSpec struct {
 
 // Provisioner 建机执行器。
 type Provisioner struct {
-	R         Runner
-	DataDir   string // VM 数据根目录，默认 /var/lib/kvmcloud
-	BaseImage string // qcow2 基础镜像路径（backing file）；空 = 建机必失败并给出可操作错误
+	R       Runner
+	DataDir string // VM 数据根目录，默认 /var/lib/kvmcloud
+	// BaseImage qcow2 基础镜像路径（backing file）；空 = 建机必失败并给出可操作错误。
+	// 注意：本字段是节点级配置（agent.env），不是请求级 —— Provision 内部
+	// 严禁把请求参数写回（v0.9.6 修复过"上一个请求的 ImagePath 残留"污染）。
+	BaseImage string
 	Bridge    string // 桥接网口，默认 virbr0（libvirt 默认 NAT 网络）
+}
+
+// vmNameRE 与控制面 CreateVM 的白名单一致：字母数字开头，._- 组合，≤64。
+// Agent 侧重复校验是纵深：payload 即使绕过控制面（如中间人/旧版本富化），
+// 也不能把任意字节写进 libvirt 域 XML。
+var vmNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+// uuidRE VMID 必须是 UUID（域名的唯一可信来源）。
+var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// macRE 控制面下发的 MAC 形态（unicast，冒号分隔）。
+var macRE = regexp.MustCompile(`^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$`)
+
+// validate 校验 spec 关键字段（Agent 侧白名单，防注入）。
+func (s ProvisionSpec) validate() error {
+	if !uuidRE.MatchString(s.VMID) {
+		return fmt.Errorf("vm id 非法（须为 UUID）: %q", s.VMID)
+	}
+	if !vmNameRE.MatchString(s.Name) {
+		return fmt.Errorf("vm name 非法（字母数字开头，._- 组合，≤64）: %q", s.Name)
+	}
+	if s.VCPUs < 1 || s.VCPUs > 4096 {
+		return fmt.Errorf("vcpus 越界: %d", s.VCPUs)
+	}
+	if s.MemMB < 128 || s.MemMB > 16<<20 {
+		return fmt.Errorf("memory 越界: %d MiB", s.MemMB)
+	}
+	if s.DiskGB < 1 || s.DiskGB > 1<<20 {
+		return fmt.Errorf("disk 越界: %d GiB", s.DiskGB)
+	}
+	if s.MinKbps < 0 || s.MaxKbps < 0 || (s.MaxKbps > 0 && s.MaxKbps < s.MinKbps) {
+		return fmt.Errorf("带宽区间非法: min=%d max=%d", s.MinKbps, s.MaxKbps)
+	}
+	if s.MAC != "" && !macRE.MatchString(s.MAC) {
+		return fmt.Errorf("mac 形态非法: %q", s.MAC)
+	}
+	if s.Bridge != "" {
+		if err := ValidateIface(s.Bridge); err != nil {
+			return fmt.Errorf("bridge 非法: %w", err)
+		}
+	}
+	if s.PrivateIPv4 != "" {
+		ip := net.ParseIP(s.PrivateIPv4)
+		if ip == nil || ip.To4() == nil {
+			return fmt.Errorf("private ipv4 非法: %q", s.PrivateIPv4)
+		}
+	}
+	return nil
 }
 
 // MACFromVMID 由 VMID 确定性生成 52:54:00 前缀 MAC（重试/重建保持一致）。
@@ -83,6 +135,10 @@ func DomainName(vmID string) string { return "kvmcloud-" + vmID }
 
 // Provision 建机（幂等）。成功返回时域处于 running 状态。
 func (p *Provisioner) Provision(spec ProvisionSpec) error {
+	// Agent 侧白名单（v0.9.6，C-03）：控制面校验之外的最后一道闸。
+	if err := spec.validate(); err != nil {
+		return err
+	}
 	dom := DomainName(spec.VMID)
 
 	// 幂等：域已定义 → 确保运行即可
@@ -90,16 +146,25 @@ func (p *Provisioner) Provision(spec ProvisionSpec) error {
 		return p.ensureRunning(dom)
 	}
 
-	// 镜像来源优先级：spec.ImagePath（镜像市场产物）> Provisioner.BaseImage。
+	// 镜像来源优先级：spec.ImagePath（镜像市场产物）> 节点级 BaseImage。
 	// ImagePath 是控制面按 local_images.storage_ref 解析出的本地绝对路径。
+	// 局部变量：严禁写回 p.BaseImage —— Provisioner 跨请求共享，写回会把
+	// 上一个请求的镜像路径污染到后续不带 ImagePath 的建机（M-10）。
+	baseImage := p.BaseImage
 	if spec.ImagePath != "" {
-		p.BaseImage = spec.ImagePath
+		if !filepath.IsAbs(spec.ImagePath) || strings.Contains(spec.ImagePath, "..") {
+			return fmt.Errorf("image path 非法（须为本地绝对路径）: %q", spec.ImagePath)
+		}
+		baseImage = spec.ImagePath
 	}
-	if p.BaseImage == "" {
+	if baseImage == "" {
 		return fmt.Errorf("未配置基础镜像（agent.env 设置 AGENT_BASE_IMAGE=/path/to/base.qcow2 或在镜像市场准备镜像），无法创建系统盘")
 	}
+	if err := p.validateBaseImage(baseImage); err != nil {
+		return err
+	}
 
-	disk, err := p.prepareDisk(spec)
+	disk, err := p.prepareDisk(spec, baseImage)
 	if err != nil {
 		return err
 	}
@@ -134,8 +199,18 @@ func (p *Provisioner) ensureRunning(dom string) error {
 	return nil
 }
 
+// validateBaseImage 基础镜像须为本地绝对路径且不含路径穿越段
+//（backing file 指向任意文件会让 VM 直接读宿主盘）。
+func (p *Provisioner) validateBaseImage(path string) error {
+	if !filepath.IsAbs(path) || strings.Contains(path, "..") {
+		return fmt.Errorf("base image 非法（须为本地绝对路径）: %q", path)
+	}
+	return nil
+}
+
 // prepareDisk 准备系统盘：qcow2（有基础镜像时以 backing file 方式创建，秒级完成）。
-func (p *Provisioner) prepareDisk(spec ProvisionSpec) (string, error) {
+// baseImage 由调用方传入（局部值，不落共享字段）。
+func (p *Provisioner) prepareDisk(spec ProvisionSpec, baseImage string) (string, error) {
 	vmDir := filepath.Join(p.DataDir, "vms", spec.VMID)
 	if err := os.MkdirAll(vmDir, 0o755); err != nil {
 		return "", fmt.Errorf("创建数据目录失败: %w", err)
@@ -146,8 +221,8 @@ func (p *Provisioner) prepareDisk(spec ProvisionSpec) (string, error) {
 	}
 	// 数值参数由调用方（控制面 pendingTask）约束为正数；此处仅拼 int64 格式化结果
 	args := []string{"create", "-f", "qcow2"}
-	if p.BaseImage != "" {
-		args = append(args, "-F", "qcow2", "-b", p.BaseImage)
+	if baseImage != "" {
+		args = append(args, "-F", "qcow2", "-b", baseImage)
 	}
 	args = append(args, disk, fmt.Sprintf("%dG", spec.DiskGB))
 	if _, err := p.R.Run("qemu-img", args...); err != nil {
@@ -226,7 +301,22 @@ func (p *Provisioner) writeDomainXML(spec ProvisionSpec, disk string) (string, e
 	return xmlPath, nil
 }
 
-// buildDomainXML 生成 libvirt 域 XML（参数均为内部受控值，不来自用户自由输入）。
+// xmlEscape libvirt 域 XML 的文本/属性转义。
+// Agent 侧校验（spec.validate）已限死 name 白名单，这里是第二道防线：
+// 即使白名单将来放宽（如允许更多字符），任何 `&<>'"` 也不会逃出属性/文本节点。
+func xmlEscape(s string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		`"`, "&quot;",
+		"'", "&apos;",
+	)
+	return r.Replace(s)
+}
+
+// buildDomainXML 生成 libvirt 域 XML。所有字符串插值（域名/标题/路径/bridge/MAC）
+// 一律经 xmlEscape —— 域 XML 由 virsh define 以 root 解析，注入即宿主级风险（C-03）。
 func buildDomainXML(dom string, spec ProvisionSpec, disk, bridge, emulator, arch string) string {
 	memKiB := spec.MemMB * 1024
 	// MAC 优先用控制面下发的权威值（DB vm_nics.mac），否则按 VMID 推导。
@@ -243,7 +333,7 @@ func buildDomainXML(dom string, spec ProvisionSpec, disk, bridge, emulator, arch
       <source file='%s'/>
       <target dev='sda' bus='sata'/>
       <readonly/>
-    </disk>`, seed)
+    </disk>`, xmlEscape(seed))
 	}
 	return fmt.Sprintf(`<domain type='kvm'>
   <name>%s</name>
@@ -282,7 +372,9 @@ func buildDomainXML(dom string, spec ProvisionSpec, disk, bridge, emulator, arch
     <memballoon model='virtio'/>
   </devices>
 </domain>
-`, dom, spec.Name, memKiB, memKiB, spec.VCPUs, arch, emulator, disk, seedDisk, mac, bridge)
+`, xmlEscape(dom), xmlEscape(spec.Name), memKiB, memKiB, spec.VCPUs,
+		xmlEscape(arch), xmlEscape(emulator), xmlEscape(disk), seedDisk,
+		xmlEscape(mac), xmlEscape(bridge))
 }
 
 // writeCloudInit 生成 NoCloud seed.iso 并放到系统盘同目录（buildDomainXML 按

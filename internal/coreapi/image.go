@@ -12,8 +12,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
+	"strings"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
@@ -48,8 +51,61 @@ type CreateImageSourceRequest struct {
 	Description      string   `json:"description"` // 可选；预置第三方源在此携带免责声明
 }
 
+// baseURLHost 提取源 URL 的主机段（baseURL 正则保证形态，这里仅切分）。
+func baseURLHost(u string) string {
+	rest := strings.TrimPrefix(u, "https://")
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.ToLower(rest)
+}
+
+// forbiddenImageSourceHost 拒绝 IP 字面量形式的私网/保留/元数据地址。
+// 域名形态交给 domain_allowlist + DNS 白名单（Agent 下载时校验）控制；
+// 这里拦的是"直接写 IP 打内网"这一半。
+func forbiddenImageSourceHost(host string) bool {
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false // 域名：非本检查范围
+	}
+	addr, ok := netip.AddrFromSlice(ip.To4())
+	if !ok {
+		return true // IPv6 字面量一律不收（预置源均为 IPv4 域名）
+	}
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() ||
+		isCGNATAddr(addr) || isCloudMetadata(addr)
+}
+
+// isCGNATAddr 100.64/10。
+func isCGNATAddr(addr netip.Addr) bool {
+	b := addr.As4()
+	return b[0] == 100 && b[1] >= 64 && b[1] <= 127
+}
+
+// isCloudMetadata 常见云元数据端点（AWS/GCP/OpenStack 169.254.169.254、
+// Azure 168.63.129.16、阿里云 100.100.100.200）。
+func isCloudMetadata(addr netip.Addr) bool {
+	b := addr.As4()
+	switch {
+	case b[0] == 169 && b[1] == 254: // link-local 已含，防御性重复
+		return true
+	case b[0] == 168 && b[1] == 63 && b[2] == 129 && b[3] == 16:
+		return true
+	case b[0] == 100 && b[1] == 100 && b[2] == 100 && b[3] == 200:
+		return true
+	}
+	return false
+}
+
 func (r CreateImageSourceRequest) valid() bool {
 	if !sourceName.MatchString(r.Name) || !baseURL.MatchString(r.BaseURL) {
+		return false
+	}
+	// SSRF 防护（L-06）：源主机不得指向私网/链路本地/云元数据地址。
+	// 同步 worker 一旦实现，控制面会主动请求该 URL —— 租户可控源指向
+	// 169.254.169.254（云元数据）或内网即变成打内网的跳板。
+	if host := baseURLHost(r.BaseURL); host == "" || forbiddenImageSourceHost(host) {
 		return false
 	}
 	if r.Kind != "domestic" && r.Kind != "overseas" && r.Kind != "custom" {
@@ -81,7 +137,7 @@ type UpdateImageSourceRequest struct {
 
 type PullLocalImageRequest struct {
 	RemoteImageID uuid.UUID `json:"remote_image_id"`
-	OSType        string    `json:"os_type"` // linux | windows（Cloud-Init / virtio 注入路径分叉）
+	OSType        string    `json:"os_type"`  // linux | windows（Cloud-Init / virtio 注入路径分叉）
 	Platform      bool      `json:"platform"` // true = 产出平台公共镜像（仅平台管理员）
 }
 

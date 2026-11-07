@@ -29,6 +29,21 @@ func deriveHTTPAddr(grpcAddr, httpPort string) string {
 	return "http://" + host + ":" + httpPort
 }
 
+// resolveControlHTTP 解析控制面 HTTP 基址（v0.9.6，M-14）：
+//   - CONTROL_HTTP_ADDR 带 scheme（http:// 或 https://）→ 直接使用（推荐，
+//     安装器/运维写完整地址，端口与 scheme 都不再靠猜）；
+//   - 只有 host:port → 补 http://；
+//   - 未配置 → 从 gRPC 地址推导（历史行为，端口可能不对——保留兼容）。
+func resolveControlHTTP(envAddr, grpcAddr, httpPort string) string {
+	if v := strings.TrimSpace(envAddr); v != "" {
+		if strings.Contains(v, "://") {
+			return strings.TrimRight(v, "/")
+		}
+		return "http://" + v
+	}
+	return deriveHTTPAddr(grpcAddr, httpPort)
+}
+
 // provisionTask 对应控制面 GET /api/v1/agent/tasks/pending 的任务条目。
 type provisionTask struct {
 	VMID    string `json:"vm_id"`
@@ -44,6 +59,7 @@ type provisionClient struct {
 	http    *http.Client
 	baseURL string
 	nodeID  string
+	creds   *nodeCredentials
 }
 
 // runProvisionLoop 建机主循环；任务串行执行，避免并发 qemu-img/virsh 争用。
@@ -77,6 +93,7 @@ func (pc *provisionClient) fetchPending(ctx context.Context) ([]provisionTask, e
 }
 
 func (pc *provisionClient) doTasks(req *http.Request) ([]provisionTask, error) {
+	applyNodeCreds(req, pc.creds)
 	resp, err := pc.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -134,6 +151,7 @@ func (pc *provisionClient) handleTask(ctx context.Context, log *slog.Logger, pro
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	applyNodeCreds(req, pc.creds)
 	resp, err := pc.http.Do(req)
 	if err != nil {
 		log.Error("report task result", "vm_id", tk.VMID, "err", err)
@@ -142,6 +160,11 @@ func (pc *provisionClient) handleTask(ctx context.Context, log *slog.Logger, pro
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		if nodeCredError(resp.StatusCode, b) {
+			log.Error("report task result rejected (credential)", "vm_id", tk.VMID,
+				"status", resp.StatusCode, "hint", fmtCredHint())
+			return
+		}
 		log.Error("report task result rejected", "vm_id", tk.VMID, "status", resp.StatusCode, "body", string(b))
 	}
 }

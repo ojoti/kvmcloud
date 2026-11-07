@@ -192,7 +192,8 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 
 		payload := ev.payload
 		if kind == "vm.reinstall" {
-			payload, err = a.enrichReinstallPayload(ctx, tx, ev.payload, rootDiskGib)
+			payload, err = a.enrichReinstallPayload(ctx, tx, ev.payload, rootDiskGib,
+				ev.tenantID.String())
 			if err != nil {
 				return nil, err
 			}
@@ -238,7 +239,13 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 // enrichReinstallPayload 把 image 引用解析为下载信息（url 或节点共享池引用）。
 // 解析不到可执行来源时返回原 payload（Agent 侧以 reinstall_image_unavailable
 // 确定性失败），不阻塞队列。
-func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []byte, rootDiskGib sql.NullInt64) ([]byte, error) {
+//
+// v0.9.6（M-10）：镜像查询显式带租户条件（tenant_id = 平台租户 OR 本租户）——
+// 原实现只按 name 匹配且依赖"连接角色恰好被 RLS 挡住"这一偶然性；换
+// worker/BYPASSRLS 连接时，租户 A 的重装可能命中租户 B 的同名镜像（跨租户
+// 读到对方镜像内容）。local_images 是平台级表（无租户 RLS），必须应用层过滤。
+func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []byte,
+	rootDiskGib sql.NullInt64, tenantID string) ([]byte, error) {
 	var body struct {
 		ImageID         string `json:"image_id"`
 		ImageSourceName string `json:"image_source_name"`
@@ -259,6 +266,8 @@ func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []
 			Join("kvmcloud_core.remote_images r ON r.id = li.remote_image_id").
 			Join("kvmcloud_core.image_sources s ON s.id = li.source_id").
 			Where(sq.Eq{"li.name": body.ImageSourceName}).
+			// 租户边界：平台级镜像（tenant_id IS NULL）或本租户的镜像。
+			Where("(li.tenant_id IS NULL OR li.tenant_id::text = ?)", tenantID).
 			Where(sq.Eq{"li.pull_state": "available"}).
 			OrderBy("li.updated_at DESC").Limit(1),
 			&url, &sha, &format, &size, &egress, &domains, &osType, &storageRef)
@@ -281,6 +290,8 @@ func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []
 		err := row(ctx, tx, query.Select("storage_ref", "encode(artifact_sha256, 'hex')").
 			From("kvmcloud_core.images").
 			Where(sq.Eq{"id": body.ImageID}).
+			// 同 M-10：镜像归属租户边界（平台公共或本租户）。
+			Where("(tenant_id IS NULL OR tenant_id::text = ?)", tenantID).
 			Where(sq.Eq{"state": "ready"}), &storageRef, &sha)
 		if errors.Is(err, sql.ErrNoRows) {
 			break
@@ -309,9 +320,9 @@ const natMaxMappings = 256
 
 // natSnapshotPayload 下发给 Agent 的节点级全量 NAT 快照（声明式收敛）。
 type natSnapshotPayload struct {
-	Mode     string          `json:"mode"`
-	WANIFace string          `json:"wan_iface"`
-	PublicIP string          `json:"public_ip"`
+	Mode     string           `json:"mode"`
+	WANIFace string           `json:"wan_iface"`
+	PublicIP string           `json:"public_ip"`
 	Mappings []natSnapshotRow `json:"mappings"`
 	// Deleting 本次快照中处于 deleting 态的外端口（回报后置 deleted）。
 	Deleting []natSnapshotRow `json:"deleting,omitempty"`

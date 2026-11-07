@@ -27,7 +27,9 @@ func (a *API) ListPublicIPs(c *gin.Context) {
 	if !ok {
 		return
 	}
-	b := query.Select("id", "address::text", "state", "gateway_node_id").
+	// host(address) 去掉 inet 的网络掩码：address::text 会给出 "1.2.3.4/32"，
+	// 直接展示到界面/拼进 nft 规则都容易出错。
+	b := query.Select("id", "host(address) AS address", "state", "gateway_node_id").
 		From("kvmcloud_core.public_ips").
 		Where(sq.Eq{"tenant_id": p.TenantID.String()}).
 		OrderBy("address").Limit(readLimit)

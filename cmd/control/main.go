@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -142,12 +143,27 @@ func main() {
 	}
 	// passwd 子命令：重置控制台用户密码 + 纪元自增（旧会话全体失效）。
 	// 恢复路径：管理员忘密码且丢静态令牌时，在主控本机执行即可。
-	if len(os.Args) > 3 && os.Args[1] == "passwd" {
-		runPasswd(os.Args[2], os.Args[3])
+	// v0.9.6（M-11）：推荐 `passwd <user>`（密码从 stdin 读）——
+	// argv 形态会留在 shell history 与 /proc/<pid>/cmdline；argv 形态保留兼容。
+	if len(os.Args) > 2 && os.Args[1] == "passwd" {
+		password := ""
+		if len(os.Args) > 3 {
+			password = os.Args[3]
+		} else {
+			// stdin 模式：read -s 密码管道进入，不落 argv。
+			raw, rerr := io.ReadAll(io.LimitReader(os.Stdin, 256))
+			if rerr != nil {
+				fmt.Fprintln(os.Stderr, "读取 stdin 失败:", rerr)
+				os.Exit(2)
+			}
+			password = strings.TrimSpace(string(raw))
+		}
+		runPasswd(os.Args[2], password)
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "passwd" {
-		fmt.Fprintln(os.Stderr, "usage: kvmcloud-control passwd <username> <new-password>")
+		fmt.Fprintln(os.Stderr, "usage: kvmcloud-control passwd <username> [new-password]")
+		fmt.Fprintln(os.Stderr, "  推荐: echo -n '<new-password>' | kvmcloud-control passwd <username>   （不进 argv）")
 		os.Exit(2)
 	}
 
@@ -217,6 +233,8 @@ func main() {
 	// 否则 coreapi 建机调度永远找不到候选节点（409 capacity_unavailable）。
 	if core != nil {
 		gs.SetCoreNodeSyncer(core)
+		// 心跳凭据校验（H-01）：节点 enroll 后强制，未 enroll 兼容放行。
+		gs.SetCredentialValidator(core)
 	}
 	go func() {
 		if err := gs.Listen(ctx, grpcAddr); err != nil {
@@ -242,37 +260,43 @@ func main() {
 
 	// --- 内置 HTTPS（可选）：CONTROL_TLS_CERT/CONTROL_TLS_KEY 齐备则额外监听
 	// CONTROL_HTTPS_ADDR（默认 :443）；否则回退控制台上次上传的证书。 ---
-		tlsMgr, tlsErr := tlsmgr.FromEnv(log, tlsDataDir(), envOr("CONTROL_HTTPS_ADDR", ":443"))
-		if tlsErr != nil {
-			log.Warn("builtin https disabled (bad env cert config)", "err", tlsErr)
-		} else {
-			tlsMgr.LoadPersisted()
-			// mgr 无条件注入：settings 上传端点是"零证书 → 有证书"的唯一入口，
-			// 只在 Enabled 时注入会死锁（没证书 → 挂不上 mgr → 永远 409）。
-			hs.SetTLSManager(tlsMgr)
-			if core != nil {
-				core.SetTLSManager(tlsMgr)
-			}
-			// 443 监听常驻：证书未就绪时握手被拒，就绪后（env 配置/上传/持久化
-			// 恢复）新握手立即成功——上传即热生效，无需重启。
-			go func() {
-				if err := hs.ListenAndServeTLS(ctx, tlsMgr.HTTPSAddr()); err != nil {
-					log.Error("https server", "err", err)
-					stop()
-				}
-			}()
-			// SIGHUP 触发 env 证书重载（acme.sh --reloadcmd 友好；无新端点/攻击面）。
-			// upload 模式下 Reload 返回 ErrEnvMode，仅记日志。
-			go func() {
-				sig := make(chan os.Signal, 1)
-				signal.Notify(sig, syscall.SIGHUP)
-				for range sig {
-					if err := tlsMgr.Reload(); err != nil {
-						log.Warn("tls reload on SIGHUP", "err", err)
-					}
-				}
-			}()
+	// v0.9.6（H-02）：显式配置的 env 证书加载失败 → fail-closed 拒绝启动。
+	// 静默降级 = 管理员以为在跑 HTTPS 实际全明文（口令/Bearer/私钥上传全裸奔）。
+	tlsMgr, tlsErr := tlsmgr.FromEnv(log, tlsDataDir(), envOr("CONTROL_HTTPS_ADDR", ":443"))
+	if tlsErr != nil {
+		if envTLSRequested() {
+			log.Error("env TLS certificate invalid; refusing to start (fail-closed, H-02)", "err", tlsErr)
+			os.Exit(1)
 		}
+		log.Warn("builtin https disabled (no cert configured; UI upload can enable it later)", "err", tlsErr)
+	} else {
+		tlsMgr.LoadPersisted()
+		// mgr 无条件注入：settings 上传端点是"零证书 → 有证书"的唯一入口，
+		// 只在 Enabled 时注入会死锁（没证书 → 挂不上 mgr → 永远 409）。
+		hs.SetTLSManager(tlsMgr)
+		if core != nil {
+			core.SetTLSManager(tlsMgr)
+		}
+		// 443 监听常驻：证书未就绪时握手被拒，就绪后（env 配置/上传/持久化
+		// 恢复）新握手立即成功——上传即热生效，无需重启。
+		go func() {
+			if err := hs.ListenAndServeTLS(ctx, tlsMgr.HTTPSAddr()); err != nil {
+				log.Error("https server", "err", err)
+				stop()
+			}
+		}()
+		// SIGHUP 触发 env 证书重载（acme.sh --reloadcmd 友好；无新端点/攻击面）。
+		// upload 模式下 Reload 返回 ErrEnvMode，仅记日志。
+		go func() {
+			sig := make(chan os.Signal, 1)
+			signal.Notify(sig, syscall.SIGHUP)
+			for range sig {
+				if err := tlsMgr.Reload(); err != nil {
+					log.Warn("tls reload on SIGHUP", "err", err)
+				}
+			}
+		}()
+	}
 
 	if err := hs.ListenAndServe(ctx, httpAddr); err != nil {
 		log.Error("http server", "err", err)
@@ -287,6 +311,12 @@ func tlsDataDir() string {
 		return d
 	}
 	return "/var/lib/kvmcloud"
+}
+
+// envTLSRequested 管理员是否显式要求 env 证书（两个路径都非空）。
+// 显式要求 + 加载失败 = 配置错误，fail-closed；从未配置 = 正常降级。
+func envTLSRequested() bool {
+	return os.Getenv("CONTROL_TLS_CERT") != "" && os.Getenv("CONTROL_TLS_KEY") != ""
 }
 
 // resolveUIPrefix 控制台隐身入口前缀：

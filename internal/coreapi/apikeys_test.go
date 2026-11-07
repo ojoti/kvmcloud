@@ -49,12 +49,12 @@ func TestIsAPIKeyDiscriminates(t *testing.T) {
 		t.Fatal("valid key rejected")
 	}
 	cases := []string{
-		strings.Repeat("a", 64),          // 会话 token（hex）
-		strings.Repeat("Z", 48),          // 静态令牌（安装器生成 48 字符）
-		"kc_" + strings.Repeat("a", 42),  // 长度差一
-		"kc_" + strings.Repeat("a", 44),  // 长度多一
-		"bc_" + strings.Repeat("a", 43),  // 前缀不对
-		"",                               // 空
+		strings.Repeat("a", 64),         // 会话 token（hex）
+		strings.Repeat("Z", 48),         // 静态令牌（安装器生成 48 字符）
+		"kc_" + strings.Repeat("a", 42), // 长度差一
+		"kc_" + strings.Repeat("a", 44), // 长度多一
+		"bc_" + strings.Repeat("a", 43), // 前缀不对
+		"",                              // 空
 	}
 	for _, c := range cases {
 		if IsAPIKey(c) {

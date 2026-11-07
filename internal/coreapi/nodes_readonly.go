@@ -7,13 +7,32 @@ import (
 	"context"
 	"database/sql"
 	"net/http"
+	"strings"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/gin-gonic/gin"
 )
 
+// onlySchedulable 解析 schedulable 查询参数（1/true/yes 视为真）。
+func onlySchedulable(c *gin.Context) bool {
+	return truthySchedulable(c.Query("schedulable"))
+}
+
+// truthySchedulable 是 onlySchedulable 的纯函数内核（单测直接覆盖）。
+func truthySchedulable(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
 // GetNodeOverviews GET /api/v1/node-overviews
+//
+// 可选查询参数 schedulable=1：只返回可调度节点（排除 seed 的控制面占位节点）。
+// 控制台「系统设置 → 节点网络」用它选 NAT 网关，避免把公网 IP 登记到
+// 不代表真实主机的 control-plane 占位节点上；仪表盘不传该参数，仍看全量。
 func (a *API) GetNodeOverviews(c *gin.Context) {
 	p, ok := principal(c, "dashboard:read", true)
 	if !ok {
@@ -27,7 +46,7 @@ func (a *API) GetNodeOverviews(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
-	sqlText, args, err := query.Select(
+	b := query.Select(
 		"n.id", "n.hostname", "n.state", "n.schedulable",
 		"n.physical_vcpus", "n.physical_memory_mib", "n.physical_disk_gib", "n.physical_nic_kbps",
 		"n.cpu_ratio", "n.memory_ratio", "n.disk_ratio", "n.bandwidth_ratio",
@@ -36,7 +55,11 @@ func (a *API) GetNodeOverviews(c *gin.Context) {
 		"c.region").
 		From("kvmcloud_core.nodes n").
 		LeftJoin("kvmcloud_core.clusters c ON c.id = n.cluster_id").
-		OrderBy("n.hostname").ToSql()
+		OrderBy("n.hostname")
+	if onlySchedulable(c) {
+		b = b.Where(sq.Eq{"n.schedulable": true})
+	}
+	sqlText, args, err := b.ToSql()
 	if err != nil {
 		databaseError(c, err)
 		return

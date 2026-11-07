@@ -193,10 +193,10 @@ func (a *API) SetVMSecurityGroups(c *gin.Context) {
 	}
 	taskID, eventID := uuid.New(), uuid.New()
 	body, _, err := digestJSON(struct {
-		EventID uuid.UUID      `json:"event_id"`
-		TaskID  uuid.UUID      `json:"task_id"`
-		VMID    uuid.UUID      `json:"vm_id"`
-		NICID   string         `json:"nic_id"`
+		EventID uuid.UUID       `json:"event_id"`
+		TaskID  uuid.UUID       `json:"task_id"`
+		VMID    uuid.UUID       `json:"vm_id"`
+		NICID   string          `json:"nic_id"`
 		Rules   []sgRulePayload `json:"rules"`
 	}{eventID, taskID, vmID, nicID, rules})
 	if err != nil {

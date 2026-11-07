@@ -143,8 +143,36 @@ func (a *API) ResizeVM(c *gin.Context) {
 			Where(sq.Expr("used_vcpus::numeric + ? <= floor(physical_vcpus::numeric * cpu_ratio)", dVCPUs)).
 			Where(sq.Expr("used_memory_mib::numeric + ? <= floor(physical_memory_mib::numeric * memory_ratio)", dMem)).
 			Where(sq.Expr("used_disk_gib::numeric + ? <= floor(physical_disk_gib::numeric * disk_ratio)", dDisk)))
-		if _, err = changed(result, err); err != nil {
+		ok, err := changed(result, err)
+		if err != nil {
 			databaseError(c, err)
+			return
+		}
+		// 0 行 = 守卫条件不满足（超出节点超开水位）。v0.9.6 之前这里丢弃了
+		// bool，导致变配把 VM 规格改上去、节点账本却没扣 —— 可无限超开。
+		if !ok {
+			fail(c, http.StatusConflict, "capacity_unavailable")
+			return
+		}
+		// 租户配额同步（同事务，与节点账本一起成功或一起回滚）。
+		result, err = exec(ctx, tx, query.Update("kvmcloud_core.tenant_quotas").
+			Set("used_vcpus", sq.Expr("used_vcpus + ?", dVCPUs)).
+			Set("used_memory_mib", sq.Expr("used_memory_mib + ?", dMem)).
+			Set("used_disk_gib", sq.Expr("used_disk_gib + ?", dDisk)).
+			Where(sq.Eq{"tenant_id": p.TenantID.String()}).
+			Where(sq.Expr("used_vcpus::numeric + ? >= 0", dVCPUs)).
+			Where(sq.Expr("used_memory_mib::numeric + ? >= 0", dMem)).
+			Where(sq.Expr("used_disk_gib::numeric + ? >= 0", dDisk)).
+			Where(sq.Expr("used_vcpus::numeric + ? <= max_vcpus", dVCPUs)).
+			Where(sq.Expr("used_memory_mib::numeric + ? <= max_memory_mib", dMem)).
+			Where(sq.Expr("used_disk_gib::numeric + ? <= max_disk_gib", dDisk)))
+		if ok, err = changed(result, err); err != nil {
+			databaseError(c, err)
+			return
+		}
+		if !ok {
+			// 配额行缺失或超额：拒绝并把节点账本一起回滚。
+			fail(c, http.StatusConflict, "quota_exceeded")
 			return
 		}
 	}
@@ -313,8 +341,15 @@ func (a *API) MigrateVM(c *gin.Context) {
 	}
 	// 目标预留 + 源释放（同一事务；源释放失败视为账本损坏，整体回滚）。
 	result, err := exec(ctx, tx, reserveNode(targetNode, spec))
-	if _, err = changed(result, err); err != nil {
+	reserved, err := changed(result, err)
+	if err != nil {
 		databaseError(c, err)
+		return
+	}
+	// 目标预留 0 行 = 目标节点已无容量（或在/离线）。v0.9.6 之前这里忽略
+	// 返回值继续执行，随后释放源节点 → 目标节点账本少计，资源可超开。
+	if !reserved {
+		fail(c, http.StatusConflict, "capacity_unavailable")
 		return
 	}
 	result, err = exec(ctx, tx, query.Update("kvmcloud_core.nodes").
@@ -600,7 +635,7 @@ type AdoptVMsRequest struct {
 }
 
 // AdoptVMs POST /api/vms/adopt：API 只发起扫描任务；Agent 上报域 XML 元数据
-//（经 gRPC 通道），控制面入库后为每个纳管 VM 补发 QoS（vm.bandwidth）。
+// （经 gRPC 通道），控制面入库后为每个纳管 VM 补发 QoS（vm.bandwidth）。
 func (a *API) AdoptVMs(c *gin.Context) {
 	p, ok := principal(c, "vms:write", true)
 	if !ok {

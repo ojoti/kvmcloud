@@ -133,25 +133,40 @@ func natRule(m PortForwarding) (string, error) {
 // ApplySecurityGroups 应用 VM 主 NIC 的安全组规则集（声明式收敛）。
 // 默认策略：无规则 = 全放行（与安全组语义一致）；有规则 = 白名单 accept + 末尾 drop。
 func (n *NftApplier) ApplySecurityGroups(tapIface string, rules []SecGroupRule) error {
-	if err := ValidateIface(tapIface); err != nil {
+	content, err := secGroupsRuleset(tapIface, rules)
+	if err != nil {
 		return err
 	}
+	return n.apply(content)
+}
+
+// secGroupsRuleset 生成完整的安全组规则文本（纯函数，不落盘不执行，便于单测）。
+func secGroupsRuleset(tapIface string, rules []SecGroupRule) (string, error) {
+	if err := ValidateIface(tapIface); err != nil {
+		return "", err
+	}
 	if len(rules) > maxSecRules {
-		return fmt.Errorf("安全组规则数超上限 %d", maxSecRules)
+		return "", fmt.Errorf("安全组规则数超上限 %d", maxSecRules)
 	}
 	var ingress, egress []string
 	for _, r := range rules {
-		line, err := secRule(r)
-		if err != nil {
-			return err
-		}
 		switch r.Direction {
 		case "ingress": // 流向 VM 的流量在 forward 链上匹配 oifname=tap
+			// ingress 匹配"来源地址" → saddr
+			line, err := secRule(r, true)
+			if err != nil {
+				return "", err
+			}
 			ingress = append(ingress, fmt.Sprintf("      oifname %q %s accept\n", tapIface, line))
 		case "egress": // VM 发出的流量匹配 iifname=tap
+			// egress 匹配"目的地址" → daddr
+			line, err := secRule(r, false)
+			if err != nil {
+				return "", err
+			}
 			egress = append(egress, fmt.Sprintf("      iifname %q %s accept\n", tapIface, line))
 		default:
-			return fmt.Errorf("安全组方向枚举非法: %q", r.Direction)
+			return "", fmt.Errorf("安全组方向枚举非法: %q", r.Direction)
 		}
 	}
 	var b strings.Builder
@@ -174,11 +189,16 @@ func (n *NftApplier) ApplySecurityGroups(tapIface string, rules []SecGroupRule) 
 		fmt.Fprintf(&b, "      iifname %q counter drop\n", tapIface)
 	}
 	fmt.Fprintf(&b, "  }\n}\n")
-	return n.apply(b.String())
+	return b.String(), nil
 }
 
 // secRule 渲染单条匹配条件（不含 accept/drop 动作）。
-func secRule(r SecGroupRule) (string, error) {
+//
+// ingress=true 匹配来源地址（saddr），false 匹配目的地址（daddr）。
+// 历史缺陷（v0.9.6 修）：tcp/udp/icmp 分支完全没有拼远端地址条件，
+// 只有 protocol=any 拼了 saddr —— 于是"仅允许 10.0.0.1 访问 22/tcp"实际
+// 生成的规则是"任意源都能访问 22/tcp"，安全组的源白名单形同虚设。
+func secRule(r SecGroupRule, ingress bool) (string, error) {
 	prefix, err := netip.ParsePrefix(r.RemoteCIDR)
 	if err != nil {
 		return "", fmt.Errorf("远端 CIDR 非法: %q", r.RemoteCIDR)
@@ -191,25 +211,32 @@ func secRule(r SecGroupRule) (string, error) {
 	if r.EtherType == 6 {
 		family = "ip6"
 	}
+	// 方向决定匹配源还是目的；两种协议族都要带上，否则白名单退化为全放行。
+	dir := "daddr"
+	if ingress {
+		dir = "saddr"
+	}
+	addr := prefix.String()
 	switch r.Protocol {
 	case "tcp", "udp":
 		if r.PortFrom == nil || r.PortTo == nil || *r.PortFrom < 1 || *r.PortTo > 65535 || *r.PortFrom > *r.PortTo {
 			return "", fmt.Errorf("TCP/UDP 端口区间非法")
 		}
 		if *r.PortFrom == *r.PortTo {
-			return fmt.Sprintf("%s %s dport %d", family, r.Protocol, *r.PortFrom), nil
+			return fmt.Sprintf("%s %s %s %s dport %d", family, dir, addr, r.Protocol, *r.PortFrom), nil
 		}
-		return fmt.Sprintf("%s %s dport %d-%d", family, r.Protocol, *r.PortFrom, *r.PortTo), nil
+		return fmt.Sprintf("%s %s %s %s dport %d-%d", family, dir, addr, r.Protocol, *r.PortFrom, *r.PortTo), nil
 	case "icmp", "icmpv6":
 		if r.ICMPType == nil || *r.ICMPType < 0 || *r.ICMPType > 255 {
 			return "", fmt.Errorf("ICMP type 非法")
 		}
 		if r.ICMPCode != nil && *r.ICMPCode >= 0 && *r.ICMPCode <= 255 {
-			return fmt.Sprintf("%s %s type %d code %d", family, r.Protocol, *r.ICMPType, *r.ICMPCode), nil
+			return fmt.Sprintf("%s %s %s %s type %d code %d", family, dir, addr, r.Protocol, *r.ICMPType, *r.ICMPCode), nil
 		}
-		return fmt.Sprintf("%s %s type %d", family, r.Protocol, *r.ICMPType), nil
+		return fmt.Sprintf("%s %s %s %s type %d", family, dir, addr, r.Protocol, *r.ICMPType), nil
 	case "any":
-		return fmt.Sprintf("%s saddr %s", family, prefix.String()), nil
+		// 任意协议也要带远端地址条件（原实现硬编码 saddr，egress 方向会判错）。
+		return fmt.Sprintf("%s %s %s", family, dir, addr), nil
 	default:
 		return "", fmt.Errorf("协议枚举非法: %q", r.Protocol)
 	}

@@ -28,21 +28,36 @@ if [[ "${avail:-0}" -lt 5 ]]; then
     exit 0
 fi
 
-# ---- 安装器即时同步（main 分支最新） ----
-for f in install.sh install-overseas.sh frontend-install.sh; do
-    if curl -fsSL -m 30 "$RAW/$f" -o "$ROOT/$f.new"; then
-        if [[ -s "$ROOT/$f.new" ]] && head -1 "$ROOT/$f.new" | grep -q '^#!'; then
-            mv "$ROOT/$f.new" "$ROOT/$f"
-            chmod 0644 "$ROOT/$f"
-            log "updated $f"
+# ---- 安装器同步（钉 tag，不跟 main） ----
+# 历史实现每小时从 raw/main 拉安装器覆盖本站——仓库写权限一旦被拿到，
+# 一小时内所有经本站安装的机器都会执行带后门的脚本，且本站现算的
+# checksums 会"证明"它是正版（C-06 自证循环）。
+# 现在改为：只从**固定 tag** 取安装器，与发行包同源同版本。
+INSTALLER_TAG="${KC_INSTALLER_TAG:-v0.9.5}"
+if [[ ! "$INSTALLER_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    log "WARN: KC_INSTALLER_TAG 非法（$INSTALLER_TAG），保留现有安装器"
+else
+    for f in install.sh install-overseas.sh frontend-install.sh; do
+        url="https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/raw/${INSTALLER_TAG}/${f}"
+        if curl -fsSL -m 30 "$url" -o "$ROOT/$f.new"; then
+            # 内容形态检查：必须是可执行的 shell 脚本（有 shebang 且非空）。
+            if [[ -s "$ROOT/$f.new" ]] && head -1 "$ROOT/$f.new" | grep -q '^#!'; then
+                if cmp -s "$ROOT/$f.new" "$ROOT/$f"; then
+                    rm -f "$ROOT/$f.new"
+                else
+                    mv "$ROOT/$f.new" "$ROOT/$f"
+                    chmod 0644 "$ROOT/$f"
+                    log "updated $f (from $INSTALLER_TAG)"
+                fi
+            else
+                rm -f "$ROOT/$f.new"
+                log "WARN: $f 拉取内容异常，保留旧版"
+            fi
         else
-            rm -f "$ROOT/$f.new"
-            log "WARN: $f 拉取内容异常，保留旧版"
+            log "WARN: $f 拉取失败（$INSTALLER_TAG），保留旧版"
         fi
-    else
-        log "WARN: $f 拉取失败，保留旧版"
-    fi
-done
+    done
+fi
 
 # ---- 版本跟踪：只升不降 ----
 latest="$(curl -fsSL -m 15 "${API}/releases/latest" 2>/dev/null | grep -oE '"tag_name"\s*:\s*"[^"]+"' | head -1 | cut -d'"' -f4 || true)"
