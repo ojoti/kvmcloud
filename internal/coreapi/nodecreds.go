@@ -87,7 +87,8 @@ func (a *API) EnrollNode(c *gin.Context) {
 		return
 	}
 	secret := hex.EncodeToString(raw)
-	sqlText, args, err := sq.Update("kvmcloud_core.nodes").
+	// query.Update（Dollar 占位符）：裸 sq.Update 生成 `?`，pgx 直接报错。
+	sqlText, args, err := query.Update("kvmcloud_core.nodes").
 		Set("node_secret_hash", nodeSecretHash(secret)).
 		Where(sq.Eq{"id": nodeID.String()}).ToSql()
 	if err != nil {
