@@ -53,8 +53,11 @@ func (a *API) ListVMs(c *gin.Context) {
 		}
 		limit = n
 	}
+	// v0.9.0：补 mac / deleted_at / node_id 过滤 / 时间范围 / 游标，
+	// 供详情页展示与外部系统增量同步（财务/资产对账需要按时间窗口拉取）。
 	b := query.Select("v.id", "v.name", "v.state", "v.vcpus", "v.memory_mib", "v.root_disk_gib",
-		"v.node_id", "v.image_source_name", "v.created_at", "n.private_ipv4::text AS private_ipv4").
+		"v.node_id", "v.image_source_name", "v.created_at", "v.deleted_at",
+		"n.private_ipv4::text AS private_ipv4", "n.mac::text AS mac").
 		From("kvmcloud_core.vms v").
 		LeftJoin("kvmcloud_core.vm_nics n ON n.vm_id = v.id AND n.primary_nic").
 		Where(sq.Eq{"v.tenant_id": p.TenantID.String()}).
@@ -62,6 +65,31 @@ func (a *API) ListVMs(c *gin.Context) {
 		OrderBy("v.created_at DESC, v.id DESC").Limit(uint64(limit))
 	if s := c.Query("state"); s != "" {
 		b = b.Where(sq.Eq{"v.state": s})
+	}
+	// 按节点过滤（仪表盘地图点击节点后拉取该节点的 VM）。
+	if nodeParam := c.Query("node_id"); nodeParam != "" {
+		u, err := uuid.Parse(strings.TrimSpace(nodeParam))
+		if err != nil || u == uuid.Nil {
+			fail(c, http.StatusBadRequest, "invalid_node_id")
+			return
+		}
+		b = b.Where(sq.Eq{"v.node_id": u.String()})
+	}
+	// 时间窗口（增量同步）：created_after / created_before（RFC3339）。
+	for _, spec := range []struct{ param, op string }{
+		{"created_after", ">"}, {"created_before", "<"},
+	} {
+		raw := c.Query(spec.param)
+		if raw == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			failWithDetails(c, http.StatusUnprocessableEntity, "invalid_time_window",
+				gin.H{"field": spec.param, "reason": "must_be_rfc3339"})
+			return
+		}
+		b = b.Where("v.created_at "+spec.op+" ?", t.UTC())
 	}
 	if idsParam := c.Query("ids"); idsParam != "" {
 		parts := strings.Split(idsParam, ",")
@@ -81,7 +109,8 @@ func (a *API) ListVMs(c *gin.Context) {
 		b = b.Where(sq.Eq{"v.id": ids})
 	}
 	rowsJSONList(c, a, p, b, []string{"id", "name", "state", "vcpus", "memory_mib",
-		"root_disk_gib", "node_id", "image_source_name", "created_at", "private_ipv4"},
+		"root_disk_gib", "node_id", "image_source_name", "created_at", "deleted_at",
+		"private_ipv4", "mac"},
 		func(item map[string]any) {
 			if s, ok := item["state"].(string); ok {
 				item["capabilities"] = vmCapabilities(s)
@@ -109,16 +138,16 @@ func (a *API) GetVM(c *gin.Context) {
 	defer tx.Rollback()
 	var id, name, state, nodeID, createdAt string
 	var vcpus, memoryMib, rootDiskGib int64
-	var imageSourceName, preState sql.NullString
+	var imageSourceName, preState, imageID sql.NullString
 	var deletedAt, purgeAfter sql.NullTime
 	var desiredVersion, observedVersion int64
 	err = row(ctx, tx, query.Select("id", "name", "state", "vcpus", "memory_mib",
-		"root_disk_gib", "node_id", "image_source_name", "pre_delete_state",
+		"root_disk_gib", "node_id", "image_source_name", "image_id", "pre_delete_state",
 		"deleted_at", "purge_after", "created_at", "desired_version", "observed_version").
 		From("kvmcloud_core.vms").
 		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}),
 		&id, &name, &state, &vcpus, &memoryMib, &rootDiskGib, &nodeID, &imageSourceName,
-		&preState, &deletedAt, &purgeAfter, &createdAt, &desiredVersion, &observedVersion)
+		&imageID, &preState, &deletedAt, &purgeAfter, &createdAt, &desiredVersion, &observedVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "vm_not_found")
 		return
@@ -151,6 +180,7 @@ func (a *API) GetVM(c *gin.Context) {
 		"id": id, "name": name, "state": state,
 		"vcpus": vcpus, "memory_mib": memoryMib, "root_disk_gib": rootDiskGib,
 		"node_id": nodeID, "image_source_name": imageSourceName.String,
+		"image_id": imageID.String, "created_at": createdAt,
 		"private_ipv4": privateIPv4.String, "mac": mac.String,
 		"desired_version": desiredVersion, "observed_version": observedVersion,
 		"capabilities": vmCapabilities(state),

@@ -29,6 +29,12 @@ const (
 )
 
 // BuyTrafficPackage POST /api/v1/tenants/{id}/traffic-packages
+//
+// Deprecated: 本实现未注册路由，且 billing_ledger 记账符号与线上实现相反
+// （此处 +amountMinor，线上 create_extra.go 为 -amountMinor）。实际生效的是
+// PurchaseTrafficPackage（create_extra.go）。保留此函数仅为历史参考，
+// 请勿注册路由——否则会出现同一业务两套账。
+
 func (a *API) BuyTrafficPackage(c *gin.Context) {
 	p, ok := principal(c, "billing:write", true)
 	if !ok {

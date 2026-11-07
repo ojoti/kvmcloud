@@ -10,12 +10,13 @@ package agentlib
 import (
 	"crypto/sha256"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-// ProvisionSpec 一次建机任务的参数（对应控制面 pendingTask）。
+// ProvisionSpec 一次建机任务的参数（对应控制面 vm.create payload）。
 type ProvisionSpec struct {
 	VMID    string
 	Name    string
@@ -24,6 +25,18 @@ type ProvisionSpec struct {
 	DiskGB  int64
 	MinKbps int64 // egress 保障带宽；0 = 无带宽策略
 	MaxKbps int64 // egress 借用上限
+
+	// —— v0.9.0：coreapi 建机链路 ——
+	// MAC 由控制面下发（DB vm_nics.mac 的权威值）；空则回退 MACFromVMID。
+	MAC string
+	// PrivateIPv4 控制面声明式分配的地址（写入 cloud-init 静态网络配置）。
+	PrivateIPv4 string
+	// ImagePath 本地 qcow2 路径（镜像市场已就绪的产物）；空则用 BaseImage。
+	ImagePath string
+	// SSHPublicKeys 注入 cloud-init 的授权公钥（每行一个）。
+	SSHPublicKeys []string
+	// Bridge 覆盖 Provisioner.Bridge（按节点网络配置下发）。
+	Bridge string
 }
 
 // Provisioner 建机执行器。
@@ -40,6 +53,31 @@ func MACFromVMID(vmID string) string {
 	return fmt.Sprintf("52:54:00:%02x:%02x:%02x", sum[0], sum[1], sum[2])
 }
 
+// DomainInterfaceAddress 回读域第一块网卡的 IPv4（virsh domifaddr，租约/DHCP
+// 可能给出与控制面声明不同的地址）。解析不到返回空串（不算错误）。
+func (p *Provisioner) DomainInterfaceAddress(dom string) (string, error) {
+	out, err := p.R.Run("virsh", "domifaddr", dom, "--source", "lease")
+	if err != nil {
+		return "", err
+	}
+	// 输出形如：
+	//  Name       MAC address          Protocol     Address
+	//  vnet3      52:54:00:aa:bb:cc    ipv4         192.168.122.10/24
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		for _, f := range fields {
+			if !strings.Contains(f, ".") || !strings.Contains(f, "/") {
+				continue
+			}
+			addr, _, ok := strings.Cut(f, "/")
+			if ok && net.ParseIP(addr) != nil && net.ParseIP(addr).To4() != nil {
+				return addr, nil
+			}
+		}
+	}
+	return "", nil
+}
+
 // DomainName libvirt 域名：kvmcloud-<vm_id>（全局唯一，避免重名冲突）。
 func DomainName(vmID string) string { return "kvmcloud-" + vmID }
 
@@ -52,13 +90,22 @@ func (p *Provisioner) Provision(spec ProvisionSpec) error {
 		return p.ensureRunning(dom)
 	}
 
+	// 镜像来源优先级：spec.ImagePath（镜像市场产物）> Provisioner.BaseImage。
+	// ImagePath 是控制面按 local_images.storage_ref 解析出的本地绝对路径。
+	if spec.ImagePath != "" {
+		p.BaseImage = spec.ImagePath
+	}
 	if p.BaseImage == "" {
-		return fmt.Errorf("未配置基础镜像（agent.env 设置 AGENT_BASE_IMAGE=/path/to/base.qcow2），无法创建系统盘")
+		return fmt.Errorf("未配置基础镜像（agent.env 设置 AGENT_BASE_IMAGE=/path/to/base.qcow2 或在镜像市场准备镜像），无法创建系统盘")
 	}
 
 	disk, err := p.prepareDisk(spec)
 	if err != nil {
 		return err
+	}
+	// cloud-init seed（SSH 公钥 + 静态 IP）；失败不阻断建机（仅告警路径由调用方记录）。
+	if err := p.writeCloudInit(spec, disk); err != nil {
+		return fmt.Errorf("生成 cloud-init 失败: %w", err)
 	}
 
 	xmlPath, err := p.writeDomainXML(spec, disk)
@@ -163,7 +210,11 @@ func (p *Provisioner) emulator() (path, arch string) {
 // writeDomainXML 生成并落盘 libvirt 域 XML。
 func (p *Provisioner) writeDomainXML(spec ProvisionSpec, disk string) (string, error) {
 	emulator, arch := p.emulator()
-	bridge := p.Bridge
+	// 桥接网口优先级：spec.Bridge（控制面按节点网络配置下发）> Provisioner.Bridge。
+	bridge := spec.Bridge
+	if bridge == "" {
+		bridge = p.Bridge
+	}
 	if bridge == "" {
 		bridge = "virbr0"
 	}
@@ -178,6 +229,22 @@ func (p *Provisioner) writeDomainXML(spec ProvisionSpec, disk string) (string, e
 // buildDomainXML 生成 libvirt 域 XML（参数均为内部受控值，不来自用户自由输入）。
 func buildDomainXML(dom string, spec ProvisionSpec, disk, bridge, emulator, arch string) string {
 	memKiB := spec.MemMB * 1024
+	// MAC 优先用控制面下发的权威值（DB vm_nics.mac），否则按 VMID 推导。
+	mac := spec.MAC
+	if mac == "" {
+		mac = MACFromVMID(spec.VMID)
+	}
+	// cloud-init seed ISO 作为第二块 CDROM 挂载（存在才挂）。
+	seedDisk := ""
+	if seed := filepath.Join(filepath.Dir(disk), "seed.iso"); fileExists(seed) {
+		seedDisk = fmt.Sprintf(`
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='%s'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+    </disk>`, seed)
+	}
 	return fmt.Sprintf(`<domain type='kvm'>
   <name>%s</name>
   <title>%s</title>
@@ -202,7 +269,7 @@ func buildDomainXML(dom string, spec ProvisionSpec, disk, bridge, emulator, arch
       <driver name='qemu' type='qcow2' cache='writeback' discard='unmap'/>
       <source file='%s'/>
       <target dev='vda' bus='virtio'/>
-    </disk>
+    </disk>%s
     <interface type='bridge'>
       <mac address='%s'/>
       <source bridge='%s'/>
@@ -215,5 +282,61 @@ func buildDomainXML(dom string, spec ProvisionSpec, disk, bridge, emulator, arch
     <memballoon model='virtio'/>
   </devices>
 </domain>
-`, dom, spec.Name, memKiB, memKiB, spec.VCPUs, arch, emulator, disk, MACFromVMID(spec.VMID), bridge)
+`, dom, spec.Name, memKiB, memKiB, spec.VCPUs, arch, emulator, disk, seedDisk, mac, bridge)
+}
+
+// writeCloudInit 生成 NoCloud seed.iso 并放到系统盘同目录（buildDomainXML 按
+// `disk 同目录/seed.iso` 挂载 CD-ROM）。
+//
+// 内容：SSH 公钥（若有）+ 静态网络配置（控制面分配的 private_ipv4，若有）。
+// 都没配置时不生成（保持原有 DHCP 行为）。
+func (p *Provisioner) writeCloudInit(spec ProvisionSpec, disk string) error {
+	if len(spec.SSHPublicKeys) == 0 && spec.PrivateIPv4 == "" {
+		return nil
+	}
+	userData := "#cloud-config\n"
+	if len(spec.SSHPublicKeys) > 0 {
+		userData += "ssh_authorized_keys:\n"
+		for _, k := range spec.SSHPublicKeys {
+			// 公钥为单行受控字符串；去掉换行防注入额外 YAML 结构。
+			clean := strings.ReplaceAll(strings.TrimSpace(k), "\n", "")
+			if clean != "" {
+				userData += "  - " + clean + "\n"
+			}
+		}
+	}
+	// 静态地址：仅在控制面分配了地址且非 DHCP 时写入（virbr0 网段需与 DB 一致）。
+	if spec.PrivateIPv4 != "" {
+		prefix := "24"
+		userData += "write_files:\n" +
+			"  - path: /etc/netplan/50-kvmcloud.yaml\n" +
+			"    permissions: '0600'\n" +
+			"    content: |\n" +
+			"      network:\n" +
+			"        version: 2\n" +
+			"        ethernets:\n" +
+			"          eth0:\n" +
+			"            dhcp4: false\n" +
+			"            addresses: [" + spec.PrivateIPv4 + "/" + prefix + "]\n"
+	}
+	metaData := "instance-id: " + spec.VMID + "\nlocal-hostname: " + spec.Name + "\n"
+
+	pipe := &ImagePipeline{R: p.R, DataDir: p.DataDir}
+	seed, err := pipe.CloudInitISO(spec.VMID, userData, metaData)
+	if err != nil {
+		return err
+	}
+	// 复制到系统盘同目录（域 XML 的 CD-ROM source 指向那里）。
+	dst := filepath.Join(filepath.Dir(disk), "seed.iso")
+	data, err := os.ReadFile(seed)
+	if err != nil {
+		return fmt.Errorf("读取 seed.iso 失败: %w", err)
+	}
+	return os.WriteFile(dst, data, 0o644)
+}
+
+// fileExists 判断文件存在（cloud-init seed 挂载判定）。
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
 }

@@ -213,6 +213,11 @@ func main() {
 	}
 
 	gs := grpcserver.New(st, mon, joinAuth, log)
+	// core 节点表桥接：Agent 注册/心跳同步进 kvmcloud_core.nodes，
+	// 否则 coreapi 建机调度永远找不到候选节点（409 capacity_unavailable）。
+	if core != nil {
+		gs.SetCoreNodeSyncer(core)
+	}
 	go func() {
 		if err := gs.Listen(ctx, grpcAddr); err != nil {
 			log.Error("grpc server", "err", err)

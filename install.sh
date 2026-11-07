@@ -37,6 +37,7 @@ VERSION="${KC_VERSION:-v0.8.0}"
 KC_MIRROR="${KC_MIRROR:-auto}"           # auto | gitee | github | cdn
 SWAP_MIRRORS=true
 CONTROL_ADDR=""; JOIN_TOKEN=""; NODE_NAME="$(hostname 2>/dev/null || echo node)"; NO_DEPS=false
+NODE_ID=""; CLUSTER_ID=""
 CPU_RATIO="4"; MEM_RATIO="1.5"; DISK_RATIO="2"; BW_RATIO="1"
 DB_PASSWORD="${KC_DB_PASSWORD:-}"
 
@@ -77,6 +78,10 @@ while [[ $# -gt 0 ]]; do
         --control-addr) CONTROL_ADDR="$2"; shift 2 ;;
         --token)        JOIN_TOKEN="$2"; shift 2 ;;
         --node-name)    NODE_NAME="$2"; shift 2 ;;
+        # 接入向导生成的命令会带这两个参数（core 节点身份）；agent.env 记录后
+        # 由控制面按 hostname 关联，当前仅接受以避免"未知参数"退出。
+        --node-id)      NODE_ID="$2"; shift 2 ;;
+        --cluster-id)   CLUSTER_ID="$2"; shift 2 ;;
         --mirror)       KC_MIRROR="$2"; shift 2 ;;
         --version)      VERSION="$2"; shift 2 ;;
         --no-deps)      NO_DEPS=true; shift ;;
@@ -404,6 +409,9 @@ write_agent_env() { # $1=control_addr $2=join_token
 CONTROL_ADDR=$1
 JOIN_TOKEN=$2
 NODE_NAME=${NODE_NAME}
+# 接入向导下发的 core 节点身份（可选；控制面按 hostname 关联，留空亦可）
+NODE_ID=${NODE_ID}
+CLUSTER_ID=${CLUSTER_ID}
 CPU_RATIO=${CPU_RATIO}
 MEM_RATIO=${MEM_RATIO}
 DISK_RATIO=${DISK_RATIO}

@@ -189,6 +189,16 @@ func (a *API) Register(parent *gin.RouterGroup) {
 	v1.PUT("/nodes/:id/network", a.PutNodeNetwork)
 	v1.POST("/public-ips", a.CreatePublicIP)
 	v1.DELETE("/public-ips/:id", a.DeletePublicIP)
+	// 财务/业务系统对接（模块 74，v0.9.0）：
+	// 账单流水/订单/钱包/用量明细（keyset 游标），钱包充值，平台基础数据。
+	v1.GET("/billing/ledger", a.ListBillingLedger)
+	v1.GET("/billing/orders", a.ListBillingOrders)
+	v1.GET("/billing/wallets", a.ListBillingWallets)
+	v1.GET("/billing/usage-reports", a.ListUsageReports)
+	v1.GET("/billing/traffic-debits", a.ListTrafficDebits)
+	v1.POST("/billing/wallets/:currency/topups", a.TopupWallet)
+	v1.GET("/tenants", a.ListTenants)
+	v1.GET("/networks", a.ListNetworks)
 }
 
 const (

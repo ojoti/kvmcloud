@@ -102,7 +102,8 @@ func TestAgentCommandsReport_SuccessAdvancesTaskAndVM(t *testing.T) {
 	steps := []sqlStep{
 		agentResolveStep(testCoreNode.String()),
 		{contains: "kvmcloud_core.outbox_events", affected: 1},
-		{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.power", testVM.String()}}},
+		// v0.9.0：回报收敛需要 task 的 tenant_id（建机配额释放 / NAT 归属）。
+		{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.power", testVM.String(), testTenant.String()}}},
 		{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
 		{contains: "kvmcloud_core.vms", affected: 1},
 	}

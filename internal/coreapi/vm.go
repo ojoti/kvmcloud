@@ -220,17 +220,21 @@ func (a *API) CreateVM(c *gin.Context) {
 	var imageID string
 	var imageSourceName any
 	var localImageID string
+	// localImageStorageRef 命中 local_images 时的本地 qcow2 路径（Agent 直接用）。
+	var localImageStorageRef string
 	if request.ImageSourceName != "" {
 		imageSourceName = request.ImageSourceName
 		// 规范名路径：优先命中本地镜像库可用项（available + 已知大小 + 对租户可见）。
-		err = row(ctx, tx, query.Select("i.id").From("kvmcloud_core.local_images i").
+		var storageRef sql.NullString
+		err = row(ctx, tx, query.Select("i.id", "i.storage_ref").From("kvmcloud_core.local_images i").
 			Where(sq.Eq{"i.name": request.ImageSourceName, "i.pull_state": "available"}).
 			Where(sq.Or{sq.Eq{"i.tenant_id": nil}, sq.Eq{"i.tenant_id": p.TenantID.String()}}).
 			Where("i.size_bytes IS NOT NULL").
-			Suffix("FOR SHARE"), &imageID)
+			Suffix("FOR SHARE"), &imageID, &storageRef)
 		switch {
 		case err == nil:
-			// 本地已有可用镜像，直接建机。
+			// 本地已有可用镜像，直接建机；带上本地路径给 Agent。
+			localImageStorageRef = storageRef.String
 		case errors.Is(err, sql.ErrNoRows):
 			// 本地无镜像：解析可见远端镜像（active 源 + 优先级序），登记 pending
 			// 拉取任务并随 vm.create 链执行——Agent 先跑 ImagePipeline 再建机。
@@ -267,15 +271,36 @@ func (a *API) CreateVM(c *gin.Context) {
 			return
 		}
 	} else {
-		err = row(ctx, tx, query.Select("id").From("kvmcloud_core.images").
-			Where(sq.Eq{"id": request.ImageID.String(), "state": "ready"}).
-			Where(sq.Or{sq.Eq{"tenant_id": nil}, sq.Eq{"tenant_id": p.TenantID.String()}}).
-			Where(sq.LtOrEq{"min_disk_gib": request.RootDiskGiB}), &imageID)
-		if errors.Is(err, sql.ErrNoRows) {
-			fail(c, http.StatusNotFound, "image_not_found_or_too_large")
-			return
-		}
-		if err != nil {
+		// image_id 兼容两处来源（v0.9.0）：
+		//  1) 镜像市场的本地镜像产物 local_images（前端"本地镜像"列表即此表）；
+		//  2) 经典 images 表（state=ready）。
+		// 优先 local_images（pull_state=available 且有 storage_ref），否则回退 images。
+		var storageRef sql.NullString
+		err = row(ctx, tx, query.Select("storage_ref").
+			From("kvmcloud_core.local_images").
+			Where(sq.Eq{"id": request.ImageID.String(), "pull_state": "available"}).
+			Where(sq.Or{sq.Eq{"tenant_id": nil}, sq.Eq{"tenant_id": p.TenantID.String()}}),
+			&storageRef)
+		if err == nil && storageRef.Valid && storageRef.String != "" {
+			// 本地镜像可直接给 Agent 用（不需要下载/转换）。
+			imageID = request.ImageID.String()
+			localImageStorageRef = storageRef.String
+			imageSourceName = ""
+		} else if errors.Is(err, sql.ErrNoRows) || (err == nil && !storageRef.Valid) {
+			// 回退经典 images 表
+			err = row(ctx, tx, query.Select("id").From("kvmcloud_core.images").
+				Where(sq.Eq{"id": request.ImageID.String(), "state": "ready"}).
+				Where(sq.Or{sq.Eq{"tenant_id": nil}, sq.Eq{"tenant_id": p.TenantID.String()}}).
+				Where(sq.LtOrEq{"min_disk_gib": request.RootDiskGiB}), &imageID)
+			if errors.Is(err, sql.ErrNoRows) {
+				fail(c, http.StatusNotFound, "image_not_found_or_too_large")
+				return
+			}
+			if err != nil {
+				databaseError(c, err)
+				return
+			}
+		} else if err != nil {
 			databaseError(c, err)
 			return
 		}
@@ -347,6 +372,10 @@ func (a *API) CreateVM(c *gin.Context) {
 		fail(c, http.StatusServiceUnavailable, "entropy_unavailable")
 		return
 	}
+	// 节点网络配置：NAT 模式下 VM 仍桥到内部网桥（virbr0），公网出口由 nft
+	// 端口转发承担；此处把预期的桥接网口下发给 Agent（install 期 AGENT_BRIDGE
+	// 为准，core 节点表暂不存 bridge 列，故留空由 Agent 用本地配置）。
+	nodeBridge := ""
 	var poolID any
 	if request.Bandwidth.SharedPoolID != nil {
 		poolID = request.Bandwidth.SharedPoolID.String()
@@ -384,21 +413,28 @@ func (a *API) CreateVM(c *gin.Context) {
 			return
 		}
 	}
-	// Outbox 负载只含声明式标识与规格：无 SSH、无密码、无 shell、无任意 URL/路径。
+	// Outbox 负载只含声明式标识与规格：无 SSH 私钥、无密码、无 shell、无任意 URL。
+	// v0.9.0 增补 Agent 建机必需字段：private_ipv4（cloud-init 静态地址）、
+	// mac（DB 权威值，替代 Agent 侧按 VMID 推导）、local_image_storage_ref
+	// （本地镜像路径）、bridge（节点网络配置）。
 	payload, _, err := digestJSON(struct {
-		EventID         uuid.UUID       `json:"event_id"`
-		TaskID          uuid.UUID       `json:"task_id"`
-		TenantID        uuid.UUID       `json:"tenant_id"`
-		NodeID          string          `json:"node_id"`
-		VMID            uuid.UUID       `json:"vm_id"`
-		NICID           uuid.UUID       `json:"nic_id"`
-		RootVolumeID    uuid.UUID       `json:"root_volume_id"`
-		Generation      int64           `json:"generation"`
-		Kind            string          `json:"kind"`
-		MAC             string          `json:"mac"`
-		LocalImageID    string          `json:"local_image_id,omitempty"`
-		Spec            CreateVMRequest `json:"spec"`
-	}{eventID, taskID, p.TenantID, nodeID, vmID, nicID, volumeID, 1, "vm.create", mac, localImageID, request})
+		EventID      uuid.UUID       `json:"event_id"`
+		TaskID       uuid.UUID       `json:"task_id"`
+		TenantID     uuid.UUID       `json:"tenant_id"`
+		NodeID       string          `json:"node_id"`
+		VMID         uuid.UUID       `json:"vm_id"`
+		NICID        uuid.UUID       `json:"nic_id"`
+		RootVolumeID uuid.UUID       `json:"root_volume_id"`
+		Generation   int64           `json:"generation"`
+		Kind         string          `json:"kind"`
+		MAC          string          `json:"mac"`
+		PrivateIPv4  string          `json:"private_ipv4,omitempty"`
+		LocalImageID string          `json:"local_image_id,omitempty"`
+		LocalImageRef string         `json:"local_image_storage_ref,omitempty"`
+		Bridge       string          `json:"bridge,omitempty"`
+		Spec         CreateVMRequest `json:"spec"`
+	}{eventID, taskID, p.TenantID, nodeID, vmID, nicID, volumeID, 1, "vm.create",
+		mac, privateIPv4, localImageID, localImageStorageRef, nodeBridge, request})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "serialization_failed")
 		return

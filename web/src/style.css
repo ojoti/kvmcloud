@@ -157,16 +157,86 @@ details.folding summary { cursor: pointer; color: var(--muted); font-size: 13px;
 .dash-card-head span:last-child { font-weight: 400; }
 
 /* 世界地图（WorldMap.vue） */
+.worldmap-wrap { position: relative; }
 .worldmap { width: 100%; height: auto; display: block; }
-.worldmap .wm-ocean { fill: #0b1220; stroke: var(--border); }
-.worldmap .wm-grid line { stroke: #16213a; stroke-width: 1; }
-.worldmap .wm-dots circle { fill: #24407a; }
+.worldmap .wm-ocean { stroke: var(--border); }
+.worldmap .wm-grid line { stroke: #1b2b45; stroke-width: 1; opacity: .55; }
+.worldmap .wm-grid line.wm-equator { stroke: #2a4060; stroke-dasharray: 4 4; opacity: .8; }
+/* 陆地：真实轮廓栅格（低饱和青灰，接近卫星夜视图） */
+.worldmap .wm-land rect { fill: #1d3a52; opacity: .95; }
 .worldmap .wm-node { cursor: pointer; }
-.worldmap .wm-node .halo { fill: transparent; }
-.worldmap .wm-node:hover .halo { fill: rgba(56, 189, 248, .18); }
+.worldmap .wm-node .halo { fill: transparent; transition: fill .15s; }
+.worldmap .wm-node:hover .halo { fill: rgba(56, 189, 248, .2); }
+.worldmap .wm-node.selected .halo { fill: rgba(56, 189, 248, .3); }
 .worldmap .wm-node .dot.wm-ok { fill: var(--ok); }
 .worldmap .wm-node .dot.wm-warn { fill: var(--warn); }
 .worldmap .wm-node .dot.wm-bad { fill: var(--bad); }
+.worldmap .wm-node .dot { filter: url(#wmGlow); }
+/* VM 状态环与 VM 小点 */
+.worldmap .wm-node .vm-ring {
+  fill: none; stroke: var(--ok); stroke-width: 1.6; opacity: .75;
+}
+.worldmap .wm-node .vm-dot { stroke: rgba(11,17,32,.8); stroke-width: .8; }
+.worldmap .wm-node .vm-dot.running { fill: var(--ok); }
+.worldmap .wm-node .vm-dot.stopped { fill: var(--muted); }
+.worldmap .wm-node .vm-dot.error { fill: var(--bad); }
+.worldmap .wm-node .vm-dot.creating, .worldmap .wm-node .vm-dot.resizing,
+.worldmap .wm-node .vm-dot.migrating { fill: var(--warn); }
+/* 未定位节点侧栏 */
+.wm-unlocated {
+  position: absolute; left: 10px; bottom: 10px; max-width: 190px;
+  background: rgba(11,17,32,.9); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px; font-size: 12px;
+}
+.wm-unlocated .wu-title { color: var(--muted); margin-bottom: 4px; font-size: 11px; }
+.wm-unlocated .wu-item {
+  display: block; width: 100%; text-align: left; background: none;
+  border: none; color: var(--text); cursor: pointer; padding: 2px 4px;
+  border-radius: 4px; font-size: 12px;
+}
+.wm-unlocated .wu-item:hover, .wm-unlocated .wu-item.selected { background: var(--panel-2); }
+
+/* 仪表盘：选中节点的 VM 清单 */
+.vm-mini-list { display: flex; flex-direction: column; gap: 3px; max-height: 260px; overflow-y: auto; }
+.vm-mini {
+  display: flex; align-items: center; gap: 7px; width: 100%;
+  background: var(--panel-2); border: 1px solid transparent; border-radius: 6px;
+  padding: 5px 8px; cursor: pointer; color: var(--text); font-size: 12px;
+  text-align: left;
+}
+.vm-mini:hover { border-color: var(--accent); }
+.vm-dot-inline { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.vm-dot-inline.running { background: var(--ok); }
+.vm-dot-inline.stopped { background: var(--muted); }
+.vm-dot-inline.error { background: var(--bad); }
+.vm-dot-inline.creating, .vm-dot-inline.resizing, .vm-dot-inline.migrating { background: var(--warn); }
+.vm-mini .vm-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vm-mini .vm-spec { color: var(--muted); font-size: 11px; }
+.wm-tip-text .tt-hint { color: var(--accent); }
+
+/* 虚拟机详情抽屉（VMDetail.vue） */
+.vm-drawer-mask {
+  position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 60;
+  display: flex; justify-content: flex-end;
+}
+.vm-drawer {
+  width: min(480px, 92vw); height: 100%; overflow-y: auto;
+  background: var(--panel); border-left: 1px solid var(--border);
+  padding: 18px 20px; box-shadow: -12px 0 32px rgba(0,0,0,.45);
+}
+.vd-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
+.vd-title { font-size: 18px; font-weight: 700; }
+.vd-sub { color: var(--muted); font-size: 11px; margin-top: 2px; word-break: break-all; }
+.vd-section {
+  border-top: 1px solid var(--border); padding: 12px 0;
+}
+.vd-head-line { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+.vd-row { display: flex; gap: 12px; padding: 3px 0; font-size: 13px; }
+.vd-row .k { color: var(--muted); width: 76px; flex: none; }
+.vd-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.btn.danger { color: var(--bad); border-color: rgba(248,113,113,.45); }
+tr.vm-row { cursor: pointer; }
+tr.vm-row:hover { background: var(--panel-2); }
 .wm-tip-text {
   position: absolute; z-index: 20; pointer-events: none;
   background: rgba(11, 17, 32, .96); border: 1px solid var(--accent);

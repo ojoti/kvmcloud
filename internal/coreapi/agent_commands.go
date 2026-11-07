@@ -405,9 +405,10 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 	}
 
 	var kind, vmID string
-	err = row(ctx, tx, query.Select("kind", "vm_id").From("kvmcloud_core.tasks").
+	var taskTenant uuid.UUID
+	err = row(ctx, tx, query.Select("kind", "vm_id", "tenant_id").From("kvmcloud_core.tasks").
 		Where(sq.Eq{"id": taskID.String()}).
-		Where("state IN ('pending','running','unknown')"), &kind, &vmID)
+		Where("state IN ('pending','running','unknown')"), &kind, &vmID, &taskTenant)
 	if errors.Is(err, sql.ErrNoRows) {
 		// 任务已终态（重复回报）：事件已发布，幂等成功。
 		return tx.Commit()
@@ -445,7 +446,98 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 			return err
 		}
 	}
+	// 建机结果收敛（v0.9.0）：成功 → creating 转 running、根卷 creating 转
+	// available、observed_version 追平 desired_version；失败 → error 并释放
+	// 租户配额与节点预留（否则失败一次就永久吃掉额度）。
+	if kind == "vm.create" && vmID != "" {
+		if err = a.convergeCreateState(ctx, tx, taskTenant, vmID, ok); err != nil {
+			return err
+		}
+	}
+	// 变配 / 迁移失败回退（v0.9.0）：这两类 API 在受理时就改了状态/位置，
+	// Agent 失败后必须回退，否则 VM 永久卡在 resizing / 与实际宿主机不符。
+	if !ok && vmID != "" {
+		switch kind {
+		case "vm.resize":
+			if _, err = exec(ctx, tx, query.Update("kvmcloud_core.vms").
+				Set("state", "running").Set("updated_at", sq.Expr("now()")).
+				Where(sq.Eq{"id": vmID}).Where(sq.Eq{"state": "resizing"})); err != nil {
+				return err
+			}
+		case "vm.migrate":
+			if _, err = exec(ctx, tx, query.Update("kvmcloud_core.vms").
+				Set("state", "running").Set("updated_at", sq.Expr("now()")).
+				Where(sq.Eq{"id": vmID}).Where(sq.Eq{"state": "migrating"})); err != nil {
+				return err
+			}
+		}
+	}
 	return tx.Commit()
+}
+
+// convergeCreateState 建机结果收敛。
+//
+// 成功：vms creating→running、根卷 creating→available、observed_version 追平
+// desired_version（Agent 已按 spec 建成）。
+// 失败：vms→error，并释放租户配额与节点预留 —— 受理事务里已经扣减，
+// 不释放会导致每失败一次就永久占用一份额度（资源泄漏）。
+func (a *API) convergeCreateState(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID,
+	vmID string, ok bool) error {
+	if ok {
+		if _, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+			Set("state", "running").
+			Set("observed_version", sq.Expr("desired_version")).
+			Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
+			Where(sq.Eq{"state": "creating"})); err != nil {
+			return err
+		}
+		_, err := exec(ctx, tx, query.Update("kvmcloud_core.volumes").
+			Set("state", "available").
+			Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String(), "role": "root"}).
+			Where(sq.Eq{"state": "creating"}))
+		return err
+	}
+
+	// 失败：先取规格（用于释放配额），再置 error 并释放预留。
+	var vcpus, memMiB, diskGiB, minKbps int64
+	err := row(ctx, tx, query.Select("vcpus", "memory_mib", "root_disk_gib").
+		From("kvmcloud_core.vms").
+		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}),
+		&vcpus, &memMiB, &diskGiB)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // VM 已被删除：无需收敛
+	}
+	if err != nil {
+		return err
+	}
+	// 带宽保障量（释放配额时同扣同还）。
+	var minNull sql.NullInt64
+	_ = row(ctx, tx, query.Select("min_kbps").From("kvmcloud_core.bandwidth_policies").
+		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String()}), &minNull)
+	if minNull.Valid {
+		minKbps = minNull.Int64
+	}
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.vms").
+		Set("state", "error").Set("updated_at", sq.Expr("now()")).
+		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
+		Where(sq.Eq{"state": "creating"})); err != nil {
+		return err
+	}
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.tenant_quotas").
+		Set("used_vms", sq.Expr("GREATEST(used_vms - 1, 0)")).
+		Set("used_vcpus", sq.Expr("GREATEST(used_vcpus - ?, 0)", vcpus)).
+		Set("used_memory_mib", sq.Expr("GREATEST(used_memory_mib - ?, 0)", memMiB)).
+		Set("used_disk_gib", sq.Expr("GREATEST(used_disk_gib - ?, 0)", diskGiB)).
+		Set("used_min_kbps", sq.Expr("GREATEST(used_min_kbps - ?, 0)", minKbps)).
+		Set("version", sq.Expr("version + 1")).
+		Where(sq.Eq{"tenant_id": tenantID.String()})); err != nil {
+		return err
+	}
+	// 节点预留同步释放（purpose=create 的那条）。
+	_, err = exec(ctx, tx, query.Delete("kvmcloud_core.resource_reservations").
+		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String(), "purpose": "create"}))
+	return err
 }
 
 // convergeNATStates 收敛某节点公网 IP 下的端口映射状态。

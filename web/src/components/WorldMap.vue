@@ -1,37 +1,81 @@
 <template>
-  <svg class="worldmap" viewBox="0 0 800 400" fill="none">
-    <rect class="wm-ocean" x="0" y="0" width="800" height="400" rx="10" />
-    <!-- 网格（每 100px 一条，浅） -->
-    <g class="wm-grid">
-      <line x1="400" y1="0" x2="400" y2="400" />
-      <line x1="0" y1="200" x2="800" y2="200" />
-      <line v-for="i in 7" :key="'v'+i" :x1="i*100" y1="0" :x2="i*100" y2="400" opacity="0.5" />
-      <line v-for="i in 3" :key="'h'+i" x1="0" :y1="i*100" x2="800" :y2="i*100" opacity="0.5" />
-    </g>
-    <!-- 世界轮廓：点阵（等距圆柱 Nylon 投影采样，无文本，低细节风格） -->
-    <g class="wm-dots">
-      <circle v-for="(d, i) in dots" :key="i" :cx="d[0]" :cy="d[1]" r="2.2" />
-    </g>
-    <!-- 节点点位：颜色 = 水位，大小 = 最高占用；未设置 region 的节点落在左下角默认位 -->
-    <g class="wm-nodes">
-      <g v-for="(p, i) in plotted" :key="i" class="wm-node"
-         :class="p.cls" :transform="`translate(${p.x},${p.y})`"
-         @mouseenter="hover = i" @mouseleave="hover = -1">
-        <circle class="halo" :r="p.r + 4" />
-        <circle class="dot" :r="p.r" />
+  <div class="worldmap-wrap">
+    <svg class="worldmap" viewBox="0 0 800 400" fill="none">
+      <defs>
+        <radialGradient id="wmGlobe" cx="50%" cy="45%" r="60%">
+          <stop offset="0%" stop-color="#1e3a5f" />
+          <stop offset="70%" stop-color="#132a44" />
+          <stop offset="100%" stop-color="#0b1a2b" />
+        </radialGradient>
+        <filter id="wmGlow" x="-50%" y="-50%" width="200%" height="200%">
+          <feGaussianBlur stdDeviation="3" result="b" />
+          <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+      </defs>
+
+      <!-- 海洋（球面感渐变） -->
+      <rect class="wm-ocean" x="0" y="0" width="800" height="400" rx="12" fill="url(#wmGlobe)" />
+      <!-- 经纬网格 -->
+      <g class="wm-grid">
+        <line v-for="i in 7" :key="'v'+i" :x1="i*100" y1="0" :x2="i*100" y2="400" />
+        <line v-for="i in 3" :key="'h'+i" x1="0" :y1="i*100" x2="800" :y2="i*100" />
+        <line x1="0" y1="200" x2="800" y2="200" class="wm-equator" />
       </g>
-    </g>
-  </svg>
-  <!-- 文本（HTML 层，避免 SVG 文本字体不一致） -->
-  <div v-if="hover >= 0" class="wm-tip-text"
-       :style="{ left: tipLeft, top: tipTop }">
-    <div class="tt-host mono">{{ plotted[hover].hostname }}</div>
-    <div class="tt-region">{{ plotted[hover].regionZh }}</div>
-    <div class="tt-line">vCPU <b>{{ Math.round(plotted[hover].util.cpu * 100) }}%</b>
-      · 内存 <b>{{ Math.round(plotted[hover].util.memory * 100) }}%</b>
-      · 磁盘 <b>{{ Math.round(plotted[hover].util.disk * 100) }}%</b>
-      · 带宽 <b>{{ Math.round(plotted[hover].util.bandwidth * 100) }}%</b></div>
-    <div class="tt-line">虚拟机 {{ plotted[hover].vmCount }} 台 · {{ plotted[hover].stateZh }}</div>
+
+      <!-- 陆地：真实世界轮廓栅格（world-atlas land-110m 等距圆柱采样） -->
+      <g class="wm-land">
+        <rect v-for="(d, i) in landRects" :key="i"
+              :x="d[0]" :y="d[1]" :width="d[2]" :height="d[3]" rx="1" />
+      </g>
+
+      <!-- 节点：点击选中，展开该节点下的 VM -->
+      <g class="wm-nodes">
+        <g v-for="p in plotted" :key="p.key" class="wm-node"
+           :class="[p.cls, { selected: selectedNode === p.key }]"
+           :transform="`translate(${p.x},${p.y})`"
+           @mouseenter="hover = p.key" @mouseleave="hover = ''"
+           @click="$emit('select-node', p.key)">
+          <circle class="halo" :r="p.r + 6" />
+          <circle class="dot" :r="p.r" />
+          <!-- 该节点下 VM 状态环：running / stopped / error 三段 -->
+          <circle v-if="p.vmTotal" class="vm-ring"
+                  :r="p.r + 3.5" :stroke-dasharray="p.ring" stroke-dashoffset="0"
+                  transform="rotate(-90)" />
+          <!-- VM 小点：绕节点环形分布 -->
+          <circle v-for="(v, vi) in p.vms.slice(0, 12)" :key="v.id"
+                  class="vm-dot" :class="v.state"
+                  :cx="vmOffset(vi, p.vms.length).x" :cy="vmOffset(vi, p.vms.length).y" r="2.6" />
+        </g>
+      </g>
+    </svg>
+
+    <!-- 悬浮提示 -->
+    <div v-if="hoverPlotted" class="wm-tip-text"
+         :style="{ left: tipLeft, top: tipTop }">
+      <div class="tt-host mono">{{ hoverPlotted.hostname }}</div>
+      <div class="tt-region">{{ hoverPlotted.regionZh }} · {{ hoverPlotted.stateZh }}</div>
+      <div class="tt-line">
+        vCPU <b>{{ Math.round(hoverPlotted.util.cpu * 100) }}%</b>
+        · 内存 <b>{{ Math.round(hoverPlotted.util.memory * 100) }}%</b>
+        · 磁盘 <b>{{ Math.round(hoverPlotted.util.disk * 100) }}%</b>
+        · 带宽 <b>{{ Math.round(hoverPlotted.util.bandwidth * 100) }}%</b>
+      </div>
+      <div class="tt-line">
+        虚拟机 <b>{{ hoverPlotted.vmTotal }}</b> 台
+        <template v-if="hoverPlotted.vmRunning">（运行 {{ hoverPlotted.vmRunning }}）</template>
+        <span class="tt-hint">· 点击查看</span>
+      </div>
+    </div>
+
+    <!-- 未定位节点侧栏 -->
+    <div v-if="unlocated.length" class="wm-unlocated">
+      <div class="wu-title">未设置位置（{{ unlocated.length }}）</div>
+      <button v-for="n in unlocated" :key="n.key" class="wu-item"
+              :class="{ selected: selectedNode === n.key }"
+              @click="$emit('select-node', n.key)">
+        {{ n.hostname }}<span v-if="n.vmTotal"> · {{ n.vmTotal }} 台</span>
+      </button>
+    </div>
   </div>
 </template>
 
@@ -39,77 +83,84 @@
 import { ref, computed } from 'vue'
 import { wmClass } from '../api.js'
 import { onlineStateZh, regionZh, regionXY } from '../ui.js'
+import { LAND_BANDS } from '../landBands.js'
 
-const props = defineProps({ nodes: { type: Array, default: () => [] } })
-const hover = ref(-1)
+const props = defineProps({
+  // nodes: [{ key, hostname, region, status, watermarks:{cpu,memory,disk,bandwidth}, vms:[] }]
+  nodes: { type: Array, default: () => [] },
+  selectedNode: { type: String, default: '' },
+})
+defineEmits(['select-node'])
 
-// 世界轮廓点阵：低细节等距圆柱投影近似（IPv4 大块陆地形状，手绘栅格，无数量表依赖）。
-// 每行一条“大陆带”：[yCenter, xStart..xEnd, 步长]（viewBox 800x400）。太平洋留白。
-const LAND_BANDS = [
-  [22, [[300, 395], [430, 505], [555, 585]]],        // 格陵兰+北欧+俄北
-  [32, [[70, 130], [185, 305], [340, 520], [560, 640]]],  // 加拿大/阿拉斯加/欧亚
-  [42, [[80, 135], [200, 240], [255, 350], [360, 555], [570, 660]]],
-  [52, [[90, 140], [210, 250], [270, 330], [345, 550], [575, 655]]],
-  [62, [[95, 145], [215, 340], [350, 545], [585, 650]]],   // 美国/中美/欧/俄/中
-  [72, [[110, 150], [225, 265], [285, 330], [345, 480], [500, 560], [585, 645]]],
-  [82, [[120, 255], [340, 420], [445, 470], [555, 660]]],  // 墨西哥/北非/中东/亚
-  [92, [[125, 245], [300, 350], [365, 430], [520, 620], [650, 680]]], // 中美/西非/南亚
-  [102, [[130, 230], [310, 360], [380, 430], [540, 640], [655, 675]]], // 南美北/非洲/东南亚
-  [112, [[140, 220], [320, 365], [395, 430], [550, 630]]],
-  [122, [[150, 215], [330, 370], [560, 620]]],        // 南美/南非/印尼
-  [132, [[160, 210], [340, 365], [575, 615]]],
-  [142, [[170, 205], [580, 610]]],                    // 南美尖/澳洲北
-  [152, [[175, 200]]],
-  [190, [[590, 635]]],                                // 澳洲南
-  [200, [[595, 630]]],
-  [215, [[600, 625]]],                                // 新西兰方向
-  [230, [[615, 630]]],
-]
-// 展开成点阵（步长 15px），带端点内收
-const dots = computed(() => {
+const hover = ref('')
+
+// 陆地栅格数据（真实 world-atlas 轮廓，见 src/landBands.js）
+// 展开成矩形带：[x, y, w, h]（高度 6px，覆盖相邻两行之间）
+const landRects = computed(() => {
   const out = []
-  for (const [y, bands] of LAND_BANDS) {
-    for (const [a, b] of bands) {
-      for (let x = a; x <= b; x += 15) out.push([x, y])
-    }
+  for (const [y, runs] of LAND_BANDS) {
+    for (const [a, b] of runs) out.push([a, y - 3, b - a, 6])
   }
   return out
 })
 
-// 节点定位：占用最高维度决定点半径；水位等级决定颜色 class。
-// 未设置 region → 无坐标，统一堆到左下角图例位（60,340），悬浮仍可查看。
-const FALLBACK_X = 60, FALLBACK_Y = 340
+// VM 绕节点分布（最多 12 个；超过则只显示前 12）
+function vmOffset(i, total) {
+  const n = Math.min(total, 12)
+  if (n <= 1) return { x: 0, y: -8 }
+  const radius = 10 + Math.min(n, 12) * 0.55
+  const angle = (i / n) * Math.PI * 2 - Math.PI / 2
+  return { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius }
+}
+
 const plotted = computed(() => props.nodes.map(n => {
   const xy = regionXY(n.region)
   const u = n.watermarks || {}
-  const maxU = Math.max(u.cpu || 0, u.mem || 0, u.disk || 0, u.bw || 0)
-  const cls = wmClass(maxU)
+  const vms = n.vms || []
+  const running = vms.filter(v => v.state === 'running').length
+  const stopped = vms.filter(v => v.state === 'stopped').length
+  const other = vms.length - running - stopped
+  const circumference = 2 * Math.PI * (4 + Math.min(Math.max(
+    u.cpu || 0, u.memory || 0, u.disk || 0, u.bandwidth || 0) * 10, 10) + 3.5)
   return {
-    x: xy ? xy.x : FALLBACK_X,
-    y: xy ? xy.y : FALLBACK_Y,
-    r: 4 + Math.min(maxU * 10, 10),
-    cls,
+    key: n.key,
+    x: xy ? xy.x : -999,       // 无坐标的不画在地图上（走侧栏）
+    y: xy ? xy.y : -999,
+    located: !!xy,
+    r: 4 + Math.min(Math.max(u.cpu || 0, u.memory || 0, u.disk || 0, u.bandwidth || 0) * 10, 10),
+    cls: wmClass(Math.max(u.cpu || 0, u.memory || 0, u.disk || 0, u.bandwidth || 0)),
     hostname: n.hostname,
     regionZh: regionZh(n.region) || '位置未设置',
     stateZh: onlineStateZh(n.status),
-    vmCount: n.vm_count != null ? n.vm_count : null,
+    vmTotal: vms.length,
+    vmRunning: running,
+    vms,
+    ring: vms.length
+      ? `${(running / vms.length) * circumference} ${circumference}`
+      : null,
     util: {
-      cpu: u.cpu || 0, mem: u.mem || 0, disk: u.disk || 0, bandwidth: u.bw || 0,
+      cpu: u.cpu || 0, memory: u.memory || 0,
+      disk: u.disk || 0, bandwidth: u.bandwidth || 0,
     },
   }
 }))
 
+// 已定位/未定位分离
+const located = computed(() => plotted.value.filter(p => p.located))
+const unlocated = computed(() => plotted.value.filter(p => !p.located))
+
+const hoverPlotted = computed(() => plotted.value.find(p => p.key === hover.value) || null)
+
 const tipLeft = computed(() => {
-  if (hover.value < 0) return 0
-  const p = plotted.value[hover.value]
-  // 百分比定位（地图容器等比例缩放 SVG：x/800*100%）
-  const pct = Math.min(Math.max((p.x / 800) * 100, 8), 72)
+  const p = hoverPlotted.value
+  if (!p) return 0
+  const pct = Math.min(Math.max((p.x / 800) * 100, 6), 68)
   return pct + '%'
 })
 const tipTop = computed(() => {
-  if (hover.value < 0) return 0
-  const p = plotted.value[hover.value]
-  const pct = Math.min(Math.max((p.y / 400) * 100, 10), 85)
+  const p = hoverPlotted.value
+  if (!p) return 0
+  const pct = Math.min(Math.max((p.y / 400) * 100, 8), 82)
   return pct + '%'
 })
 </script>

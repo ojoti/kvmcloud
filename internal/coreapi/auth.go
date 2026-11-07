@@ -96,7 +96,7 @@ func roleScopes(role string) []string {
 		return []string{"vms:write", "vms:read", "nodes:enroll", "nodes:read", "tenants:read",
 			"images:read", "images:write", "dashboard:read", "billing:write", "billing:read",
 			"audit:read", "volumes:read", "volumes:write", "bandwidth:priority:high",
-			"settings:read", "settings:write"}
+			"settings:read", "settings:write", "platform:read"}
 	case "operator":
 		return []string{"vms:write", "vms:read", "nodes:read", "tenants:read",
 			"images:read", "images:write", "dashboard:read", "billing:read",

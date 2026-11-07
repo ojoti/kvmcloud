@@ -133,6 +133,31 @@ type natPayload struct {
 	} `json:"deleting"`
 }
 
+// createPayload 控制面 CreateVM 下发的 vm.create 载荷。
+type createPayload struct {
+	EventID      string `json:"event_id"`
+	TaskID       string `json:"task_id"`
+	VMID         string `json:"vm_id"`
+	NICID        string `json:"nic_id"`
+	RootVolumeID string `json:"root_volume_id"`
+	MAC          string `json:"mac"`
+	// v0.9.0 新增（控制面声明的权威值）
+	PrivateIPv4 string `json:"private_ipv4"`
+	LocalImage  string `json:"local_image_storage_ref"` // 本地 qcow2 绝对路径（镜像市场产物）
+	Bridge      string `json:"bridge"`
+	Spec        struct {
+		Name          string   `json:"name"`
+		VCPUs         int32    `json:"vcpus"`
+		MemoryMiB     int64    `json:"memory_mib"`
+		RootDiskGiB   int64    `json:"root_disk_gib"`
+		SSHPublicKeys []string `json:"ssh_public_keys"`
+		Bandwidth     struct {
+			MinKbps int64 `json:"min_kbps"`
+			MaxKbps int64 `json:"max_kbps"`
+		} `json:"bandwidth"`
+	} `json:"spec"`
+}
+
 // handleCommand 分发执行单条命令并回报（成败都回报，含 unsupported_kind）。
 func (cc *commandClient) handleCommand(ctx context.Context, log *slog.Logger,
 	prov *agentlib.Provisioner, cmd agentCommand) {
@@ -144,6 +169,35 @@ func (cc *commandClient) handleCommand(ctx context.Context, log *slog.Logger,
 func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 	prov *agentlib.Provisioner, cmd agentCommand) (bool, string, string) {
 	switch cmd.Kind {
+	case "vm.create":
+		var p createPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "create_payload_invalid", ""
+		}
+		if p.VMID == "" {
+			return false, "create_vm_missing", ""
+		}
+		agentMu.Lock()
+		defer agentMu.Unlock()
+		err := prov.Provision(agentlib.ProvisionSpec{
+			VMID: p.VMID, Name: p.Spec.Name,
+			VCPUs: p.Spec.VCPUs, MemMB: p.Spec.MemoryMiB, DiskGB: p.Spec.RootDiskGiB,
+			MinKbps: p.Spec.Bandwidth.MinKbps, MaxKbps: p.Spec.Bandwidth.MaxKbps,
+			MAC: p.MAC, PrivateIPv4: p.PrivateIPv4,
+			ImagePath: p.LocalImage, SSHPublicKeys: p.Spec.SSHPublicKeys,
+			Bridge: p.Bridge,
+		})
+		if err != nil {
+			log.Warn("vm create failed", "vm_id", p.VMID, "task_id", cmd.TaskID, "err", err)
+			return false, err.Error(), ""
+		}
+		// 建机后回读实际网卡地址（DHCP/静态可能不同），随回报带给控制面校准账本。
+		actual := ""
+		if out, ierr := prov.DomainInterfaceAddress(agentlib.DomainName(p.VMID)); ierr == nil {
+			actual = out
+		}
+		log.Info("vm created", "vm_id", p.VMID, "task_id", cmd.TaskID, "ip", actual)
+		return true, "", "running"
 	case "vm.reinstall":
 		var p reinstallPayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {

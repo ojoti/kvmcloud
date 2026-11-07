@@ -248,6 +248,9 @@ func preflight() []sqlStep {
 		{query: true, contains: "kvmcloud_core.tenants", rows: [][]driver.Value{{testTenant.String()}}},
 		{contains: "INSERT INTO kvmcloud_core.idempotency_keys", affected: 1},
 		{query: true, contains: "kvmcloud_core.networks", rows: [][]driver.Value{{testCluster.String()}}},
+		// v0.9.0：image_id 先查镜像市场产物 local_images（available + storage_ref），
+		// 未命中再回退经典 images 表。测试走回退路径（返回空行）。
+		{query: true, contains: "kvmcloud_core.local_images", rows: [][]driver.Value{}},
 		{query: true, contains: "kvmcloud_core.images", rows: [][]driver.Value{{testImage.String()}}},
 	}
 }

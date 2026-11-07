@@ -20,6 +20,19 @@ import (
 	"github.com/kvm-cloud/platform/internal/store"
 )
 
+// CoreNodeSyncer 把已注册节点同步进 kvmcloud_core.nodes（coreapi 调度用的表）。
+//
+// 背景：Agent 注册/心跳只写 legacy public.nodes，而 coreapi 建机调度查的是
+// kvmcloud_core.nodes —— 两表长期无桥接，导致 coreapi 建机第一步就 409
+// capacity_unavailable（core 表只有一条不可调度的 control-plane 占位行）。
+// 由控制面装配时注入实现（internal/coreapi.SyncCoreNode），grpcserver 不直接
+// 依赖 coreapi 包，保持分层。
+type CoreNodeSyncer interface {
+	// SyncCoreNode 按 hostname 幂等 upsert 已注册节点（state=online、
+	// schedulable=true、物理容量/超开比/last_seen_at）。
+	SyncCoreNode(ctx context.Context, n *model.Node) error
+}
+
 // Server 实现 cloudv1.NodeService 与 QoSService。
 type Server struct {
 	cloudv1.UnimplementedNodeServiceServer
@@ -29,11 +42,27 @@ type Server struct {
 	mon      *monitor.Monitor
 	joinAuth *auth.Validator
 	log      *slog.Logger
+	coreSync CoreNodeSyncer // 可选：nil 时仅写 legacy 节点表（降级）
 }
 
 // New 构造。
 func New(st *store.Store, mon *monitor.Monitor, joinAuth *auth.Validator, log *slog.Logger) *Server {
 	return &Server{st: st, mon: mon, joinAuth: joinAuth, log: log}
+}
+
+// SetCoreNodeSyncer 注入 core 节点表同步器（可选；nil = 只写 legacy）。
+func (s *Server) SetCoreNodeSyncer(sync CoreNodeSyncer) { s.coreSync = sync }
+
+// syncCore 把节点快照同步进 core 表；失败只记日志（不阻断注册/心跳）。
+func (s *Server) syncCore(n *model.Node) {
+	if s.coreSync == nil || n == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := s.coreSync.SyncCoreNode(ctx, n); err != nil {
+		s.log.Warn("core node sync failed", "node", n.Hostname, "err", err)
+	}
 }
 
 // Listen 在 addr 上启动 gRPC（阻塞）。
@@ -106,6 +135,7 @@ func (s *Server) Register(ctx context.Context, req *cloudv1.RegisterRequest) (*c
 		if gerr != nil {
 			return nil, status.Error(codes.Internal, gerr.Error())
 		}
+		s.syncCore(merged)
 		return s.response(ctx, merged, false), nil
 	} else if err != store.ErrNotFound {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -115,6 +145,7 @@ func (s *Server) Register(ctx context.Context, req *cloudv1.RegisterRequest) (*c
 	}
 	_ = ip // 预留：后续入库 agent 元数据
 	s.touchSeen(n.ID)
+	s.syncCore(n)
 	s.log.Info("node registered", "node", n.Hostname, "id", n.ID)
 	return s.response(ctx, n, true), nil
 }
@@ -151,6 +182,9 @@ func (s *Server) Heartbeat(ctx context.Context, req *cloudv1.HeartbeatRequest) (
 		}
 	}
 	w = s.mon.EvaluateNode(ctx, n)
+	// 心跳同时刷新 core 节点表（last_seen_at/容量/state），否则 coreapi 调度
+	// 的 90s 心跳新鲜度守卫会把节点判为过期，建机永远无候选节点。
+	s.syncCore(n)
 	return &cloudv1.HeartbeatResponse{
 		Ok:            true,
 		CpuWatermark:  w.CPU,

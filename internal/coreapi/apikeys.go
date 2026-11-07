@@ -40,6 +40,8 @@ const (
 
 // apiKeyScopesAllowed 可签发给对接密钥的 scope 白名单（最小权限：管理类
 // settings:/nodes:enroll/bandwidth:priority 不对接密钥开放）。
+// platform:read（v0.9.0）给财务/业务系统做跨租户只读对账，是最敏感的一项，
+// 签发时应在密钥名称里注明用途。
 var apiKeyScopesAllowed = map[string]bool{
 	"vms:read": true, "vms:write": true,
 	"images:read": true, "images:write": true,
@@ -47,6 +49,7 @@ var apiKeyScopesAllowed = map[string]bool{
 	"nodes:read": true, "tenants:read": true,
 	"dashboard:read": true, "billing:read": true, "billing:write": true,
 	"audit:read": true,
+	"platform:read": true,
 }
 
 // apiKeyScopesDefault 未显式指定时的只读集合。

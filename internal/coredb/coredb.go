@@ -27,7 +27,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql 006_identity.sql 007_api_keys.sql 008_node_network.sql
+//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql 006_identity.sql 007_api_keys.sql 008_node_network.sql 009_network_align.sql 010_platform_read.sql
 var ddl embed.FS
 
 // 固定种子 UUID（部署内唯一；勿在运行期变更）。
@@ -115,6 +115,22 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
 			return fmt.Errorf("coredb node_network: %w", err)
 		}
+		// 默认网络网段对齐 virbr0（009）：仅空账本时迁移旧网段。
+		sqlText, err = ddl.ReadFile("009_network_align.sql 010_platform_read.sql")
+		if err != nil {
+			return err
+		}
+		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
+			return fmt.Errorf("coredb network_align: %w", err)
+		}
+		// 平台级只读策略（010）：财务/业务系统跨租户对账 + 报表 GRANT/索引。
+		sqlText, err = ddl.ReadFile("010_platform_read.sql")
+		if err != nil {
+			return err
+		}
+		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
+			return fmt.Errorf("coredb platform_read: %w", err)
+		}
 		return nil
 	}
 	for _, step := range []struct{ name, file string }{
@@ -126,6 +142,7 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		{"identity", "006_identity.sql"},
 		{"api_keys", "007_api_keys.sql"},
 		{"node_network", "008_node_network.sql"},
+		{"network_align", "009_network_align.sql 010_platform_read.sql"},
 	} {
 		sqlText, err := ddl.ReadFile(step.file)
 		if err != nil {
@@ -483,9 +500,11 @@ func seed(ctx context.Context, db *sql.DB) error {
 		"INSERT INTO kvmcloud_core.nodes (id, cluster_id, hostname, state, schedulable, agent_spki_sha256, physical_vcpus, physical_memory_mib, physical_disk_gib, physical_nic_kbps) VALUES (" +
 			q(ControlNodeID) + ", " + q(ControlClusterID) + ", 'control-plane', 'online', false, " +
 			"decode(repeat('0', 64), 'hex'), 1, 1024, 10, 1000) ON CONFLICT (id) DO NOTHING",
-		// 默认网络：与 libvirt virbr0 缺省网段一致，供声明式 IPAM 分配私网地址。
+		// 默认网络：与 libvirt virbr0 缺省网段一致（192.168.122.0/24）。
+		// 曾写 192.168.124.0/24，与 virbr0 实际网段不符 → DNAT 目标打空
+		//（v0.9.0 修正；存量库由 009 迁移幂等对齐）。
 		"INSERT INTO kvmcloud_core.networks (id, tenant_id, cluster_id, name, ipv4_cidr) VALUES (" +
-			q(DefaultNetworkID) + ", " + q(PlatformTenantID) + ", " + q(ControlClusterID) + ", 'default', '192.168.124.0/24') ON CONFLICT DO NOTHING",
+			q(DefaultNetworkID) + ", " + q(PlatformTenantID) + ", " + q(ControlClusterID) + ", 'default', '192.168.122.0/24') ON CONFLICT DO NOTHING",
 	}
 	for _, s := range statements {
 		if _, err = tx.ExecContext(ctx, s); err != nil {

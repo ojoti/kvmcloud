@@ -71,7 +71,7 @@
       <th>名称</th><th>规格</th><th>IP</th><th>节点</th><th>镜像</th><th>状态</th><th>创建时间</th><th>操作</th>
     </tr></thead>
     <tbody>
-      <tr v-for="v in paged" :key="v.id">
+      <tr v-for="v in paged" :key="v.id" class="vm-row" @click="openDetail(v.id)">
         <td>{{ v.name }} <span class="mono muted">{{ short(v.id) }}</span></td>
         <td class="mono">{{ v.vcpus }}核 / {{ mibToGib(v.memory_mib) }}GB / {{ v.root_disk_gib }}GB</td>
         <td class="mono">{{ v.private_ipv4 || '—' }}</td>
@@ -188,11 +188,17 @@
     </table>
     <p v-else class="muted">无经典模式数据。</p>
   </details>
+
+  <!-- 虚拟机详情抽屉：点击地图/列表中的 VM 打开，含电源/重装/删除等操作 -->
+  <VMDetail v-if="detailId" :vm-id="detailId" :busy="busy"
+            @close="closeDetail" @action="onDetailAction" />
 </template>
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { api, pollTask, fmtBytes, short, copyText, DEFAULT_NETWORK_ID } from '../api.js'
+import VMDetail from '../components/VMDetail.vue'
 import {
   toastOk, toastErr, confirmDialog, errText,
   vmStateZh as stateZh, vmStateClass as stateClass, mibToGib, fmtTime, taskKindZh,
@@ -207,6 +213,8 @@ const op = ref(null)
 const opTask = ref(null)
 const newPassword = ref(null)
 const loadFailed = ref(false)
+const detailId = ref('')     // 详情抽屉当前 VM
+const route = useRoute()
 const q = ref(''), stateFilter = ref(''), page = ref(0)
 const PAGE = 20
 const form = ref({
@@ -292,6 +300,26 @@ async function restore(v) {
   } catch (e) { err.value = errText(e, '恢复失败'); toastErr(err.value) }
 }
 
+const STATE_ZH_MAP = null
+function openDetail(id) { detailId.value = id }
+function closeDetail() { detailId.value = '' }
+
+// 详情抽屉的操作转发：复用现有动作实现（电源/重置密码/重装/删除），
+// 完成后刷新列表（用户上下文由抽屉自己维护）。
+async function onDetailAction({ vm, action }) {
+  const v = vms.value.find(x => x.id === vm.id) || vm
+  if (action === 'start' || action === 'stop' || action === 'reboot') {
+    await power(v, action)
+  } else if (action === 'reset-password') {
+    await resetPwd(v)
+  } else if (action === 'reinstall') {
+    openReinstall(v)
+  } else if (action === 'delete') {
+    await del(v)
+    closeDetail()
+  }
+}
+
 async function load() {
   try {
     const [vs, li, ri, lv] = await Promise.all([
@@ -346,12 +374,20 @@ function openMigrate(v) {
   op.value = { kind: 'migrate', vm: v, form: { target_node_id: '' } }
   opErr.value = ''; opTask.value = null
 }
-function openBandwidth(v) {
-  const bw = v.bandwidth || {}
-  // 回填当前值，避免"只想改一项却覆盖全部"。
-  op.value = { kind: 'bandwidth', vm: v, form: {
-    min_kbps: bw.min_kbps ?? 0, max_kbps: bw.max_kbps ?? 10000, priority: bw.priority ?? 50 } }
+async function openBandwidth(v) {
+  // 列表接口不返回 bandwidth；必须单独取 GET /vms/{id}/bandwidth 的 desired，
+  // 否则表单一律回填默认值（0/10000/50），保存即把现有策略覆盖掉。
+  op.value = { kind: 'bandwidth', vm: v, form: { min_kbps: 0, max_kbps: 10000, priority: 50 } }
   opErr.value = ''; opTask.value = null
+  try {
+    const d = await api.get(`/api/v1/vms/${v.id}/bandwidth`)
+    const bw = (d && (d.desired || d)) || {}
+    op.value.form = {
+      min_kbps: bw.min_kbps ?? 0,
+      max_kbps: bw.max_kbps ?? 10000,
+      priority: bw.priority ?? 50,
+    }
+  } catch { /* 无策略时保持默认值 */ }
 }
 function openReinstall(v) {
   op.value = { kind: 'reinstall', vm: v, form: { image_source_name: '' } }
@@ -382,12 +418,19 @@ async function submit() {
       if (op.value.form.target_node_id) body.target_node_id = op.value.form.target_node_id
       resp = await api.post(`/api/v1/vms/${vmId}/migrate`, body)
     }
-    if (op.value.kind === 'bandwidth') resp = await api.put(`/api/v1/vms/${vmId}/bandwidth`, { bandwidth: op.value.form })
+    if (op.value.kind === 'bandwidth') {
+      // 后端 SetBandwidthRequest 是扁平结构（min_kbps/max_kbps/priority/
+      // shared_pool_id）；此前包了一层 {bandwidth:{...}}，被 strictJSON 的
+      // DisallowUnknownFields 判为未知字段 → 400 invalid_json。
+      resp = await api.put(`/api/v1/vms/${vmId}/bandwidth`, op.value.form)
+    }
     if (op.value.kind === 'reinstall') resp = await api.post(`/api/v1/vms/${vmId}/reinstall`, { image_source_name: op.value.form.image_source_name })
     // 面板保持打开，跟随任务终态（失败时用户能直接看到原因，不再被甩到任务页找 error_code）。
     if (resp && resp.task_id) {
-      opTask.value = resp
-      pollTask(resp.task_id, (t) => { opTask.value = t })
+      // 任务视图统一带 task_id（GET /tasks/{id} 返回体没有 id 字段）；
+      // 模板里读 opTask.id 会显示 undefined，这里补一个 id 别名。
+      opTask.value = { ...resp, id: resp.task_id }
+      pollTask(resp.task_id, (t) => { opTask.value = { ...t, id: t.task_id || resp.task_id } })
         .then((t) => {
           load()
           if (t && t.state === 'succeeded') { toastOk(`「${opTitle()}」完成`); op.value = null; opTask.value = null }
@@ -426,6 +469,9 @@ let timer = null
 onMounted(() => {
   load()
   timer = setInterval(load, 5000)
+  // 从仪表盘地图点击 VM 跳转过来：?focus=<vm_id> 直接打开详情抽屉。
+  const focus = route?.query?.focus
+  if (focus) detailId.value = String(focus)
 })
 onUnmounted(() => clearInterval(timer))
 </script>
