@@ -80,6 +80,61 @@
     </p>
   </div>
 
+  <!-- ==================== 节点网络（NAT 模式） ==================== -->
+  <div class="card" style="max-width:760px; margin-top:16px;">
+    <div class="label" style="margin-bottom:10px;">节点网络（NAT 模式）</div>
+    <p class="muted" style="font-size:13px;margin-top:0;">
+      主机带公网 IP 时，用 NAT 模式把公网端口转发到虚拟机。
+      保存后公网 IP 自动登记，端口转发页即可直接选用。
+    </p>
+    <div class="form-row">
+      <select v-model="netNodeId" style="min-width:240px;" @change="loadNodeNetwork">
+        <option value="">选择计算节点…</option>
+        <option v-for="n in nodes" :key="n.id" :value="n.id">
+          {{ n.hostname }}（{{ n.state || '—' }}）
+        </option>
+      </select>
+      <button class="btn ghost" style="padding:3px 10px;" @click="loadNodes">刷新节点</button>
+    </div>
+    <template v-if="netNodeId">
+      <div class="form-row">
+        <label class="muted" style="display:flex;align-items:center;gap:6px;">
+          <input type="radio" value="nat" v-model="netForm.mode" /> NAT（主机带公网 IP）
+        </label>
+        <label class="muted" style="display:flex;align-items:center;gap:6px;">
+          <input type="radio" value="bridge" v-model="netForm.mode" /> 桥接（VM 直持地址）
+        </label>
+      </div>
+      <div class="form-row">
+        <input v-model="netForm.public_ip" placeholder="主机公网 IP，如 38.55.252.16"
+               style="width:260px" spellcheck="false" />
+        <input v-if="netForm.mode === 'nat'" v-model="netForm.wan_iface"
+               placeholder="WAN 网卡，如 eth0" style="width:160px" spellcheck="false" />
+      </div>
+      <div class="form-row">
+        <input v-model="netForm.description" placeholder="备注（可选，如 主出口）"
+               style="width:320px" />
+        <button class="btn" :disabled="savingNet" @click="saveNodeNetwork">
+          {{ savingNet ? '保存中…' : '保存网络配置' }}
+        </button>
+      </div>
+      <p class="muted" style="font-size:12px;">
+        NAT 模式需主机开启 <span class="mono">net.ipv4.ip_forward=1</span>（安装器已配置，Agent 启动时也会自检）。
+        WAN 网卡是主机承载该公网地址的网卡，可执行 <span class="mono">ip route get 1.1.1.1</span> 查看。
+      </p>
+      <div v-if="nodePublicIPs.length" style="margin-top:8px;">
+        <div class="label" style="margin-bottom:6px;">该节点已登记的公网 IP</div>
+        <p v-for="ip in nodePublicIPs" :key="ip.id" class="muted mono" style="font-size:12px;margin:2px 0;">
+          {{ ip.address }}
+          <span class="tag" :class="ip.state === 'active' ? 'ok' : 'bad'" style="margin-left:6px;">{{ ip.state }}</span>
+          <span v-if="ip.description" style="margin-left:8px;">{{ ip.description }}</span>
+        </p>
+      </div>
+      <p class="err" v-if="netErr">{{ netErr }}</p>
+    </template>
+    <p v-else class="muted" style="font-size:13px;">先接入一个计算节点，再配置它的 NAT 出口。</p>
+  </div>
+
   <!-- ==================== API 对接密钥 ==================== -->
   <div class="card" style="max-width:760px; margin-top:16px;">
     <div class="label" style="margin-bottom:10px;">API 对接密钥</div>
@@ -155,6 +210,72 @@ const keyFile = ref('')
 const saving = ref(false)
 const err = ref('')
 const isHttps = window.location.protocol === 'https:'
+
+// ---- 节点网络（NAT） ----
+const nodes = ref([])
+const netNodeId = ref('')
+const netForm = ref({ mode: 'nat', public_ip: '', wan_iface: '', description: '' })
+const nodePublicIPs = ref([])
+const savingNet = ref(false)
+const netErr = ref('')
+
+async function loadNodes() {
+  try {
+    const d = await api.list('/api/v1/node-overviews')
+    nodes.value = d && d.items ? d.items : (d || [])
+    if (!netNodeId.value && nodes.value.length) {
+      netNodeId.value = nodes.value[0].id
+      await loadNodeNetwork()
+    }
+  } catch (e) {
+    netErr.value = errText(e, '节点列表加载失败')
+  }
+}
+
+async function loadNodeNetwork() {
+  if (!netNodeId.value) return
+  netErr.value = ''
+  try {
+    const d = await api.get(`/api/v1/nodes/${netNodeId.value}/network`)
+    netForm.value = {
+      mode: d.mode || 'nat',
+      public_ip: d.public_ip || '',
+      wan_iface: d.wan_iface || '',
+      description: '',
+    }
+    // 备注回填：取该节点第一条已登记 IP 的描述
+    const first = (d.public_ips || [])[0]
+    if (first) netForm.value.description = first.description || ''
+    nodePublicIPs.value = d.public_ips || []
+  } catch (e) {
+    netErr.value = errText(e, '网络配置加载失败')
+  }
+}
+
+async function saveNodeNetwork() {
+  savingNet.value = true
+  netErr.value = ''
+  try {
+    const body = {
+      mode: netForm.value.mode,
+      public_ip: (netForm.value.public_ip || '').trim(),
+      wan_iface: (netForm.value.wan_iface || '').trim(),
+      description: (netForm.value.description || '').trim(),
+    }
+    const res = await api.put(`/api/v1/nodes/${netNodeId.value}/network`, body)
+    if (res.registered) {
+      toastOk(`网络配置已保存，公网 IP ${res.public_ip} 已登记`)
+    } else {
+      toastOk('网络配置已保存')
+    }
+    await loadNodeNetwork()
+  } catch (e) {
+    netErr.value = errText(e, '保存失败')
+    toastErr(netErr.value)
+  } finally {
+    savingNet.value = false
+  }
+}
 
 // ---- API 对接密钥 ----
 const keys = ref([])
@@ -276,5 +397,6 @@ async function save() {
 onMounted(() => {
   load()
   loadKeys()
+  loadNodes()
 })
 </script>

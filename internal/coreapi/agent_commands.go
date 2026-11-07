@@ -197,6 +197,16 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 				return nil, err
 			}
 		}
+		// vm.nat：单条事件替换为节点级全量快照（nft 表声明式重建，必须全量）。
+		if kind == "vm.nat" {
+			snapshot, nerr := a.enrichNATPayload(ctx, tx, nodeID)
+			if nerr != nil {
+				return nil, nerr
+			}
+			if snapshot != nil {
+				payload = snapshot
+			}
+		}
 
 		// 任务推进 running（仅 pending；终态不覆盖，回报侧幂等收敛）。
 		if _, err = exec(ctx, tx, query.Update("kvmcloud_core.tasks").
@@ -285,6 +295,93 @@ func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []
 	return mergePayloadField(payload, "image", ref)
 }
 
+// natMaxMappings 节点级 NAT 快照上限（与 agentlib.maxNATMappings 一致）。
+const natMaxMappings = 256
+
+// natSnapshotPayload 下发给 Agent 的节点级全量 NAT 快照（声明式收敛）。
+type natSnapshotPayload struct {
+	Mode     string          `json:"mode"`
+	WANIFace string          `json:"wan_iface"`
+	PublicIP string          `json:"public_ip"`
+	Mappings []natSnapshotRow `json:"mappings"`
+	// Deleting 本次快照中处于 deleting 态的外端口（回报后置 deleted）。
+	Deleting []natSnapshotRow `json:"deleting,omitempty"`
+}
+
+type natSnapshotRow struct {
+	Protocol     string `json:"protocol"`
+	ExternalPort int    `json:"external_port"`
+	InternalPort int    `json:"internal_port"`
+	InternalIPv4 string `json:"internal_ipv4"`
+}
+
+// enrichNATPayload 把单条 vm.nat 事件替换为节点级全量快照。
+//
+// 为什么全量：nft 表每次 flush 重建（声明式收敛），只下发单条会把同节点其它
+// 映射一起抹掉。快照来源 = public_ips（网关节点 = 本节点） JOIN port_forwardings
+// JOIN vm_nics；pending 与 active 都必需（active 是维持现状，pending 是新增），
+// deleting 单独列出供 Agent 排除并供控制面回报时收敛为 deleted。
+//
+// 节点未配置公网 IP / WAN 网卡时返回空 mappings（Agent 侧清空 NAT 表），
+// 并在 payload 里带 mode 便于 Agent 记录原因。
+func (a *API) enrichNATPayload(ctx context.Context, tx *sql.Tx, nodeID uuid.UUID) ([]byte, error) {
+	var mode, wanIface string
+	var publicIP sql.NullString
+	err := row(ctx, tx, query.Select("network_mode", "COALESCE(public_ip::text, '')", "wan_iface").
+		From("kvmcloud_core.nodes").Where(sq.Eq{"id": nodeID.String()}),
+		&mode, &publicIP, &wanIface)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil // 节点不存在：调用方按空快照处理
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	snapshot := natSnapshotPayload{Mode: mode, WANIFace: wanIface, PublicIP: publicIP.String}
+	if publicIP.String == "" {
+		// 未配置公网出口：下发空快照（Agent 清空 NAT 表）。
+		return json.Marshal(snapshot)
+	}
+
+	sqlText, args, err := query.Select(
+		"pf.protocol", "pf.external_port", "pf.internal_port",
+		"COALESCE(n.private_ipv4::text, '')", "pf.state").
+		From("kvmcloud_core.port_forwardings pf").
+		Join("kvmcloud_core.public_ips p ON p.id = pf.public_ip_id").
+		Join("kvmcloud_core.vm_nics n ON n.id = pf.nic_id").
+		Where(sq.Eq{"p.gateway_node_id": nodeID.String()}).
+		Where(sq.Eq{"p.address": publicIP.String}).
+		Where(sq.NotEq{"pf.state": "deleted"}).
+		OrderBy("pf.external_port").Limit(natMaxMappings).ToSql()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var protocol, internalIP, state string
+		var externalPort, internalPort int
+		if err = rows.Scan(&protocol, &externalPort, &internalPort, &internalIP, &state); err != nil {
+			return nil, err
+		}
+		row := natSnapshotRow{Protocol: protocol, ExternalPort: externalPort,
+			InternalPort: internalPort, InternalIPv4: internalIP}
+		if state == "deleting" {
+			snapshot.Deleting = append(snapshot.Deleting, row)
+			continue
+		}
+		// pending / active / error 都作为期望态下发（Agent 幂等重建）。
+		snapshot.Mappings = append(snapshot.Mappings, row)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return json.Marshal(snapshot)
+}
+
 // AgentCommandReport Agent 执行结果回报：事件置 published + 任务推进终态。
 // 幂等：事件已发布（ack 丢失重试）或任务已终态时仍返回成功。
 func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uuid.UUID,
@@ -341,7 +438,44 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 			return err
 		}
 	}
+	// NAT 映射状态收敛：Agent 应用的是节点级全量快照，成功即表示
+	// 该节点下所有 pending→active、deleting→deleted；失败则 pending→error。
+	if kind == "vm.nat" {
+		if err = a.convergeNATStates(ctx, tx, nodeID, ok); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// convergeNATStates 收敛某节点公网 IP 下的端口映射状态。
+//
+// 判据：Agent 已按节点级快照重建 nft 表——快照包含 pending+active 全集，
+// 因此成功时 pending 可安全置 active（规则确已生效）；deleting 置 deleted
+// （已从表中移除）。失败时只把 pending 置 error（规则未生效），active 保持
+// 原状（旧规则可能仍在，避免误报失效）。
+func (a *API) convergeNATStates(ctx context.Context, tx *sql.Tx, nodeID uuid.UUID, ok bool) error {
+	// 该节点名下（经 public_ips.gateway_node_id 关联）的所有映射。
+	sub := "SELECT pf.id FROM kvmcloud_core.port_forwardings pf " +
+		"JOIN kvmcloud_core.public_ips p ON p.id = pf.public_ip_id " +
+		"WHERE p.gateway_node_id = $1"
+	if ok {
+		if _, err := exec(ctx, tx, query.Update("kvmcloud_core.port_forwardings").
+			Set("state", "active").
+			Where(sub+" AND pf.state = 'pending'", nodeID.String())); err != nil {
+			return err
+		}
+		if _, err := exec(ctx, tx, query.Update("kvmcloud_core.port_forwardings").
+			Set("state", "deleted").
+			Where(sub+" AND pf.state = 'deleting'", nodeID.String())); err != nil {
+			return err
+		}
+		return nil
+	}
+	_, err := exec(ctx, tx, query.Update("kvmcloud_core.port_forwardings").
+		Set("state", "error").
+		Where(sub+" AND pf.state = 'pending'", nodeID.String()))
+	return err
 }
 
 // agentErrorRe 仅保留机器可读字符的错误码白名单。

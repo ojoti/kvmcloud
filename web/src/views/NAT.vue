@@ -27,7 +27,12 @@
       <button class="btn" :disabled="creating || !form.vm_id || !form.public_ip_id
         || !form.external_port || !form.internal_port" @click="create">{{ creating ? '创建中…' : '创建' }}</button>
     </div>
-    <p class="warn-text" v-if="!publicIps.length">还没有可选的公网 IP：请管理员先在平台登记公网 IP，然后回来创建；如端口已被其他规则占用，创建时会提示。</p>
+    <p class="warn-text" v-if="!publicIps.length">
+      还没有可选的公网 IP。请到
+      <RouterLink to="/settings" style="text-decoration:underline;">系统设置 → 节点网络</RouterLink>
+      为承载公网 IP 的节点填写 NAT 配置并保存（会自动登记公网 IP），然后回到本页。
+      如端口已被其他规则占用，创建时会提示。
+    </p>
     <p class="err" v-if="err">{{ err }}</p>
   </div>
 

@@ -116,6 +116,23 @@ type powerPayload struct {
 	Hard    bool   `json:"hard"`
 }
 
+// natPayload 节点级全量 NAT 快照（控制面 enrichNATPayload 富化后下发）。
+type natPayload struct {
+	Mode     string `json:"mode"`
+	WANIFace string `json:"wan_iface"`
+	PublicIP string `json:"public_ip"`
+	Mappings []struct {
+		Protocol     string `json:"protocol"`
+		ExternalPort int    `json:"external_port"`
+		InternalPort int    `json:"internal_port"`
+		InternalIPv4 string `json:"internal_ipv4"`
+	} `json:"mappings"`
+	Deleting []struct {
+		Protocol     string `json:"protocol"`
+		ExternalPort int    `json:"external_port"`
+	} `json:"deleting"`
+}
+
 // handleCommand 分发执行单条命令并回报（成败都回报，含 unsupported_kind）。
 func (cc *commandClient) handleCommand(ctx context.Context, log *slog.Logger,
 	prov *agentlib.Provisioner, cmd agentCommand) {
@@ -182,6 +199,42 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		}
 		log.Info("vm power applied", "vm_id", vmID, "action", p.Action, "state", state)
 		return true, "", state
+	case "vm.nat":
+		var p natPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "nat_payload_invalid", ""
+		}
+		applier := &agentlib.NftApplier{
+			R:       agentlib.ExecRunner{},
+			ConfDir: filepath.Join(prov.DataDir, "nft"),
+		}
+		// 未配置公网出口（或桥接模式）：清空 NAT 表即可（声明式收敛）。
+		if p.PublicIP == "" || p.Mode == "bridge" || p.WANIFace == "" {
+			if err := applier.RemoveNAT(); err != nil {
+				log.Warn("nat clear failed", "task_id", cmd.TaskID, "err", err)
+				return false, err.Error(), ""
+			}
+			log.Info("nat table cleared (no public egress configured)", "task_id", cmd.TaskID)
+			return true, "", ""
+		}
+		mappings := make([]agentlib.PortForwarding, 0, len(p.Mappings))
+		for _, m := range p.Mappings {
+			mappings = append(mappings, agentlib.PortForwarding{
+				Protocol: m.Protocol, ExternalPort: m.ExternalPort,
+				InternalPort: m.InternalPort, InternalIPv4: m.InternalIPv4,
+			})
+		}
+		agentMu.Lock()
+		err := applier.ApplyNAT(p.WANIFace, mappings)
+		agentMu.Unlock()
+		if err != nil {
+			log.Warn("nat apply failed", "task_id", cmd.TaskID,
+				"wan_iface", p.WANIFace, "mappings", len(mappings), "err", err)
+			return false, err.Error(), ""
+		}
+		log.Info("nat applied", "task_id", cmd.TaskID, "wan_iface", p.WANIFace,
+			"public_ip", p.PublicIP, "mappings", len(mappings), "deleting", len(p.Deleting))
+		return true, "", ""
 	default:
 		// 未支持的 kind（如 reset_password）：确定性失败，避免任务永久悬挂。
 		log.Warn("unsupported command kind", "kind", cmd.Kind, "task_id", cmd.TaskID)

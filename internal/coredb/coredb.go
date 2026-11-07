@@ -27,7 +27,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql 006_identity.sql 007_api_keys.sql
+//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql 006_identity.sql 007_api_keys.sql 008_node_network.sql
 var ddl embed.FS
 
 // 固定种子 UUID（部署内唯一；勿在运行期变更）。
@@ -107,6 +107,14 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
 			return fmt.Errorf("coredb api_keys: %w", err)
 		}
+		// 节点网络模式（008）：nodes 网络列 + public_ips.description，存量库幂等补建。
+		sqlText, err = ddl.ReadFile("008_node_network.sql")
+		if err != nil {
+			return err
+		}
+		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
+			return fmt.Errorf("coredb node_network: %w", err)
+		}
 		return nil
 	}
 	for _, step := range []struct{ name, file string }{
@@ -117,6 +125,7 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		{"console_settings", "005_console_settings.sql"},
 		{"identity", "006_identity.sql"},
 		{"api_keys", "007_api_keys.sql"},
+		{"node_network", "008_node_network.sql"},
 	} {
 		sqlText, err := ddl.ReadFile(step.file)
 		if err != nil {

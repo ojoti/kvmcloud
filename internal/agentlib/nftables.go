@@ -55,13 +55,26 @@ type SecGroupRule struct {
 	ICMPCode   *int
 }
 
-// ApplyNAT 应用完整 NAT 映射集（声明式收敛：flush 后重建）。
-func (n *NftApplier) ApplyNAT(wanIface string, mappings []PortForwarding) error {
+// validateNATInput 入参校验（ApplyNAT 渲染前的统一关口，便于单测覆盖）。
+func validateNATInput(wanIface string, mappings []PortForwarding) error {
 	if err := ValidateIface(wanIface); err != nil {
 		return err
 	}
 	if len(mappings) > maxNATMappings {
 		return fmt.Errorf("NAT 映射数超上限 %d", maxNATMappings)
+	}
+	for _, m := range mappings {
+		if _, err := natRule(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// renderNAT 生成完整的 nft 规则文本（纯函数，便于单测断言）。
+func renderNAT(wanIface string, mappings []PortForwarding) (string, error) {
+	if err := validateNATInput(wanIface, mappings); err != nil {
+		return "", err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "table ip %s {}\n", natTable) // 不存在则创建
@@ -69,16 +82,35 @@ func (n *NftApplier) ApplyNAT(wanIface string, mappings []PortForwarding) error 
 	fmt.Fprintf(&b, "table ip %s {\n", natTable)
 	fmt.Fprintf(&b, "  chain prerouting {\n    type nat hook prerouting priority dstnat; policy accept;\n")
 	for _, m := range mappings {
-		line, err := natRule(m)
-		if err != nil {
-			return err
-		}
+		line, _ := natRule(m) // validateNATInput 已校验
 		b.WriteString(line)
 	}
 	fmt.Fprintf(&b, "  }\n  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n")
 	fmt.Fprintf(&b, "    oifname %q masquerade\n", wanIface)
+	fmt.Fprintf(&b, "  }\n")
+	// 转发放行（priority filter 与默认 forward 链同优先级，accept 早返回）。
+	fmt.Fprintf(&b, "  chain forward {\n    type filter hook forward priority filter; policy accept;\n")
+	fmt.Fprintf(&b, "    ct state established,related accept\n")
+	fmt.Fprintf(&b, "    oifname %q accept\n", wanIface)
 	fmt.Fprintf(&b, "  }\n}\n")
-	return n.apply(b.String())
+	return b.String(), nil
+}
+
+// ApplyNAT 应用完整 NAT 映射集（声明式收敛：flush 后重建）。
+//
+// 除 nat 表外还建一条最小转发放行链（v0.8.0）：
+//   - 回程/已建立连接放行（ct state established,related）；
+//   - 出 WAN 口的新建连接放行（oifname <wan>）。
+// virbr0 场景下 libvirt 自带 FORWARD 规则，本链与之并存（accept 早返回，
+// 不改变既有语义）；自建网桥/主机带公网 IP 场景则依赖本链，否则 FORWARD
+// 默认 DROP 会让 DNAT 后的回程断流。不放行任何入站新连接（DNAT 命中的流量
+// 由 prerouting 改写后走 established 回程判定）。
+func (n *NftApplier) ApplyNAT(wanIface string, mappings []PortForwarding) error {
+	text, err := renderNAT(wanIface, mappings)
+	if err != nil {
+		return err
+	}
+	return n.apply(text)
 }
 
 // natRule 渲染一条 dnat 规则：动态值全部过类型校验。

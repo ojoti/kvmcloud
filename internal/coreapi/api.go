@@ -184,6 +184,11 @@ func (a *API) Register(parent *gin.RouterGroup) {
 	v1.GET("/api-keys", a.ListAPIKeys)
 	v1.POST("/api-keys", a.CreateAPIKey)
 	v1.DELETE("/api-keys/:id", a.RevokeAPIKey)
+	// 节点网络模式（模块 73，v0.8.0）：每节点 NAT/桥接 + 公网 IP 登记。
+	v1.GET("/nodes/:id/network", a.GetNodeNetwork)
+	v1.PUT("/nodes/:id/network", a.PutNodeNetwork)
+	v1.POST("/public-ips", a.CreatePublicIP)
+	v1.DELETE("/public-ips/:id", a.DeletePublicIP)
 }
 
 const (

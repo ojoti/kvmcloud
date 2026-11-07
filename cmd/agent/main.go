@@ -145,6 +145,13 @@ func main() {
 		Bridge:    envOr("AGENT_BRIDGE", "virbr0"),
 	}
 	log.Info("provisioner ready", "control_http", controlHTTP, "base_image", prov.BaseImage, "bridge", prov.Bridge)
+	// NAT 模式前置：IPv4 转发（端口转发的 DNAT/masquerade 依赖它）。
+	// 持久化由安装器写 /etc/sysctl.d/99-kvmcloud.conf；这里保证即时生效。
+	if err := agentlib.EnsureIPForward(); err != nil {
+		log.Warn("ipv4 forwarding not enabled (NAT may not work)", "err", err)
+	} else {
+		log.Info("ipv4 forwarding enabled")
+	}
 	provInterval := 10 * time.Second
 	if v := os.Getenv("PROVISION_INTERVAL"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {

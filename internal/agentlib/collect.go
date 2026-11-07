@@ -158,6 +158,22 @@ func (c *Collector) SetBalloonTarget(domain string, targetMB int64) error {
 	return err
 }
 
+// EnsureIPForward 确保开启 IPv4 转发（NAT 模式前置条件）。
+//
+// 直接写 /proc/sys（与 SetKSM 同一模式）：ExecRunner 白名单不含 sysctl，
+// 且这是内核开关而非命令调用。持久化由安装器写
+// /etc/sysctl.d/99-kvmcloud.conf 负责；这里保证运行期即时生效，
+// 避免"装了但没重启、参数还没生效"。
+//
+// 非 root 或只读 /proc（容器）时返回错误，由调用方记日志后继续。
+func EnsureIPForward() error {
+	const path = "/proc/sys/net/ipv4/ip_forward"
+	if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == "1" {
+		return nil
+	}
+	return os.WriteFile(path, []byte("1"), 0o644)
+}
+
 // IfaceSpeedKbps 读取网卡协商速率（/sys/class/net/<iface>/speed，Mbps→kbps）。
 // 读不到或为负（virtio Unknown）返回 0，由调用方走缺省。
 func IfaceSpeedKbps(iface string) int64 {

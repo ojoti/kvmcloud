@@ -217,20 +217,29 @@ install_deps_control() {
 }
 
 install_deps_agent() {
-    info "安装计算节点依赖（KVM/libvirt/TC）[${PKG}] —— 不安装 PG/Redis"
+    info "安装计算节点依赖（KVM/libvirt/TC/NAT）[${PKG}] —— 不安装 PG/Redis"
     case "$PKG" in
         apt)
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y -qq qemu-kvm libvirt-daemon-system libvirt-clients \
-                bridge-utils iproute2 curl genisoimage >/dev/null
+                bridge-utils iproute2 curl genisoimage nftables >/dev/null
             ;;
         dnf|yum)
-            $PKG install -y -q qemu-kvm libvirt bridge-utils iproute-tc curl genisoimage >/dev/null
+            $PKG install -y -q qemu-kvm libvirt bridge-utils iproute-tc curl genisoimage nftables >/dev/null
             ;;
         *) die "不支持的包管理器，请手动安装 KVM/libvirt/iproute-tc" ;;
     esac
     systemctl enable --now libvirtd
+    # NAT 模式前置：IPv4 转发持久化（Agent 启动时也会即时写入，此处保证重启后仍生效）。
+    if [[ ! -f /etc/sysctl.d/99-kvmcloud.conf ]]; then
+        cat > /etc/sysctl.d/99-kvmcloud.conf <<'SYSCTL'
+# kvmcloud：端口转发（DNAT/masquerade）依赖 IPv4 转发
+net.ipv4.ip_forward = 1
+SYSCTL
+        chmod 0644 /etc/sysctl.d/99-kvmcloud.conf
+    fi
+    sysctl -q -p /etc/sysctl.d/99-kvmcloud.conf 2>/dev/null || true
     if ! grep -qE 'vmx|svm' /proc/cpuinfo; then
         warn "未检测到硬件虚拟化（vmx/svm），KVM 将不可用（允许嵌套虚拟化场景）"
     fi
