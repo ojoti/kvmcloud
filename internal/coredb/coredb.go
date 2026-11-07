@@ -164,6 +164,10 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if err := ensureMembershipLookupPolicy(ctx, db); err != nil {
 			return err
 		}
+		// API Key 鉴权策略同修（M-13）。
+		if err := ensureAPIKeyLookupPolicy(ctx, db); err != nil {
+			return err
+		}
 		return nil
 	}
 	for _, step := range []struct{ name, file string }{
@@ -194,6 +198,10 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 	// 登录成员关系查询策略：把实际连接角色（安装器用 kvmcloud 直连）补进去，
 	// 否则登录时 SELECT tenant_memberships 被 RLS 过滤成 0 行 → 503。
 	if err := ensureMembershipLookupPolicy(ctx, db); err != nil {
+		return err
+	}
+	// API Key 鉴权策略同修（M-13）。
+	if err := ensureAPIKeyLookupPolicy(ctx, db); err != nil {
 		return err
 	}
 	// 新装库的预置源由 003 写入；这里补上补种标记，保证用户后续清空镜像源后
@@ -237,6 +245,36 @@ func ensureMembershipLookupPolicy(ctx context.Context, db *sql.DB) error {
 		"TO kvmcloud_core_api, " + pgQuoteIdent(cur)
 	if _, err := db.ExecContext(ctx, stmt); err != nil {
 		return fmt.Errorf("coredb membership policy alter: %w", err)
+	}
+	return nil
+}
+
+// ensureAPIKeyLookupPolicy API Key 鉴权策略补实际连接角色（v0.9.6，M-13 局部）。
+//
+// 007 的 api_key_auth_lookup 只 TO kvmcloud_core_api，而安装器 DSN 用属主
+// kvmcloud 直连 → ResolveAPIKey 走不到策略查不到行 → 对接密钥恒 401
+// （审计 M-13 预测，测试机实机复现）。与 ensureMembershipLookupPolicy 同根因同解法。
+func ensureAPIKeyLookupPolicy(ctx context.Context, db *sql.DB) error {
+	var exists bool
+	if err := db.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM pg_policy WHERE polname = 'api_key_auth_lookup' "+
+			"AND polrelid = 'kvmcloud_core.api_keys'::regclass)").Scan(&exists); err != nil {
+		return fmt.Errorf("coredb apikey policy probe: %w", err)
+	}
+	if !exists {
+		return nil // 007 尚未建策略（极早期库），由 007 负责
+	}
+	var cur string
+	if err := db.QueryRowContext(ctx, "SELECT current_user").Scan(&cur); err != nil {
+		return fmt.Errorf("coredb apikey current_user: %w", err)
+	}
+	if !identOK.MatchString(cur) {
+		return fmt.Errorf("coredb apikey policy: unusual current_user %q", cur)
+	}
+	stmt := "ALTER POLICY api_key_auth_lookup ON kvmcloud_core.api_keys " +
+		"TO kvmcloud_core_api, " + pgQuoteIdent(cur)
+	if _, err := db.ExecContext(ctx, stmt); err != nil {
+		return fmt.Errorf("coredb apikey policy alter: %w", err)
 	}
 	return nil
 }

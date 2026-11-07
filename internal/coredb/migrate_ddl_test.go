@@ -69,7 +69,9 @@ func TestEmbedCoversAllDiskMigrations(t *testing.T) {
 		}
 	}
 	if len(want) == 0 {
-		t.Fatal("no .sql files found on disk (test must run inside the package dir)")
+		// 独立编译的测试二进制（go test -c 后拷走运行）不在包目录内，
+		// 没有磁盘基准 —— 本检查由仓库内 `go test ./internal/coredb/` 强制执行。
+		t.Skip("not running from package dir (compiled binary); disk baseline unavailable")
 	}
 	embedded, err := ddl.ReadDir(".")
 	if err != nil {
