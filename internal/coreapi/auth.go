@@ -31,6 +31,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/kvm-cloud/platform/internal/coredb"
@@ -151,8 +152,15 @@ func (a *API) Login(c *gin.Context) {
 
 	p, err := a.verifyPassword(ctx, req.Username, req.Password)
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			// 计一次失败（用户不存在与密码错误同语义响应，防枚举）。
+		// 区分"凭据错误"与"后端故障"（v0.9.3）：
+		// 迁移失败/表缺失时把 DB 错误报成 401「用户名或密码错误」会让管理员
+		// 反复试密码而永远找不到真正原因。
+		if isBackendFailure(err) {
+			fail(c, http.StatusServiceUnavailable, "auth_backend_unavailable")
+			return
+		}
+		if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, errBadCredentials) && !errors.Is(err, errPrincipalDisabled) {
+			// 其余业务性拒绝：计一次失败（用户不存在与密码错误同语义，防枚举）。
 			_, _ = a.Redis.Eval(ctx, luaLoginFail, []string{loginFailKey(req.Username)},
 				int(loginLockWindow.Seconds()))
 		}
@@ -177,6 +185,36 @@ func (a *API) Login(c *gin.Context) {
 		"principal": gin.H{"id": p.ID, "tenant_id": p.TenantID, "username": p.Username}})
 }
 
+// errBadCredentials / errPrincipalDisabled 业务性拒绝（与后端故障区分）。
+var (
+	errBadCredentials     = errors.New("password mismatch")
+	errPrincipalDisabled  = errors.New("principal disabled")
+	errNoPasswordSet      = errors.New("no password set")
+)
+
+// isBackendFailure 判断错误是否属"后端不可用"（连接/权限/表缺失），
+// 而非用户凭据问题。用于把 503 与 401 分开，避免误导排查方向。
+func isBackendFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errBadCredentials) ||
+		errors.Is(err, errPrincipalDisabled) || errors.Is(err, errNoPasswordSet) {
+		return false
+	}
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		switch pe.Code {
+		case "42P01", "3F000", // undefined_table / invalid_schema_name
+			"42501", // insufficient_privilege
+			"08000", "08003", "08006", "08001", "08004", "08007": // connection exceptions
+			return true
+		}
+	}
+	// 驱动层错误（连接失败/超时）也归为后端故障。
+	return true
+}
+
 // verifyPassword 用户名 + 密码校验（principals 无 RLS；membership 经 RLS 绑定查询）。
 func (a *API) verifyPassword(ctx context.Context, username, password string) (Principal, error) {
 	var (
@@ -191,13 +229,13 @@ func (a *API) verifyPassword(ctx context.Context, username, password string) (Pr
 		return Principal{}, err // sql.ErrNoRows → 上层按失败计数
 	}
 	if disabled.Valid {
-		return Principal{}, errors.New("principal disabled")
+		return Principal{}, errPrincipalDisabled
 	}
 	if !hash.Valid || hash.String == "" {
-		return Principal{}, errors.New("no password set")
+		return Principal{}, errNoPasswordSet
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash.String), []byte(password)) != nil {
-		return Principal{}, errors.New("password mismatch")
+		return Principal{}, errBadCredentials
 	}
 	// 绑定 principal 身份后查成员关系（006 auth_membership_lookup 策略）。
 	tx, err := a.DB.BeginTx(ctx, &sql.TxOptions{})

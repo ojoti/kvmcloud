@@ -229,6 +229,10 @@ func main() {
 	hs := api.New(st, mon, log, version)
 	if core != nil {
 		hs.SetCoreAPI(core)
+	} else if coreErr != nil {
+		// 把降级原因带给 API 层：/healthz 与相关端点会明确报 503 + 原因，
+		// 而不是让控制台拿到 404「no such api endpoint」无从排查。
+		hs.SetCoreAPIError(coreErr.Error())
 	}
 	// --- 控制台隐身入口：CONTROL_UI_PREFIX 未配置时自动生成随机前缀并持久化
 	// （控制台隐藏在 http://IP:<port>/<随机段>/ 后面，/ 与其它路径一律通用 404）。

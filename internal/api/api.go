@@ -37,6 +37,7 @@ type Server struct {
 	log     *slog.Logger
 	version string
 	core    *coreapi.API // 新架构租户面（12 模块）；nil = 未挂载（降级为 legacy-only）
+	coreErr string       // coreapi 未挂载的原因（/healthz 暴露，便于运维定位）
 	tls     *tlsmgr.Manager // 内置 HTTPS（nil = 不启用）
 	uiPrefix string // 控制台随机入口前缀（如 /kc-1a2b3c4d）；"" = 关闭隐藏（入口 / 直接服务）
 }
@@ -48,6 +49,9 @@ func New(st *store.Store, mon *monitor.Monitor, log *slog.Logger, version string
 
 // SetCoreAPI 注入新架构租户面 API（可选；缺省时 /api/v1 仅剩 legacy 路由）。
 func (s *Server) SetCoreAPI(core *coreapi.API) { s.core = core }
+
+// SetCoreAPIError 记录 coreapi 未挂载的原因（控制台降级时暴露给运维）。
+func (s *Server) SetCoreAPIError(reason string) { s.coreErr = reason }
 
 // SetUIPrefix 设置控制台随机入口前缀（隐身模式）：格式 /<segment>（无尾斜杠）。
 // 生效后 / 与任意 SPA 路由返回通用 404（扫描器不可发现面板），只有
@@ -76,7 +80,18 @@ func (s *Server) Router() *gin.Engine {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "db_unreachable", "error": err.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"status": "ok", "version": s.version, "time": time.Now().UTC()})
+		// core_api 状态对运维很关键：降级时控制台登录与大部分端点都不可用，
+		// 但此前只有服务端日志可见，外部无从判断（v0.9.3 暴露到这里）。
+		coreState := "mounted"
+		body := gin.H{"status": "ok", "version": s.version, "time": time.Now().UTC(),
+			"core_api": coreState}
+		if s.core == nil {
+			body["core_api"] = "disabled"
+			if s.coreErr != "" {
+				body["core_api_error"] = s.coreErr
+			}
+		}
+		c.JSON(http.StatusOK, body)
 	})
 
 	api := r.Group("/api/v1")
@@ -117,9 +132,43 @@ func (s *Server) Router() *gin.Engine {
 	}
 	if s.core != nil {
 		s.core.Register(api)
+	} else {
+		// coreapi 降级：注册明确的错误响应，避免控制台把 "no such api endpoint"
+		// 当成"接口不存在"而无法判断真正原因（v0.9.3）。
+		s.registerCoreUnavailable(api)
 	}
 	s.mountWebUI(r)
 	return r
+}
+
+// registerCoreUnavailable 在 coreapi 降级时注册明确错误响应（v0.9.3）。
+//
+// 背景：coreapi 装配失败（DB/Redis/迁移任一不可用）时此前什么路由都不注册，
+// 控制台登录得到 404「no such api endpoint」——运维无法区分"接口写错了"和
+// "后端降级了"。这里注册关键端点的 503 + 具体原因，前端登录页可直接展示。
+func (s *Server) registerCoreUnavailable(api *gin.RouterGroup) {
+	reason := s.coreErr
+	if reason == "" {
+		reason = "core api not mounted (check DATABASE_URL / REDIS_URL / KVMCLOUD_CONSOLE_TOKEN)"
+	}
+	unavailable := func(c *gin.Context) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{
+			"code": "core_api_unavailable",
+			"message": "控制面核心服务未就绪（数据库/Redis/迁移之一不可用）：" + reason,
+			"detail": reason,
+		}})
+	}
+	api.POST("/auth/login", unavailable)
+	api.POST("/auth/logout", unavailable)
+	api.GET("/auth/me", unavailable)
+	for _, path := range []string{"/vms", "/volumes", "/node-overviews", "/dashboard/summary",
+		"/settings/tls", "/api-keys", "/billing/ledger", "/tenants", "/networks"} {
+		api.GET(path, unavailable)
+		api.POST(path, unavailable)
+		api.PUT(path, unavailable)
+		api.DELETE(path, unavailable)
+	}
+	s.log.Warn("core api unavailable; registered explicit 503 handlers", "reason", reason)
 }
 
 // mountWebUI 控制台前端静态资源（go:embed vite 产物）：

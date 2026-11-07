@@ -49,9 +49,10 @@ async function req(method, url, body) {
   try { data = text ? JSON.parse(text) : null } catch { data = { raw: text } }
   if (!resp.ok) {
     if (resp.status === 401 && onUnauthorized) onUnauthorized()
-    // 兼容 legacy {error:"msg"} 与 coreapi {error:{code,request_id}}
+    // 兼容 legacy {error:"msg"} 与 coreapi {error:{code,message,request_id}}
+    // v0.9.3：优先使用 message（人可读），code 单独挂在 err.code 供分类判断。
     const e = data && data.error
-    const msg = (e && (e.code || e.message)) || (typeof e === 'string' ? e : null) ||
+    const msg = (e && (e.message || e.code)) || (typeof e === 'string' ? e : null) ||
       (data && data.message) || `HTTP ${resp.status}`
     const err = new Error(msg)
     err.status = resp.status

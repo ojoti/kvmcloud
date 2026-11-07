@@ -128,11 +128,24 @@ async function login() {
     toastOk('登录成功')
   } catch (e) {
     localStorage.removeItem('kc_console_token')
-    err.value = e.status === 401
-      ? '用户名或密码错误'
-      : e.status === 429
-        ? '失败次数过多，账号已临时锁定（15 分钟后重试）'
-        : '登录失败：' + errText(e, '无法连接控制面')
+    // 错误分类（v0.9.3）：把"后端未就绪"与"密码错"分开，否则管理员会一直试密码。
+    // 之前 coreapi 降级时登录返回 404「no such api endpoint」，完全误导排查方向。
+    const code = (e && e.code) || (e && e.data && e.data.error && e.data.error.code)
+    if (e.status === 401) {
+      err.value = '用户名或密码错误'
+    } else if (e.status === 429) {
+      err.value = '失败次数过多，账号已临时锁定（15 分钟后重试）'
+    } else if (e.status === 503 || code === 'core_api_unavailable' ||
+               code === 'auth_backend_unavailable') {
+      const detail = (e.data && e.data.error && (e.data.error.detail || e.data.error.message)) || ''
+      err.value = '控制面核心服务未就绪（数据库 / Redis / 迁移之一不可用）。' +
+        (detail ? '原因：' + detail : '请查看主控日志 journalctl -u cloud-control')
+    } else if (e.status === 404) {
+      err.value = '登录接口不可用（可能是主控版本不匹配或 surface 未挂载）。' +
+        '请确认主控已升级到 v0.9.x，并检查 /healthz 的 core_api 字段。'
+    } else {
+      err.value = '登录失败：' + errText(e, '无法连接控制面')
+    }
   } finally { checking.value = false }
 }
 

@@ -54,9 +54,18 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 	}
 	if envOr("KVMCLOUD_CORE_MIGRATE", "true") == "true" {
 		if err = coredb.MigrateCore(pingCtx, coreDB); err != nil {
-			return nil, fmt.Errorf("core migrate: %w（迁移账号需要 CREATEROLE 权限）", err)
+			// 迁移失败不再整体禁用 coreapi（v0.9.3）：
+			// 历史行为是直接 return nil，导致 /auth/login 等路由根本不注册，
+			// 控制台登录返回 404「no such api endpoint」——管理员被彻底锁在门外，
+			// 连查看原因的入口都没有。改为降级挂载：登录/鉴权所需的
+			// principals/tenant_memberships 若存在即可进入控制台排错；
+			// 真正缺表的端点会返回明确错误而不是让人无从下手。
+			log.Error("core migrate failed; core api mounted in DEGRADED mode "+
+				"(console login may work, some endpoints will fail until migration is fixed)",
+				"err", err)
+		} else {
+			log.Info("kvmcloud_core baseline ready")
 		}
-		log.Info("kvmcloud_core baseline ready")
 	}
 	if envOr("REDIS_URL", "redis://127.0.0.1:6379") == "none" {
 		return nil, errors.New("REDIS_URL=none")
