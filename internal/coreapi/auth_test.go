@@ -7,6 +7,7 @@ package coreapi
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -193,6 +194,42 @@ func TestLoginFailKeyShape(t *testing.T) {
 	}
 	if !strings.HasPrefix(k1, "kvmcloud:login-fail:v1:") {
 		t.Fatalf("unexpected key shape: %s", k1)
+	}
+}
+
+// TestLoginAcceptsIdempotencyKeyHeader 登录必须容忍客户端带的 Idempotency-Key。
+//
+// 回归背景：前端 api.js 对所有写请求统一附加幂等键，而 Login 曾对该头直接
+// 返回 400 secret_replay_not_supported —— 浏览器登录被自家客户端打死，
+// 且这个错误码对用户完全不可读（用户只看到"登录失败：secret_replay_not_supported"）。
+// 登录不参与幂等缓存（会话 token 每次现签），忽略该头即可满足安全意图。
+func TestLoginAcceptsIdempotencyKeyHeader(t *testing.T) {
+	// 用户名/密码为空 → 走到 422 invalid_credentials。
+	// 若幂等键仍被拒绝，会先返回 400 secret_replay_not_supported。
+	api, _, _ := testAPI(t, nil)
+
+	w := requestAPI(api, http.MethodPost, "/api/v1/auth/login",
+		`{"username":"","password":""}`, "11111111-2222-4333-8444-555555555555")
+	if w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), "secret_replay_not_supported") {
+		t.Fatalf("登录仍拒绝 Idempotency-Key（前端登录会被打死）: %s", w.Body.String())
+	}
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("空凭据应返回 422 invalid_credentials，得到 %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// TestGenerateInstallTokenAcceptsIdempotencyKeyHeader 签发安装令牌同样容忍幂等键。
+func TestGenerateInstallTokenAcceptsIdempotencyKeyHeader(t *testing.T) {
+	api, _, _ := testAPI(t, nil, "nodes:enroll")
+
+	w := requestAPI(api, http.MethodPost, "/api/v1/nodes/install-token",
+		`{"cluster_id":"00000000-0000-0000-0000-000000000000"}`, "11111111-2222-4333-8444-555555555555")
+	if w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), "secret_replay_not_supported") {
+		t.Fatalf("签发安装令牌仍拒绝 Idempotency-Key: %s", w.Body.String())
+	}
+	// ClusterID 为 Nil → 422 invalid_enrollment（证明已越过幂等键检查）。
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("空 cluster_id 应返回 422 invalid_enrollment，得到 %d: %s", w.Code, w.Body.String())
 	}
 }
 

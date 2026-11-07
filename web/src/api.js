@@ -30,12 +30,26 @@ export function uuidv4() {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
 }
 
+// ---- 幂等键适用范围 ----
+// coreapi 用幂等键做写路径重放保护；但"响应里含密钥"的一次性请求服务端会
+// 显式拒绝该头（400 secret_replay_not_supported）——幂等缓存一旦命中，会把
+// 会话 token / 节点安装令牌原样重放给持有同一键的请求方。
+// 因此登录、登出、接入令牌签发这几条路径必须不带幂等键。
+const NO_IDEMPOTENCY = [
+  /^\/api\/v1\/auth\//,                 // 登录返回会话 token
+  /^\/api\/v1\/nodes\/install-token$/,  // 返回节点安装令牌
+]
+function needsIdempotencyKey(method, url) {
+  if (method === 'GET' || method === 'HEAD') return false
+  return !NO_IDEMPOTENCY.some((re) => re.test(url))
+}
+
 async function req(method, url, body) {
   const headers = {}
   if (body) headers['Content-Type'] = 'application/json'
   const t = getToken()
   if (t) headers['Authorization'] = 'Bearer ' + t
-  if (method !== 'GET') {
+  if (needsIdempotencyKey(method, url)) {
     // coreapi 写路径强制幂等键；legacy 端点忽略该头，无副作用。
     headers['Idempotency-Key'] = uuidv4()
   }

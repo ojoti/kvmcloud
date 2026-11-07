@@ -288,6 +288,21 @@ release_asset_url() { # $1=name $2=channel → 固定 https 主机 + 已校验�
     esac
 }
 
+# 通道回退顺序：首选通道之后依次尝试其余通道（全部通道都会被试到）。
+# 历史实现把备用通道硬编码成 github——而 GitHub 账号已封禁，
+# `--mirror cdn` 一旦缺版本就变成"双通道全灭"，海外安装直接失败。
+fallback_channels() {
+    local order=() ch
+    case "$CHANNEL" in
+        cdn)    order=(cdn gitee github) ;;
+        github) order=(github cdn gitee) ;;
+        *)      order=(gitee cdn github) ;;
+    esac
+    for ch in "${order[@]}"; do
+        echo "$ch"
+    done
+}
+
 verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
     # 资产名（查清单）与本地路径（算哈希）必须分开传：
     #   - /tmp 临时包名带版本号（kvmcloud-control-v0.6.0.tar.gz），basename 匹配不上清单；
@@ -300,7 +315,22 @@ verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
         cdn)    url="https://cdn.kvm.mianyun.cloud/dist/${VERSION}/checksums.txt" ;;
         *)      url="https://gitee.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
     esac
-    fetch "$url" "$sums" || { warn "checksums.txt 不可用，跳过校验（建议使用带清单的发行版）"; return 0; }
+    local got=false
+    if fetch "$url" "$sums"; then
+        got=true
+    elif [[ "$3" == "cdn" ]]; then
+        # CDN 的版本目录清单可能缺失（同步滞后于 Gitee 发版）：
+        # 站点根清单覆盖所有已同步版本，条目形如 "dist/<版本>/<资产>"，
+        # 过滤出本版本后仍走同一套 sha256 校验（不降级为"跳过校验"）。
+        local root="/tmp/kvmcloud-checksums-cdn-root.txt"
+        if fetch "https://cdn.kvm.mianyun.cloud/checksums.txt" "$root" \
+            && grep -E "[[:space:]]dist/${VERSION}/${fname}\$" "$root" > "$sums" \
+            && [[ -s "$sums" ]]; then
+            got=true
+            info "版本目录清单缺失，改用 CDN 站点根清单校验"
+        fi
+    fi
+    $got || { warn "checksums.txt 不可用，跳过校验（建议使用带清单的发行版）"; return 0; }
     # 内容形态防御（Gitee 新附件传播延迟/错误页场景）：不像清单（无任何 hash 行）
     # → 视为清单不可用，维持跳过；像清单但缺该文件条目 → fail-closed 拒装。
     if ! grep -qE '^[0-9a-f]{64}[[:space:]]' "$sums"; then
@@ -308,7 +338,10 @@ verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
         return 0
     fi
     local expected
-    expected="$(grep -E "[[:space:]]${fname}\$" "$sums" | awk '{print $1}' | head -1)"
+    # 条目形态有两种：`<hash>  <资产名>`（版本目录/发行页清单）与
+    # `<hash>  dist/<版本>/<资产名>`（CDN 站点根清单）。两者都要能取到哈希，
+    # 否则根清单回退会把"有该资产"误判成"缺条目"而 fail-closed 拒装。
+    expected="$(grep -E "[[:space:]](dist/[^[:space:]]*/)?${fname}\$" "$sums" | awk '{print $1}' | head -1)"
     [[ -n "$expected" ]] || die "checksums.txt 缺少 ${fname} 条目（发行包与清单不一致），拒绝安装"
     local actual
     actual="$(sha256sum "$tarball" | awk '{print $1}')"
@@ -326,8 +359,7 @@ fetch_binary() {
         tar -xzf "$tmp" -C /usr/local/bin/ && chmod 0755 "/usr/local/bin/kvmcloud-${name}" && return 0
         warn "本地包损坏，转为在线下载"
     fi
-    local other="github"; [[ "$CHANNEL" == "github" ]] && other="gitee"
-    for ch in "$CHANNEL" "$other"; do
+    for ch in $(fallback_channels); do
         info "下载 kvmcloud-${name}（${ch}）"
         if fetch "$(release_asset_url "$name" "$ch")" "$tmp" \
             && verify_checksum "kvmcloud-${name}_linux_${ARCH}.tar.gz" "$tmp" "$ch" \
@@ -335,9 +367,10 @@ fetch_binary() {
             chmod 0755 "/usr/local/bin/kvmcloud-${name}"
             return 0
         fi
-        warn "通道 ${ch} 不可用，尝试备用源"
+        rm -f "$tmp"
+        warn "通道 ${ch} 不可用，尝试下一个通道"
     done
-    die "二进制下载失败（gitee/github 均不可达）。备选：make build 后手动安装，或 --mirror 指定通道"
+    die "二进制下载失败（gitee/cdn/github 均不可达）。备选：make build 后手动安装，或 --mirror 指定通道"
 }
 
 # ---------------- 内联配置与 systemd 单元（独立执行无仓库依赖） ----------------

@@ -126,10 +126,10 @@ type loginRequest struct {
 // Login POST /api/v1/auth/login（公开端点；限速 + fail-closed）。
 func (a *API) Login(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
-	if c.GetHeader("Idempotency-Key") != "" {
-		fail(c, http.StatusBadRequest, "secret_replay_not_supported")
-		return
-	}
+	// 忽略 Idempotency-Key（不拒绝）：登录路径不参与幂等缓存，会话 token 每次
+	// 现签，因此"重放已缓存的密钥"在实现上不可能发生——忽略即可满足安全意图。
+	// 历史上这里返回 400 secret_replay_not_supported，而前端 api.js 对所有写
+	// 请求统一带幂等键，导致登录被自己的客户端打死，且错误码对用户不可读。
 	var req loginRequest
 	if !strictJSON(c, &req) {
 		return

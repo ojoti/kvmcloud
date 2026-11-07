@@ -40,7 +40,12 @@ fetch() { # $1=url $2=dest（仅 https 白名单主机，本文件固定 BASE）
 
 info "下载安装器 ${BASE}/install.sh（${VERSION}）"
 fetch "${BASE}/install.sh" "$TMP" || die "安装器下载失败（检查站点可用性）"
-fetch "${BASE}/dist/${VERSION}/checksums.txt" "$SUMS" || die "校验清单下载失败"
+if ! fetch "${BASE}/dist/${VERSION}/checksums.txt" "$SUMS"; then
+    # 版本目录清单可能缺失（CDN 同步滞后于 Gitee 发版）：站点根清单同样登记
+    # 了 install.sh 的 sha256，用它仍能校验"即将执行的内容"，不降级为无校验。
+    info "版本目录清单缺失，改用站点根清单校验安装器"
+    fetch "${BASE}/checksums.txt" "$SUMS" || die "校验清单下载失败"
+fi
 
 expected="$(grep -E '[[:space:]]install\.sh$' "$SUMS" | awk '{print $1}' | head -1)"
 [[ -n "$expected" ]] || die "checksums.txt 缺少 install.sh 条目（站点清单过期）"

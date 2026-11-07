@@ -56,10 +56,8 @@ func (a *API) GenerateInstallToken(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if c.GetHeader("Idempotency-Key") != "" {
-		fail(c, http.StatusBadRequest, "secret_replay_not_supported")
-		return
-	}
+	// 忽略 Idempotency-Key（不拒绝）：签发路径不参与幂等缓存，安装令牌每次
+	// 现生成，不存在"缓存后重放密钥"的可能。同 Login 的历史 400 已移除。
 	var request InstallTokenRequest
 	if !strictJSON(c, &request) {
 		return
