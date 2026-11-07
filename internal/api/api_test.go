@@ -75,10 +75,10 @@ func TestWebUIHiddenEntry(t *testing.T) {
 	if w := get("/kc-deadbeef-not-the-entry"); w.Code != http.StatusNotFound {
 		t.Fatalf("GET 近似前缀: code=%d", w.Code)
 	}
-	// 正确前缀 → 控制台 index。
-	if w := get("/kc-deadbeef"); w.Code != http.StatusOK ||
+	// 正确前缀（带斜杠）→ 控制台 index；不带斜杠由后面的规范化断言覆盖。
+	if w := get("/kc-deadbeef/"); w.Code != http.StatusOK ||
 		!strings.Contains(w.Header().Get("Content-Type"), "text/html") {
-		t.Fatalf("GET /kc-deadbeef: code=%d", w.Code)
+		t.Fatalf("GET /kc-deadbeef/: code=%d", w.Code)
 	}
 	if w := get("/kc-deadbeef/settings"); w.Code != http.StatusOK {
 		t.Fatalf("GET /kc-deadbeef/settings: code=%d", w.Code)
@@ -87,6 +87,40 @@ func TestWebUIHiddenEntry(t *testing.T) {
 	asset := "/assets/" + webDistAssetName(t)
 	if w := get(asset); w.Code != http.StatusOK {
 		t.Fatalf("GET %s: code=%d", asset, w.Code)
+	}
+	// 关键回归（v0.9.2 白屏修复）：带尾斜杠访问入口时，index.html 里的
+	// 相对路径 `./assets/...` 会被浏览器解析成 `<prefix>/assets/...`，
+	// 后端必须剥前缀后仍能命中静态资源，且必须是 JS 而不是 HTML。
+	if w := get("/kc-deadbeef/" + strings.TrimPrefix(asset, "/")); w.Code != http.StatusOK {
+		t.Fatalf("GET prefix+asset: code=%d body=%.80s", w.Code, w.Body.String())
+	}
+	if w := get("/kc-deadbeef/" + strings.TrimPrefix(asset, "/")); strings.Contains(
+		w.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("prefix+asset 返回了 HTML（会白屏）：ct=%s", w.Header().Get("Content-Type"))
+	}
+	// 页面内相对资源（assets 之外的根文件）同样要能剥前缀命中。
+	if w := get("/kc-deadbeef/index.html"); w.Code != http.StatusOK ||
+		!strings.Contains(w.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("GET prefix+index.html: code=%d", w.Code)
+	}
+	// 带扩展名但不存在 → 404，绝不回 index.html（防 MIME 错配白屏）。
+	if w := get("/kc-deadbeef/assets/nonexistent-xyz.js"); w.Code != http.StatusNotFound {
+		t.Fatalf("missing asset must 404, got code=%d ct=%s",
+			w.Code, w.Header().Get("Content-Type"))
+	}
+	if w := get("/assets/nonexistent-xyz.js"); w.Code != http.StatusNotFound {
+		t.Fatalf("missing root asset must 404, got code=%d", w.Code)
+	}
+	// 不带斜杠的入口：301 规范化到带斜杠（目录语义，保证相对资源解析一致）。
+	if w := get("/kc-deadbeef"); w.Code != http.StatusMovedPermanently ||
+		w.Header().Get("Location") != "/kc-deadbeef/" {
+		t.Fatalf("entry without trailing slash: code=%d loc=%s",
+			w.Code, w.Header().Get("Location"))
+	}
+	// 带斜杠 → 正常 index。
+	if w := get("/kc-deadbeef/"); w.Code != http.StatusOK ||
+		!strings.Contains(w.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("GET /kc-deadbeef/: code=%d", w.Code)
 	}
 	// API 不受隐身影响。
 	if w := get("/api/v1/definitely-not-a-route"); w.Code != http.StatusNotFound ||

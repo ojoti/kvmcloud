@@ -8,7 +8,9 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net/http"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -135,38 +137,106 @@ func (s *Server) mountWebUI(r *gin.Engine) {
 		})
 		return
 	}
-	fileServer := http.FileServerFS(webFS)
 	hasUIPrefix := s.uiPrefix != ""
 	r.NoRoute(func(c *gin.Context) {
-		p := c.Request.URL.Path
-		if strings.HasPrefix(p, "/api/") {
+		reqPath := c.Request.URL.Path
+		if strings.HasPrefix(reqPath, "/api/") {
 			c.JSON(http.StatusNotFound, gin.H{"error": "no such api endpoint"})
 			return
 		}
-		// 静态资源（带 hash，路径不可预测）：不限前缀直接服务。
-		if f, err := webFS.Open(strings.TrimPrefix(p, "/")); err == nil {
-			stat, serr := f.Stat()
-			_ = f.Close()
-			if serr == nil && !stat.IsDir() {
-				fileServer.ServeHTTP(c.Writer, c.Request)
+
+		// ① 静态资源：先按原路径找，再按"剥掉 UI 前缀"后的路径找。
+		//
+		// 为什么需要剥前缀：index.html 由 vite 以 base:'./' 生成，引用的是
+		// `./assets/<hash>.js` 这类相对路径。访问 `/kc-xxxx/`（带尾斜杠）时
+		// 浏览器会把相对路径解析成 `/kc-xxxx/assets/...`，而嵌入的 FS 里
+		// 只有 `assets/...` —— 不剥前缀就找不到（v0.9.2 白屏修复）。
+		if name, found := resolveStatic(webFS, reqPath, s.uiPrefix); found {
+			serveEmbedded(c, webFS, name)
+			return
+		}
+
+		// ② SPA 入口。隐身模式下只认 <prefix>/...，其余一律通用 404。
+		rel := reqPath
+		if hasUIPrefix {
+			if reqPath == s.uiPrefix {
+				// 目录语义：规范化为带尾斜杠，保证相对资源路径解析一致。
+				c.Redirect(http.StatusMovedPermanently, s.uiPrefix+"/")
 				return
 			}
-		}
-		// 隐身模式：SPA 入口只认 <prefix>/...；其余一律通用 404。
-		if hasUIPrefix {
-			if !strings.HasPrefix(p, s.uiPrefix+"/") && p != s.uiPrefix {
+			if !strings.HasPrefix(reqPath, s.uiPrefix+"/") {
 				c.JSON(http.StatusNotFound, gin.H{"error": "no such resource"})
 				return
 			}
-			p = strings.TrimPrefix(p, s.uiPrefix)
+			rel = strings.TrimPrefix(reqPath, s.uiPrefix)
 		}
-		index, ierr := fs.ReadFile(webFS, "index.html")
-		if ierr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "index.html missing"})
+		// 静态资源请求（带扩展名）找不到就必须 404 —— 绝不能回 index.html，
+		// 否则 JS/CSS 请求收到 HTML，模块脚本因 MIME 不符被拒而白屏。
+		if looksLikeAsset(rel) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "no such resource"})
 			return
 		}
-		c.Data(http.StatusOK, "text/html; charset=utf-8", index)
+		serveEmbedded(c, webFS, "index.html")
 	})
+}
+
+// resolveStatic 在嵌入 FS 中定位静态资源，返回 FS 内相对路径。
+// 依次尝试：原路径 → 剥掉 UI 前缀后的路径（应对带尾斜杠的相对资源引用）。
+func resolveStatic(webFS fs.FS, reqPath, uiPrefix string) (string, bool) {
+	candidates := []string{strings.TrimPrefix(reqPath, "/")}
+	if uiPrefix != "" && strings.HasPrefix(reqPath, uiPrefix+"/") {
+		trimmed := strings.TrimPrefix(reqPath, uiPrefix)
+		candidates = append(candidates, strings.TrimPrefix(trimmed, "/"))
+	}
+	for _, name := range candidates {
+		if name == "" || strings.HasSuffix(name, "/") {
+			continue
+		}
+		// go:embed 的 FS 不允许 .. 穿越：统一拒绝（防目录遍历）。
+		if strings.Contains(name, "..") {
+			continue
+		}
+		f, err := webFS.Open(name)
+		if err != nil {
+			continue
+		}
+		stat, serr := f.Stat()
+		_ = f.Close()
+		if serr == nil && !stat.IsDir() {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// looksLikeAsset 判断请求是否在要具体文件（含扩展名）而非 SPA 路由。
+func looksLikeAsset(p string) bool {
+	base := p
+	if i := strings.LastIndexByte(base, '/'); i >= 0 {
+		base = base[i+1:]
+	}
+	return strings.Contains(base, ".")
+}
+
+// serveEmbedded 从嵌入 FS 输出文件（显式 MIME + 分级缓存）。
+func serveEmbedded(c *gin.Context, webFS fs.FS, name string) {
+	data, err := fs.ReadFile(webFS, name)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "static resource unavailable"})
+		return
+	}
+	ct := mime.TypeByExtension(path.Ext(name))
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	// 带内容 hash 的构建产物可长缓存；index.html 必须不缓存，
+	// 否则升级后浏览器仍加载旧资源清单。
+	if name == "index.html" {
+		c.Header("Cache-Control", "no-cache")
+	} else if strings.HasPrefix(name, "assets/") {
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	c.Data(http.StatusOK, ct, data)
 }
 
 // SetTLSManager 注入 TLS 管理器（可选；nil = 不启用内置 HTTPS）。
