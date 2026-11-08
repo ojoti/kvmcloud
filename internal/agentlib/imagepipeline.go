@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -103,15 +104,49 @@ func (ip *ImagePipeline) Prepare(spec ImagePullSpec) (string, error) {
 		cleanup(tmp)
 		return "", err
 	}
-	if err := ip.ConvertImage(tmp, final, spec.Format); err != nil {
-		cleanup(tmp, final)
-		return "", fmt.Errorf("镜像转换失败: %w", err)
+	// 按**文件真实格式**决定是否转换，而不是只看扩展名/源站声明的 format。
+	//
+	// 坑（v1.1.1）：Ubuntu cloud image 的下载文件名是 *.img，源站列表也只给
+	// "raw"，但内容其实是 qcow2（魔数 QFI\xfb，虚拟大小 3.5GiB）。
+	// 按 raw 执行 `qemu-img convert -f raw -O qcow2` 会把整个 qcow2 文件当作
+	// 裸盘再包一层 qcow2 —— 虚拟盘里装的是 qcow2 字节而不是文件系统：
+	// 域能启动、却永远没有分区表/内核，VM 拿不到 IP、串口无输出，极难排查。
+	actual := ip.detectImageFormat(tmp)
+	if actual == "" {
+		actual = spec.Format // 探测失败：退回源站声明值（至少不改变既有行为）
+	}
+	if actual == "qcow2" {
+		// 已是目标格式：直接就位，保留原始虚拟大小与压缩信息。
+		if err := os.Rename(tmp, final); err != nil {
+			cleanup(tmp, final)
+			return "", fmt.Errorf("镜像就位失败: %w", err)
+		}
+	} else {
+		if err := ip.ConvertImage(tmp, final, actual); err != nil {
+			cleanup(tmp, final)
+			return "", fmt.Errorf("镜像转换失败: %w", err)
+		}
+		cleanup(tmp) // 转换成功后源文件不再需要（此前会残留，白占磁盘）
 	}
 	if _, err := ip.R.Run("qemu-img", "check", final); err != nil {
 		cleanup(tmp, final)
 		return "", fmt.Errorf("镜像一致性检查失败: %w", err)
 	}
 	return final, nil
+}
+
+// detectImageFormat 用 qemu-img 探测真实格式；探测失败时退回调用方声明值。
+// 返回值已收敛到 ConvertImage 接受的枚举（qcow2/raw/iso/vhd/vpc）。
+func (ip *ImagePipeline) detectImageFormat(path string) string {
+	if out, err := ip.R.Run("qemu-img", "info", "-U", "--output=json", path); err == nil {
+		var info struct {
+			Format string `json:"format"`
+		}
+		if json.Unmarshal([]byte(out), &info) == nil && info.Format != "" {
+			return info.Format
+		}
+	}
+	return ""
 }
 
 // detectInsecureRedirect 预检下载地址的重定向目标：若镜像源把 https 跳转到
@@ -341,7 +376,7 @@ func cleanup(paths ...string) {
 
 // CloudInitISO 生成 NoCloud 的 user-data/meta-data 并打包 seed.iso（genisoimage 白名单，
 // timeout 包裹）。内容为任务参数中的受限字符串字段；路径 = DataDir/seed/{vmID}/。
-func (ip *ImagePipeline) CloudInitISO(vmID, userData, metaData string) (string, error) {
+func (ip *ImagePipeline) CloudInitISO(vmID, userData, metaData, networkConfig string) (string, error) {
 	if !imageNameRe.MatchString(vmID) {
 		return "", fmt.Errorf("VM 标识非法 %q", vmID)
 	}
@@ -355,10 +390,24 @@ func (ip *ImagePipeline) CloudInitISO(vmID, userData, metaData string) (string, 
 	if err := os.WriteFile(filepath.Join(dir, "meta-data"), []byte(metaData), 0o600); err != nil {
 		return "", err
 	}
+	// network-config 是 NoCloud 数据源**唯一**会解析的网络配置文件。
+	// user-data 里的顶层 network: 键对 NoCloud 不生效（实测被忽略，guest 继续
+	// 用镜像自带 DHCP），因此静态地址必须写在这个文件里。
+	files := []string{
+		filepath.Join(dir, "user-data"),
+		filepath.Join(dir, "meta-data"),
+	}
+	if networkConfig != "" {
+		ncPath := filepath.Join(dir, "network-config")
+		if err := os.WriteFile(ncPath, []byte(networkConfig), 0o600); err != nil {
+			return "", err
+		}
+		files = append(files, ncPath)
+	}
 	seed := filepath.Join(dir, "seed.iso")
-	if _, err := ip.R.Run("timeout", "--kill-after=5", strconv.Itoa(int(injectTimeout.Seconds())),
-		"genisoimage", "-quiet", "-output", seed, "-volid", "cidata", "-joliet", "-rock",
-		filepath.Join(dir, "user-data"), filepath.Join(dir, "meta-data")); err != nil {
+	args := append([]string{"--kill-after=5", strconv.Itoa(int(injectTimeout.Seconds())),
+		"genisoimage", "-quiet", "-output", seed, "-volid", "cidata", "-joliet", "-rock"}, files...)
+	if _, err := ip.R.Run("timeout", args...); err != nil {
 		return "", fmt.Errorf("生成 cloud-init 种子盘失败: %w", err)
 	}
 	return seed, nil

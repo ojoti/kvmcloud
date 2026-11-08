@@ -25,9 +25,10 @@ func TestPruneAbnormalImages(t *testing.T) {
 	}
 
 	okImage := write("1b9f3a2c-0000-4000-8000-000000000001.qcow2", 3<<20, 0)
-	// 大镜像必须保留：不设上限是既定策略（用 3 GiB 稀疏文件表达"很大的镜像"，
-	// 实际不占磁盘；上界已取消，任何大小都不该因"太大"被删）
-	bigImage := createSparse(t, dir, "1b9f3a2c-0000-4000-8000-000000000009.qcow2", 3<<30)
+	// 大镜像必须保留：清理策略不设上限，体积本身永远不是删除理由。
+	// 这里只造 64MiB（前一版用 3GiB 稀疏文件，在磁盘紧张的 Windows 上会让
+	// TempDir 清理失败——测的是"体积不构成删除理由"，不需要真的很大）。
+	bigImage := createSparse(t, dir, "1b9f3a2c-0000-4000-8000-000000000009.qcow2", 64<<20)
 	tooSmall := write("1b9f3a2c-0000-4000-8000-000000000002.qcow2", 4096, 0)
 	empty := write("1b9f3a2c-0000-4000-8000-000000000003.qcow2", 0, 0)
 	freshPartial := write("1b9f3a2c-0000-4000-8000-000000000004.qcow2.partial", 2<<20, time.Hour)

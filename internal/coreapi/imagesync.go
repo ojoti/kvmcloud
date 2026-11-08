@@ -135,16 +135,33 @@ func (a *API) runImageSyncOnce(ctx context.Context, log logger) error {
 }
 
 // syncImageSource 拉取源的目录页并 upsert remote_images。
+//
+// 坑（v1.1.1 修复）：image_sources 是 FORCE RLS 表，策略 image_sources_visible
+// 只放行「平台源（tenant_id IS NULL）」或「tenant_id = current app.tenant_id」。
+// 这里原先直接用 a.DB 查询、从未 set_config('app.tenant_id')，于是租户自建源
+// 在属主连接下也被 RLS 过滤成 0 行 → 同步任务恒失败 "source lookup: no rows"。
+// 修复：开事务并绑定租户 GUC 后再查（与 beginTenant 同语义）。
 func (a *API) syncImageSource(ctx context.Context, tenantID, sourceID string) error {
 	srcCtx, cancel := context.WithTimeout(ctx, imageSyncTimeout)
 	defer cancel()
 
 	var sourceName, baseURL, allowCSV string
-	err := a.DB.QueryRowContext(srcCtx,
-		"SELECT name, base_url, array_to_string(domain_allowlist, ',') "+
-			"FROM kvmcloud_core.image_sources "+
-			"WHERE id = $1 AND state = 'active' AND (tenant_id IS NULL OR tenant_id = $2)",
-		sourceID, tenantID).Scan(&sourceName, &baseURL, &allowCSV)
+	err := func() error {
+		tx, txErr := a.DB.BeginTx(srcCtx, &sql.TxOptions{})
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		if _, txErr = tx.ExecContext(srcCtx,
+			"SELECT set_config('app.tenant_id', $1, true)", tenantID); txErr != nil {
+			return txErr
+		}
+		return tx.QueryRowContext(srcCtx,
+			"SELECT name, base_url, array_to_string(domain_allowlist, ',') "+
+				"FROM kvmcloud_core.image_sources "+
+				"WHERE id = $1 AND state = 'active' AND (tenant_id IS NULL OR tenant_id = $2)",
+			sourceID, tenantID).Scan(&sourceName, &baseURL, &allowCSV)
+	}()
 	allow := strings.Split(allowCSV, ",")
 	if err != nil {
 		return fmt.Errorf("source lookup: %w", err)

@@ -397,6 +397,15 @@ func failWithDetails(c *gin.Context, status int, code string, details any) {
 func databaseError(c *gin.Context, err error) {
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "23505" {
+		// 23505 也要留痕：只回 resource_conflict 的话，客户端与运维都不知道
+		// 撞的是哪条唯一约束（v1.1.1 建机 409 排查时正是卡在这里）。
+		// 约束名/表名是模式信息，不含业务数据，可安全记录。
+		slog.Warn("coreapi unique violation",
+			"path", c.Request.URL.Path,
+			"request_id", c.GetString(requestIDKey),
+			"pg_constraint", pe.ConstraintName,
+			"pg_table", pe.TableName,
+			"pg_detail", pe.Detail)
 		fail(c, http.StatusConflict, "resource_conflict")
 		return
 	}

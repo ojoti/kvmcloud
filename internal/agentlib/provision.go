@@ -9,6 +9,7 @@ package agentlib
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -210,6 +211,12 @@ func (p *Provisioner) validateBaseImage(path string) error {
 
 // prepareDisk 准备系统盘：qcow2（有基础镜像时以 backing file 方式创建，秒级完成）。
 // baseImage 由调用方传入（局部值，不落共享字段）。
+//
+// 坑（v1.1.1）：qcow2 的 backing file 必须 **不小于** 新盘的虚拟大小。
+// 云镜像通常比用户申请的根盘小（Ubuntu cloudimg ≈ 3.5GiB，请求常是 8–40GiB），
+// 直接 `qemu-img create -b <小镜像> disk <大容量>` 会成功返回，但超出 backing
+// 的部分是不可访问的空洞 —— 表现为：域能启动、却没有分区表/内核，VM 永远拿不到
+// IP、串口也没有输出。修复：先把 backing 扩容到目标大小，再建盘。
 func (p *Provisioner) prepareDisk(spec ProvisionSpec, baseImage string) (string, error) {
 	vmDir := filepath.Join(p.DataDir, "vms", spec.VMID)
 	if err := os.MkdirAll(vmDir, 0o755); err != nil {
@@ -222,6 +229,9 @@ func (p *Provisioner) prepareDisk(spec ProvisionSpec, baseImage string) (string,
 	// 数值参数由调用方（控制面 pendingTask）约束为正数；此处仅拼 int64 格式化结果
 	args := []string{"create", "-f", "qcow2"}
 	if baseImage != "" {
+		if err := p.ensureBaseImageCapacity(baseImage, spec.DiskGB); err != nil {
+			return "", err
+		}
 		args = append(args, "-F", "qcow2", "-b", baseImage)
 	}
 	args = append(args, disk, fmt.Sprintf("%dG", spec.DiskGB))
@@ -229,6 +239,32 @@ func (p *Provisioner) prepareDisk(spec ProvisionSpec, baseImage string) (string,
 		return "", fmt.Errorf("创建系统盘失败: %w", err)
 	}
 	return disk, nil
+}
+
+// ensureBaseImageCapacity 保证基础镜像的虚拟大小 ≥ 目标根盘大小。
+// 只增不减（已足够时不动，避免无谓的元数据写入）。
+func (p *Provisioner) ensureBaseImageCapacity(path string, diskGB int64) error {
+	if diskGB <= 0 {
+		return fmt.Errorf("根盘大小非法: %dG", diskGB)
+	}
+	out, err := p.R.Run("qemu-img", "info", "-U", "--output=json", path)
+	if err != nil {
+		return fmt.Errorf("读取基础镜像信息失败: %w", err)
+	}
+	var info struct {
+		VirtualSize int64 `json:"virtual-size"`
+	}
+	if err := json.Unmarshal([]byte(out), &info); err != nil {
+		return fmt.Errorf("解析基础镜像信息失败: %w", err)
+	}
+	want := diskGB << 30
+	if info.VirtualSize >= want {
+		return nil
+	}
+	if _, err := p.R.Run("qemu-img", "resize", path, fmt.Sprintf("%dG", diskGB)); err != nil {
+		return fmt.Errorf("扩容基础镜像到 %dG 失败: %w", diskGB, err)
+	}
+	return nil
 }
 
 // ApplyQoS 域启动后按 MAC 定位 tap 设备并应用 HTB（rate=min，ceil=max）。
@@ -370,6 +406,12 @@ func buildDomainXML(dom string, spec ProvisionSpec, disk, bridge, emulator, arch
     </console>
     <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>
     <memballoon model='virtio'/>
+    <!-- QEMU Guest Agent 通道：reset-password / 内部状态查询依赖它。
+         v1.1.1 前缺这段，导致平台创建的 VM 永远无法重置密码
+         （virsh qemu-agent-command 报 "QEMU guest agent is not configured"）。 -->
+    <channel type='unix'>
+      <target type='virtio' name='org.qemu.guest_agent.0'/>
+    </channel>
   </devices>
 </domain>
 `, xmlEscape(dom), xmlEscape(spec.Name), memKiB, memKiB, spec.VCPUs,
@@ -397,24 +439,40 @@ func (p *Provisioner) writeCloudInit(spec ProvisionSpec, disk string) error {
 			}
 		}
 	}
-	// 静态地址：仅在控制面分配了地址且非 DHCP 时写入（virbr0 网段需与 DB 一致）。
+	// 静态地址：写进 seed 的 network-config（NoCloud 唯一解析该文件）。
+	//
+	// 踩过的坑（都实测过）：
+	//  1. 写死 `eth0` 无效——云镜像网卡是 ens3（可预测命名），用 match `e*`。
+	//  2. write_files 写 /etc/netplan/*.yaml 无效——镜像自带 50-cloud-init.yaml
+	//     （同网卡 dhcp4: true）并存，DHCP 地址胜出。
+	//  3. user-data 顶层 network: 键对 NoCloud 不生效——实测被忽略。
+	// 只有 seed 里的 network-config 文件会被 NoCloud 采纳，并生成
+	// /etc/netplan/50-cloud-init.yaml 覆盖 DHCP。
+	networkConfig := ""
 	if spec.PrivateIPv4 != "" {
-		prefix := "24"
-		userData += "write_files:\n" +
-			"  - path: /etc/netplan/50-kvmcloud.yaml\n" +
-			"    permissions: '0600'\n" +
-			"    content: |\n" +
-			"      network:\n" +
-			"        version: 2\n" +
-			"        ethernets:\n" +
-			"          eth0:\n" +
-			"            dhcp4: false\n" +
-			"            addresses: [" + spec.PrivateIPv4 + "/" + prefix + "]\n"
+		const prefix = "24" // virbr0 默认 /24；与 kvmcloud_core.networks.ipv4_cidr 一致
+		gateway := staticGateway(spec.PrivateIPv4)
+		networkConfig = "network:\n" +
+			"  version: 2\n" +
+			"  ethernets:\n" +
+			"    kvmcloud:\n" +
+			"      match:\n" +
+			"        name: \"e*\"\n" +
+			"      dhcp4: false\n" +
+			"      dhcp6: false\n" +
+			"      addresses: [" + spec.PrivateIPv4 + "/" + prefix + "]\n"
+		if gateway != "" {
+			networkConfig += "      routes:\n" +
+				"        - to: default\n" +
+				"          via: " + gateway + "\n" +
+				"      nameservers:\n" +
+				"        addresses: [" + gateway + "]\n"
+		}
 	}
 	metaData := "instance-id: " + spec.VMID + "\nlocal-hostname: " + spec.Name + "\n"
 
 	pipe := &ImagePipeline{R: p.R, DataDir: p.DataDir}
-	seed, err := pipe.CloudInitISO(spec.VMID, userData, metaData)
+	seed, err := pipe.CloudInitISO(spec.VMID, userData, metaData, networkConfig)
 	if err != nil {
 		return err
 	}
@@ -425,6 +483,17 @@ func (p *Provisioner) writeCloudInit(spec ProvisionSpec, disk string) error {
 		return fmt.Errorf("读取 seed.iso 失败: %w", err)
 	}
 	return os.WriteFile(dst, data, 0o644)
+}
+
+// staticGateway 由私网地址推出同网段的 .1 作为网关（virbr0 约定）。
+// 非法地址返回空串（调用方跳过 routes/nameservers，仅配地址）。
+func staticGateway(ipv4 string) string {
+	ip := net.ParseIP(strings.TrimSpace(ipv4))
+	if ip == nil || ip.To4() == nil {
+		return ""
+	}
+	o := ip.To4()
+	return fmt.Sprintf("%d.%d.%d.1", o[0], o[1], o[2])
 }
 
 // fileExists 判断文件存在（cloud-init seed 挂载判定）。

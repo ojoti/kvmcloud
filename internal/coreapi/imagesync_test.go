@@ -95,7 +95,8 @@ func TestImageSyncWorkerClaimAndFinish(t *testing.T) {
 			"aaa00000-0000-4000-8000-000000000001", testTenant.String(),
 			"bbb00000-0000-4000-8000-000000000002", []byte(`{"source_id":"ccc00000-0000-4000-8000-000000000003"}`),
 		}}},
-		// syncImageSource：source 不存在 → 失败（不触发目录拉取）
+		// syncImageSource：先绑定租户 GUC（RLS 需要），再查源 → 不存在 → 失败
+		{contains: "set_config", affected: 1},
 		{query: true, contains: "FROM kvmcloud_core.image_sources", rows: [][]driver.Value{}},
 		// finish: node GUC + publish + tenant GUC + task failed
 		{contains: "set_config", affected: 1},
@@ -151,6 +152,7 @@ func TestParseChecksums(t *testing.T) {
 // TestSyncImageSourceRejectsUnknownSource source 查不到 → 明确失败（不静默）。
 func TestSyncImageSourceRejectsUnknownSource(t *testing.T) {
 	steps := []sqlStep{
+		{contains: "set_config", affected: 1}, // 绑定 app.tenant_id（RLS）
 		{query: true, contains: "FROM kvmcloud_core.image_sources", rows: [][]driver.Value{}},
 	}
 	api, script, _ := testAPI(t, steps)

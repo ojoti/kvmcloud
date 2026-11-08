@@ -551,12 +551,43 @@ func (a *API) PullLocalImage(c *gin.Context) {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		// 复活既有的失败记录（重试路径）。
+		//
+		// 坑（v1.1.1）：local_images 上有唯一约束
+		// (tenant_id, source_id, remote_image_id)，它**不排除 failed 行**。
+		// 因此一旦某镜像拉取失败，同一镜像就再也插不进去 → pull 恒返回
+		// 409 resource_conflict，连"重新拉一次"这种最基本的运维动作都做不了。
+		// 这里先查 latest failed 行，命中就把它复位为 pending（换节点时同步 node_id）。
 		localImageID := uuid.NewString()
-		if _, err = exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.local_images").
-			Columns("id", "tenant_id", "source_id", "remote_image_id", "name", "os_type", "node_id", "pull_state").
-			Values(localImageID, nullableText(tenantID), sourceID, remoteID,
-				name, request.OSType, nodeID, "pending")); err != nil {
-			return err
+		var failedID string
+		failedErr := row(c.Request.Context(), tx, query.Select("id").
+			From("kvmcloud_core.local_images").
+			Where(sq.Eq{"source_id": sourceID, "remote_image_id": remoteID}).
+			Where("tenant_id IS NOT DISTINCT FROM ?", nullableText(tenantID)).
+			Where(sq.Eq{"pull_state": "failed"}).
+			OrderBy("updated_at DESC").Limit(1), &failedID)
+		switch {
+		case failedErr == nil:
+			localImageID = failedID
+			if _, err = exec(c.Request.Context(), tx, query.Update("kvmcloud_core.local_images").
+				Set("pull_state", "pending").
+				Set("error_code", nil).
+				Set("node_id", nodeID).
+				Set("name", name).
+				Set("os_type", request.OSType).
+				Set("updated_at", sq.Expr("now()")).
+				Where(sq.Eq{"id": failedID})); err != nil {
+				return err
+			}
+		case errors.Is(failedErr, sql.ErrNoRows):
+			if _, err = exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.local_images").
+				Columns("id", "tenant_id", "source_id", "remote_image_id", "name", "os_type", "node_id", "pull_state").
+				Values(localImageID, nullableText(tenantID), sourceID, remoteID,
+					name, request.OSType, nodeID, "pending")); err != nil {
+				return err
+			}
+		default:
+			return failedErr
 		}
 		if _, err = exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.tasks").
 			Columns("id", "tenant_id", "node_id", "kind", "safe_result").

@@ -37,9 +37,10 @@ func (ip *ImagePipeline) AttachISO(domain, isoPath string) error {
 }
 
 // InjectCloudInit 生成 NoCloud seed.iso 并挂载（qemu-img/gemisoimage 白名单路径）。
+// networkConfig 非空时一并写入 seed（静态网络必须走该文件，见 CloudInitISO 注释）。
 // 失败回退：删除 seed 目录（内含 user-data/meta-data/seed.iso），不留半成品。
-func (ip *ImagePipeline) InjectCloudInit(domain, userData, metaData string) (string, error) {
-	seed, err := ip.CloudInitISO(domain, userData, metaData)
+func (ip *ImagePipeline) InjectCloudInit(domain, userData, metaData, networkConfig string) (string, error) {
+	seed, err := ip.CloudInitISO(domain, userData, metaData, networkConfig)
 	if err != nil {
 		return "", err
 	}

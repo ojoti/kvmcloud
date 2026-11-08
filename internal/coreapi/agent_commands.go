@@ -609,6 +609,27 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 			return err
 		}
 	}
+	// 物理清除完成（vm.purge 成功）：释放该 VM 占用的私网地址。
+	//
+	// 坑（v1.1.1）：此前 purge 只收敛 NAT 状态，从不删除 vm_nics 行。
+	// 而唯一约束 vm_nics_ipv4 按 (network_id, private_ipv4) 判定、不看 VM 状态，
+	// 于是已删除 VM 的 IP 永久占用 → 同网段后续建机永远 409
+	// resource_conflict(vm_nics_ipv4)。
+	//
+	// 删除顺序受外键约束：bandwidth_policies(tenant_id, nic_id) → vm_nics(tenant_id, id)，
+	// 必须先删策略再删 NIC，否则 23503。
+	if kind == "vm.purge" && ok && vmID != "" {
+		if _, err = exec(ctx, tx, query.Delete("kvmcloud_core.bandwidth_policies").
+			Where("nic_id IN (SELECT id FROM kvmcloud_core.vm_nics WHERE vm_id = ? AND tenant_id = ?)",
+				vmID, taskTenant.String()).
+			Where(sq.Eq{"tenant_id": taskTenant.String()})); err != nil {
+			return err
+		}
+		if _, err = exec(ctx, tx, query.Delete("kvmcloud_core.vm_nics").
+			Where(sq.Eq{"vm_id": vmID, "tenant_id": taskTenant.String()})); err != nil {
+			return err
+		}
+	}
 	// NAT 映射状态收敛：Agent 应用的是节点级全量快照，成功即表示
 	// 该节点下所有 pending→active、deleting→deleted；失败则 pending→error。
 	if kind == "vm.nat" || (kind == "vm.purge" && ok) {

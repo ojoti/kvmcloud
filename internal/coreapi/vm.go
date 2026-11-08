@@ -526,6 +526,12 @@ func allocatePrivateIPv4(ctx context.Context, tx *sql.Tx, tenantID, networkID uu
 	if err != nil || !prefix.Addr().Is4() || prefix.Addr().Zone() != "" {
 		return "", fmt.Errorf("network cidr invalid: %q", cidr.String)
 	}
+	// 已占用地址 = 仍然存在于 vm_nics 的地址（唯一约束 vm_nics_ipv4 就是按
+	// (network_id, private_ipv4) 判的）。这里必须与约束口径完全一致：
+	// 曾经想"跳过已删除 VM 的地址"来复用 IP，但那会与唯一索引冲突
+	// （索引不含 VM 状态）→ 建机 409 resource_conflict(vm_nics_ipv4)。
+	// 因此：已占用的地址一律不复用；释放 IP 必须在删除 VM 时同步清理 NIC 行，
+	// 而不是靠分配器"看不见"已删 VM。
 	usedSQL, usedArgs, err := query.Select("private_ipv4::text").
 		From("kvmcloud_core.vm_nics").
 		Where(sq.Eq{"network_id": networkID.String()}).

@@ -18,6 +18,8 @@ import (
 type imagePipelineTestRunner struct {
 	calls []string
 	image []byte
+	// format 下载文件的真实格式（模拟 qemu-img info 的返回）；空 = raw。
+	format string
 }
 
 func (r *imagePipelineTestRunner) Run(name string, args ...string) (string, error) {
@@ -28,6 +30,14 @@ func (r *imagePipelineTestRunner) Run(name string, args ...string) (string, erro
 				return "", os.WriteFile(args[i+1], r.image, 0o600)
 			}
 		}
+	}
+	// Prepare 会用 qemu-img info 探测真实格式（决定是否转换）
+	if name == "qemu-img" && len(args) > 0 && args[0] == "info" {
+		f := r.format
+		if f == "" {
+			f = "raw"
+		}
+		return `{"format":"` + f + `","virtual-size":1073741824}`, nil
 	}
 	if name == "timeout" && len(args) >= 4 && args[2] == "qemu-img" && args[3] == "convert" {
 		return "", os.WriteFile(args[len(args)-1], []byte("converted"), 0o600)
@@ -109,7 +119,7 @@ func TestImagePipelineWhitelistedCommandSequence(t *testing.T) {
 	for _, want := range []string{
 		"curl --fail --silent --show-error --proto =https --proto-redir =https --resolve mirrors.example.com:443:1.1.1.1",
 		"--max-filesize 1073741824",
-		"qemu-img convert -f qcow2 -O qcow2",
+		"qemu-img convert -f raw -O qcow2",
 		"qemu-img check",
 	} {
 		if !strings.Contains(joined, want) {
