@@ -13,10 +13,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/kvm-cloud/platform/internal/agentlib"
 )
 
@@ -155,10 +158,19 @@ type createPayload struct {
 	RootVolumeID string `json:"root_volume_id"`
 	MAC          string `json:"mac"`
 	// v0.9.0 新增（控制面声明的权威值）
-	PrivateIPv4 string `json:"private_ipv4"`
-	LocalImage  string `json:"local_image_storage_ref"` // 本地 qcow2 绝对路径（镜像市场产物）
-	Bridge      string `json:"bridge"`
-	Spec        struct {
+	PrivateIPv4  string `json:"private_ipv4"`
+	LocalImage   string `json:"local_image_storage_ref"` // 本地 qcow2 绝对路径（镜像市场产物）
+	LocalImageID string `json:"local_image_id"`
+	ImagePull    struct {
+		Name         string   `json:"name"`
+		URL          string   `json:"url"`
+		SHA256       string   `json:"sha256"`
+		Format       string   `json:"format"`
+		SizeLimit    int64    `json:"size_limit"`
+		AllowDomains []string `json:"allow_domains"`
+	} `json:"image_pull"`
+	Bridge string `json:"bridge"`
+	Spec   struct {
 		Name          string   `json:"name"`
 		VCPUs         int32    `json:"vcpus"`
 		MemoryMiB     int64    `json:"memory_mib"`
@@ -263,7 +275,22 @@ type imagePullPayload struct {
 func (cc *commandClient) handleCommand(ctx context.Context, log *slog.Logger,
 	prov *agentlib.Provisioner, cmd agentCommand) {
 	ok, errMsg, vmState := cc.execute(ctx, log, prov, cmd)
-	cc.report(ctx, log, cmd, ok, errMsg, vmState)
+	var imageResult map[string]any
+	if cmd.Kind == "image.pull" && ok {
+		imageResult, errMsg = localImagePullResult(prov.DataDir, cmd.Payload, vmState)
+		if errMsg != "" {
+			ok, vmState = false, ""
+		}
+	} else if cmd.Kind == "vm.create" && ok {
+		var p createPayload
+		if json.Unmarshal(cmd.Payload, &p) == nil && p.LocalImageID != "" {
+			imageResult, errMsg = localImagePullResult(prov.DataDir, cmd.Payload, "")
+			if errMsg != "" {
+				ok = false
+			}
+		}
+	}
+	cc.report(ctx, log, cmd, ok, errMsg, vmState, imageResult)
 }
 
 // execute 按 kind 分发；返回 (ok, error, vmState)。
@@ -277,6 +304,26 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		}
 		if p.VMID == "" {
 			return false, "create_vm_missing", ""
+		}
+		if p.LocalImageID != "" {
+			path, err := (&agentlib.ImagePipeline{
+				R: agentlib.ExecRunner{}, DataDir: filepath.Join(prov.DataDir, "images"),
+			}).Prepare(agentlib.ImagePullSpec{
+				LocalImageID: p.LocalImageID, Name: p.ImagePull.Name,
+				Format: p.ImagePull.Format, DownloadURL: p.ImagePull.URL,
+				SHA256: p.ImagePull.SHA256, SizeLimit: p.ImagePull.SizeLimit,
+				AllowDomains: p.ImagePull.AllowDomains,
+			})
+			if err != nil {
+				return false, err.Error(), ""
+			}
+			p.LocalImage = path
+		} else if p.LocalImage != "" {
+			path, err := resolveLocalImagePath(prov.DataDir, p.LocalImage)
+			if err != nil {
+				return false, "local_image_path_invalid", ""
+			}
+			p.LocalImage = path
 		}
 		agentMu.Lock()
 		defer agentMu.Unlock()
@@ -626,17 +673,68 @@ func applyNATSnapshot(dataDir string, p natPayload) error {
 	return applier.ApplyNAT(p.WANIFace, mappings)
 }
 
+func localImagePullResult(dataDir string, payload json.RawMessage, path string) (map[string]any, string) {
+	var p imagePullPayload
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return nil, "image_pull_payload_invalid"
+	}
+	id, err := uuid.Parse(p.LocalImageID)
+	if err != nil {
+		return nil, "image_pull_result_invalid"
+	}
+	expected, err := filepath.Abs(filepath.Join(dataDir, "images", id.String()+".qcow2"))
+	if err != nil {
+		return nil, "image_pull_result_invalid"
+	}
+	if path == "" {
+		path = expected
+	}
+	actual, err := filepath.Abs(filepath.Clean(path))
+	if err != nil || actual != expected {
+		return nil, "image_pull_result_invalid"
+	}
+	info, err := os.Lstat(actual)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+		return nil, "image_pull_result_invalid"
+	}
+	observed, err := agentlib.HashFile(actual, 0)
+	if err != nil {
+		return nil, "image_pull_result_invalid"
+	}
+	return map[string]any{
+		"image_storage_ref": "images/" + id.String() + ".qcow2",
+		"image_size_bytes":  info.Size(),
+		"image_sha256":      observed,
+	}, ""
+}
+
+func resolveLocalImagePath(dataDir, storageRef string) (string, error) {
+	parts := strings.Split(filepath.ToSlash(storageRef), "/")
+	if len(parts) != 2 || parts[0] != "images" || !strings.HasSuffix(parts[1], ".qcow2") {
+		return "", fmt.Errorf("invalid local image reference")
+	}
+	id, err := uuid.Parse(strings.TrimSuffix(parts[1], ".qcow2"))
+	if err != nil {
+		return "", fmt.Errorf("invalid local image reference")
+	}
+	return filepath.Abs(filepath.Join(dataDir, "images", id.String()+".qcow2"))
+}
+
 // report 回报执行结果；网络失败仅记日志（事件租约过期后控制面重投，执行器幂等）。
 func (cc *commandClient) report(ctx context.Context, log *slog.Logger,
-	cmd agentCommand, ok bool, errMsg, vmState string) {
-	payload, _ := json.Marshal(map[string]any{
+	cmd agentCommand, ok bool, errMsg, vmState string, imageResult map[string]any) {
+	body := map[string]any{
 		"event_id": cmd.EventID,
 		"task_id":  cmd.TaskID,
 		"ok":       ok,
 		"unknown":  errMsg == "migration_outcome_unknown",
 		"error":    errMsg,
 		"vm_state": vmState,
-	})
+	}
+	for key, value := range imageResult {
+		body[key] = value
+	}
+	payload, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		cc.baseURL+"/api/v1/agent/commands/report?hostname="+url.QueryEscape(cc.hostname),
 		bytes.NewReader(payload))

@@ -30,13 +30,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // ImagePullSpec 一次镜像准备任务参数（控制面 outbox → Agent 拉取接口下发）。
 type ImagePullSpec struct {
-	LocalImageID  string   // local_images.id（uuid）
-	RemoteImageID string   // remote_images.id（uuid）
-	Name          string   // 规范名 ubuntu-24.04-lts
+	LocalImageID  string // local_images.id（uuid）
+	RemoteImageID string // remote_images.id（uuid）
+	Name          string // 规范名 ubuntu-24.04-lts
 	Version       string
 	OSType        string // linux | windows
 	Format        string // qcow2|raw|iso|vhd（远端原始格式）
@@ -79,7 +81,15 @@ func (ip *ImagePipeline) Prepare(spec ImagePullSpec) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	final := filepath.Join(ip.DataDir, spec.Name+".qcow2")
+	base := spec.Name
+	if spec.LocalImageID != "" {
+		id, err := uuid.Parse(spec.LocalImageID)
+		if err != nil {
+			return "", fmt.Errorf("本地镜像 ID 非法")
+		}
+		base = id.String()
+	}
+	final := filepath.Join(ip.DataDir, base+".qcow2")
 	if _, err := os.Stat(final); err == nil {
 		return final, nil // 幂等重试
 	}

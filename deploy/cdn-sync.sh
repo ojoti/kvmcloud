@@ -84,7 +84,7 @@ fi
 # 一小时内所有经本站安装的机器都会执行带后门的脚本，且本站现算的
 # checksums 会"证明"它是正版（C-06 自证循环）。
 # 现在改为：只从**固定 tag** 取安装器，与发行包同源同版本。
-INSTALLER_TAG="${KC_INSTALLER_TAG:-v0.9.6}"
+INSTALLER_TAG="${KC_INSTALLER_TAG:-v0.9.7}"
 if [[ ! "$INSTALLER_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     log "WARN: KC_INSTALLER_TAG 非法（$INSTALLER_TAG），保留现有安装器"
 else

@@ -29,7 +29,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql 006_identity.sql 007_api_keys.sql 008_node_network.sql 009_network_align.sql 010_platform_read.sql 011_node_credentials.sql 012_topup_integrity.sql 013_recycle_purge.sql
+//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql 006_identity.sql 007_api_keys.sql 008_node_network.sql 009_network_align.sql 010_platform_read.sql 011_node_credentials.sql 012_topup_integrity.sql 013_recycle_purge.sql 014_node_local_images.sql
 var ddl embed.FS
 
 // 固定种子 UUID（部署内唯一；勿在运行期变更）。
@@ -167,6 +167,13 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
 			return fmt.Errorf("coredb recycle_purge: %w", err)
 		}
+		sqlText, err = ddl.ReadFile("014_node_local_images.sql")
+		if err != nil {
+			return err
+		}
+		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
+			return fmt.Errorf("coredb node_local_images: %w", err)
+		}
 		// 登录成员关系查询策略：把实际连接角色补进去（v0.9.4）。
 		if err := ensureMembershipLookupPolicy(ctx, db); err != nil {
 			return err
@@ -191,6 +198,7 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		{"node_credentials", "011_node_credentials.sql"},
 		{"topup_integrity", "012_topup_integrity.sql"},
 		{"recycle_purge", "013_recycle_purge.sql"},
+		{"node_local_images", "014_node_local_images.sql"},
 	} {
 		sqlText, err := ddl.ReadFile(step.file)
 		if err != nil {

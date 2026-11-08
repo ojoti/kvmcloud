@@ -137,6 +137,7 @@ type UpdateImageSourceRequest struct {
 
 type PullLocalImageRequest struct {
 	RemoteImageID uuid.UUID `json:"remote_image_id"`
+	NodeID        uuid.UUID `json:"node_id,omitempty"`
 	OSType        string    `json:"os_type"`  // linux | windows（Cloud-Init / virtio 注入路径分叉）
 	Platform      bool      `json:"platform"` // true = 产出平台公共镜像（仅平台管理员）
 }
@@ -477,10 +478,18 @@ func (a *API) PullLocalImage(c *gin.Context) {
 		fail(c, http.StatusUnprocessableEntity, "invalid_pull_request")
 		return
 	}
+	if request.Platform && !a.HasScope(c, "platform:read") {
+		fail(c, http.StatusForbidden, "platform_scope_required")
+		return
+	}
 	taskID := uuid.New()
 	if !a.mutateTenantRow(c, p, func(tx *sql.Tx) (err error) {
 		tenantID := p.TenantID.String()
 		if request.Platform {
+			if _, err = tx.ExecContext(c.Request.Context(),
+				"SELECT set_config('app.platform_read', 'true', true)"); err != nil {
+				return err
+			}
 			tenantID = "" // 平台公共镜像：tenant_id NULL（仅平台管理员 scope 可达）
 		}
 		// 远端镜像必须对调用者可见（平台源或本租户源），否则 404 不泄露存在性。
@@ -497,34 +506,71 @@ func (a *API) PullLocalImage(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		var nodeID string
+		nodeQuery := query.Select("id").From("kvmcloud_core.nodes").
+			Where(sq.Eq{"state": "online", "schedulable": true}).
+			Where("last_seen_at > now() - interval '90 seconds'").
+			Where(sq.NotEq{"id": controlNodeID()})
+		if request.NodeID != uuid.Nil {
+			nodeQuery = nodeQuery.Where(sq.Eq{"id": request.NodeID.String()})
+		} else {
+			nodeQuery = nodeQuery.
+				OrderBy("used_vcpus::numeric / NULLIF(physical_vcpus::numeric * cpu_ratio, 0), id").
+				Limit(1)
+		}
+		err = row(c.Request.Context(), tx, nodeQuery.Suffix("FOR UPDATE SKIP LOCKED"), &nodeID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return handlerError{status: http.StatusConflict, code: "capacity_unavailable"}
+		}
+		if err != nil {
+			return err
+		}
 		// 同名活跃拉取幂等：活跃唯一索引挡并发，这里返回既有记录。
-		var existing string
-		err = row(c.Request.Context(), tx, query.Select("id").
+		var existing, existingNode string
+		err = row(c.Request.Context(), tx, query.Select("id", "COALESCE(node_id::text, '')").
 			From("kvmcloud_core.local_images").
-			Where(sq.Eq{"name": name}).
+			Where(sq.Eq{"name": name, "node_id": nodeID}).
 			Where("tenant_id IS NOT DISTINCT FROM ?", nullableText(tenantID)).
-			Where("pull_state NOT IN ('failed','retired')"), &existing)
+			Where("pull_state NOT IN ('failed','retired')"), &existing, &existingNode)
 		if err == nil {
-			parsed, perr := uuid.Parse(existing)
-			if perr != nil {
-				return perr
+			if existingNode == "" {
+				return handlerError{status: http.StatusConflict, code: "image_node_unavailable"}
 			}
-			taskID = parsed
-			return nil
+			var existingTask string
+			if err = row(c.Request.Context(), tx, query.Select("id").
+				From("kvmcloud_core.tasks").
+				Where(sq.Eq{"kind": []string{"image.pull", "vm.create"}}).
+				Where("safe_result->>'local_image_id' = ?", existing).
+				Where("state IN ('pending','running','succeeded','failed','unknown')").
+				OrderBy("created_at DESC").Limit(1), &existingTask); err != nil {
+				return err
+			}
+			taskID, err = uuid.Parse(existingTask)
+			return err
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		localImageID := uuid.NewString()
 		if _, err = exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.local_images").
-			Columns("id", "tenant_id", "source_id", "remote_image_id", "name", "os_type", "pull_state").
-			Values(uuid.NewString(), nullableText(tenantID), sourceID, remoteID,
-				name, request.OSType, "pending")); err != nil {
+			Columns("id", "tenant_id", "source_id", "remote_image_id", "name", "os_type", "node_id", "pull_state").
+			Values(localImageID, nullableText(tenantID), sourceID, remoteID,
+				name, request.OSType, nodeID, "pending")); err != nil {
 			return err
 		}
-		_, err = exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.tasks").
+		if _, err = exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.tasks").
 			Columns("id", "tenant_id", "node_id", "kind", "safe_result").
-			Values(taskID.String(), platformTenant(p), controlNodeID(), "image.pull",
-				fmt.Sprintf(`{"local_image_name":%q,"remote_image_id":%q}`, name, remoteID)))
+			Values(taskID.String(), platformTenant(p), nodeID, "image.pull",
+				fmt.Sprintf(`{"local_image_id":%q,"local_image_name":%q,"remote_image_id":%q}`,
+					localImageID, name, remoteID))); err != nil {
+			return err
+		}
+		eventID := uuid.New()
+		_, err = exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.outbox_events").
+			Columns("id", "tenant_id", "task_id", "node_id", "subject", "payload").
+			Values(eventID.String(), platformTenant(p), taskID.String(), nodeID,
+				"kvmcloud.commands."+nodeID,
+				fmt.Sprintf(`{"local_image_id":%q}`, localImageID)))
 		return err
 	}) {
 		return
@@ -565,12 +611,16 @@ func (a *API) ListLocalImages(c *gin.Context) {
 			return
 		}
 		var id, name, osType, pullState string
+		var nodeID sql.NullString
 		var size sql.NullInt64
-		if err := rows.Scan(&id, &name, &osType, &pullState, &size); err != nil {
+		if err := rows.Scan(&id, &name, &osType, &pullState, &size, &nodeID); err != nil {
 			databaseError(c, err)
 			return
 		}
 		item := gin.H{"id": id, "name": name, "os_type": osType, "pull_state": pullState}
+		if nodeID.Valid {
+			item["node_id"] = nodeID.String
+		}
 		if size.Valid {
 			item["size_bytes"] = size.Int64
 		}
@@ -625,7 +675,7 @@ func listRemoteImagesSQL(tenant uuid.UUID, sourceID, name, arch, format string) 
 }
 
 func listLocalImagesSQL(tenant uuid.UUID, state string) (string, []any, error) {
-	b := query.Select("id", "name", "os_type", "pull_state", "size_bytes").
+	b := query.Select("id", "name", "os_type", "pull_state", "size_bytes", "node_id::text").
 		From("kvmcloud_core.local_images").
 		Where("tenant_id IS NULL OR tenant_id = ?", tenant.String())
 	if state != "" {

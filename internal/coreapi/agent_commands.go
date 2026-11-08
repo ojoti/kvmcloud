@@ -114,6 +114,12 @@ type AgentCommand struct {
 	Payload  json.RawMessage `json:"payload"`
 }
 
+type imagePullResult struct {
+	StorageRef     string
+	SizeBytes      int64
+	ObservedSHA256 string
+}
+
 // imageRef 重装镜像的下载信息（服务端解析，Agent 不接收租户输入 URL）。
 type imageRef struct {
 	URL          string   `json:"url,omitempty"`      // 本地名路径（local_images → remote_images）
@@ -217,7 +223,7 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 		var kind, vmID string
 		var rootDiskGib sql.NullInt64
 		// kind/vm_id 在 tasks 行上；worker 角色对 tasks 有 SELECT（004）。
-		err = row(ctx, tx, query.Select("kind", "vm_id").
+		err = row(ctx, tx, query.Select("kind", "COALESCE(vm_id::text, '')").
 			From("kvmcloud_core.tasks").
 			Where(sq.Eq{"id": ev.taskID.String(), "tenant_id": ev.tenantID.String()}).
 			Where("state IN ('pending','running')"), &kind, &vmID)
@@ -264,7 +270,7 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 		}
 		if kind == "vm.reinstall" {
 			payload, err = a.enrichReinstallPayload(ctx, tx, ev.payload, rootDiskGib,
-				ev.tenantID.String())
+				ev.tenantID.String(), nodeID)
 			if err != nil {
 				return nil, err
 			}
@@ -297,7 +303,7 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 		// 卷路径 / 镜像下载信息）。缺字段时 Agent 会确定性失败并回报，
 		// 这里只在能解析出来时补，解析失败保持原 payload。
 		if enrichment, eerr := a.enrichCommandPayload(ctx, tx, kind, ev.tenantID.String(),
-			vmUUID, payload); eerr != nil {
+			nodeID, vmUUID, payload); eerr != nil {
 			return nil, eerr
 		} else if enrichment != nil {
 			payload = enrichment
@@ -330,7 +336,7 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 // worker/BYPASSRLS 连接时，租户 A 的重装可能命中租户 B 的同名镜像（跨租户
 // 读到对方镜像内容）。local_images 是平台级表（无租户 RLS），必须应用层过滤。
 func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []byte,
-	rootDiskGib sql.NullInt64, tenantID string) ([]byte, error) {
+	rootDiskGib sql.NullInt64, tenantID string, nodeID uuid.UUID) ([]byte, error) {
 	var body struct {
 		ImageID         string `json:"image_id"`
 		ImageSourceName string `json:"image_source_name"`
@@ -351,6 +357,7 @@ func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []
 			Join("kvmcloud_core.remote_images r ON r.id = li.remote_image_id").
 			Join("kvmcloud_core.image_sources s ON s.id = li.source_id").
 			Where(sq.Eq{"li.name": body.ImageSourceName}).
+			Where(sq.Eq{"li.node_id": nodeID.String()}).
 			// 租户边界：平台级镜像（tenant_id IS NULL）或本租户的镜像。
 			Where("(li.tenant_id IS NULL OR li.tenant_id::text = ?)", tenantID).
 			Where(sq.Eq{"li.pull_state": "available"}).
@@ -490,9 +497,13 @@ func (a *API) enrichNATPayload(ctx context.Context, tx *sql.Tx, nodeID uuid.UUID
 // AgentCommandReport Agent 执行结果回报：事件置 published + 任务推进终态。
 // 幂等：事件已发布（ack 丢失重试）或任务已终态时仍返回成功。
 func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uuid.UUID,
-	ok, unknown bool, errText, vmState string) error {
+	ok, unknown bool, errText, vmState string, imageResults ...imagePullResult) error {
 	if unknown && ok {
 		return &AgentCommandError{Status: http.StatusBadRequest, Code: "invalid_command_outcome"}
+	}
+	var imageResult imagePullResult
+	if len(imageResults) > 0 {
+		imageResult = imageResults[0]
 	}
 	tx, err := a.commandDB().BeginTx(ctx, &sql.TxOptions{})
 	if err != nil {
@@ -517,7 +528,7 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 
 	var kind, vmID string
 	var taskTenant uuid.UUID
-	err = row(ctx, tx, query.Select("kind", "vm_id", "tenant_id").From("kvmcloud_core.tasks").
+	err = row(ctx, tx, query.Select("kind", "COALESCE(vm_id::text, '')", "tenant_id").From("kvmcloud_core.tasks").
 		Where(sq.Eq{"id": taskID.String()}).
 		Where("state IN ('pending','running','unknown')"), &kind, &vmID, &taskTenant)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -531,7 +542,7 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 		return err
 	}
 	var commandPayload []byte
-	if kind == "vm.resize" || kind == "vm.migrate" {
+	if kind == "vm.resize" || kind == "vm.migrate" || kind == "image.pull" || kind == "vm.create" {
 		if err = row(ctx, tx, query.Select("payload").From("kvmcloud_core.outbox_events").
 			Where(sq.Eq{"id": eventID.String(), "task_id": taskID.String(), "node_id": nodeID.String()}),
 			&commandPayload); err != nil {
@@ -581,6 +592,20 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 			return err
 		}
 	}
+	if kind == "image.pull" {
+		if err = a.convergeImagePull(ctx, tx, nodeID, commandPayload, imageResult, ok, errText); err != nil {
+			return err
+		}
+	} else if kind == "vm.create" && createPayloadHasLocalImage(commandPayload) {
+		ready := imageResult.StorageRef != "" && imageResult.SizeBytes > 0 &&
+			validSHA256(imageResult.ObservedSHA256)
+		if ok && !ready {
+			return &AgentCommandError{Status: http.StatusBadRequest, Code: "invalid_image_pull_result"}
+		}
+		if err = a.convergeImagePull(ctx, tx, nodeID, commandPayload, imageResult, ready, errText); err != nil {
+			return err
+		}
+	}
 	// —— v0.9.1：其余任务类型的成功/失败收敛 ——
 	// 没有这里，Agent 执行成功后业务数据仍停在中间态（resizing 永不结束、
 	// 快照永远 creating、镜像永远 pending、回收站永不置 deleted）。
@@ -590,6 +615,56 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 		}
 	}
 	return tx.Commit()
+}
+
+func createPayloadHasLocalImage(payload []byte) bool {
+	var command struct {
+		LocalImageID string `json:"local_image_id"`
+	}
+	return json.Unmarshal(payload, &command) == nil && command.LocalImageID != ""
+}
+
+func (a *API) convergeImagePull(ctx context.Context, tx *sql.Tx, nodeID uuid.UUID,
+	payload []byte, result imagePullResult, ok bool, errText string) error {
+	var command struct {
+		LocalImageID string `json:"local_image_id"`
+	}
+	if err := json.Unmarshal(payload, &command); err != nil || command.LocalImageID == "" {
+		return errors.New("invalid image pull command payload")
+	}
+	if ok {
+		imageID, err := uuid.Parse(command.LocalImageID)
+		if err != nil ||
+			result.SizeBytes <= 0 ||
+			!validSHA256(result.ObservedSHA256) ||
+			result.StorageRef != "images/"+imageID.String()+".qcow2" {
+			return errors.New("invalid image pull result")
+		}
+		updated, err := changed(exec(ctx, tx, query.Update("kvmcloud_core.local_images").
+			Set("storage_ref", result.StorageRef).
+			Set("size_bytes", result.SizeBytes).
+			Set("observed_sha256", strings.ToLower(result.ObservedSHA256)).
+			Set("observed_version", sq.Expr("desired_version")).
+			Set("pull_state", "available").
+			Set("error_code", nil).
+			Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": command.LocalImageID, "node_id": nodeID.String()}).
+			Where(sq.Eq{"pull_state": "pending"})))
+		if err != nil {
+			return err
+		}
+		if !updated {
+			return errors.New("image pull target changed")
+		}
+		return nil
+	}
+	_, err := exec(ctx, tx, query.Update("kvmcloud_core.local_images").
+		Set("pull_state", "failed").
+		Set("error_code", sanitizeErrorCode(false, errText)).
+		Set("updated_at", sq.Expr("now()")).
+		Where(sq.Eq{"id": command.LocalImageID, "node_id": nodeID.String()}).
+		Where(sq.Eq{"pull_state": "pending"}))
+	return err
 }
 
 func priorVMState(payload []byte, key string) string {
@@ -1130,7 +1205,7 @@ GROUP BY bp.shared_pool_id`, vmID, tenantID.String())
 //
 // 返回 nil 表示无需富化或解析不到（Agent 侧会确定性失败）。
 func (a *API) enrichCommandPayload(ctx context.Context, tx *sql.Tx, kind, tenantID string,
-	vmID uuid.UUID, payload []byte) ([]byte, error) {
+	nodeID, vmID uuid.UUID, payload []byte) ([]byte, error) {
 	switch kind {
 	case "vm.bandwidth", "vm.security":
 		// 需要主 NIC 的 MAC（Agent 用它定位 tap 设备）。
@@ -1207,7 +1282,7 @@ func (a *API) enrichCommandPayload(ctx context.Context, tx *sql.Tx, kind, tenant
 		}
 		return out, err
 
-	case "image.pull":
+	case "image.pull", "vm.create":
 		// 本地镜像拉取：从 remote_images + image_sources 解析下载地址与白名单。
 		var body struct {
 			LocalImageID string `json:"local_image_id"`
@@ -1225,13 +1300,24 @@ func (a *API) enrichCommandPayload(ctx context.Context, tx *sql.Tx, kind, tenant
 			From("kvmcloud_core.local_images li").
 			Join("kvmcloud_core.remote_images r ON r.id = li.remote_image_id").
 			Join("kvmcloud_core.image_sources s ON s.id = li.source_id").
-			Where(sq.Eq{"li.id": body.LocalImageID}),
+			Where(sq.Eq{"li.id": body.LocalImageID, "li.node_id": nodeID.String()}),
 			&url, &sha, &format, &sizeLimit, &domains, &name)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
+		}
+		var allow []string
+		if len(domains) > 0 {
+			_ = json.Unmarshal(domains, &allow)
+		}
+		if kind == "vm.create" {
+			image := map[string]any{
+				"url": url.String, "sha256": sha.String, "format": format.String,
+				"size_limit": sizeLimit.Int64, "name": name.String, "allow_domains": allow,
+			}
+			return mergePayloadField(payload, "image_pull", image)
 		}
 		out := payload
 		if out, err = mergePayloadField(out, "url", url.String); err != nil {
@@ -1248,10 +1334,6 @@ func (a *API) enrichCommandPayload(ctx context.Context, tx *sql.Tx, kind, tenant
 		}
 		if out, err = mergePayloadField(out, "name", name.String); err != nil {
 			return nil, err
-		}
-		var allow []string
-		if len(domains) > 0 {
-			_ = json.Unmarshal(domains, &allow)
 		}
 		return mergePayloadField(out, "allow_domains", allow)
 	}
@@ -1290,6 +1372,11 @@ func (a *API) convergeNATStates(ctx context.Context, tx *sql.Tx, nodeID uuid.UUI
 
 // agentErrorRe 仅保留机器可读字符的错误码白名单。
 var agentErrorRe = regexp.MustCompile(`[^a-z0-9_]+`)
+var sha256ResultRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func validSHA256(value string) bool {
+	return sha256ResultRe.MatchString(strings.ToLower(value))
+}
 
 // sanitizeErrorCode Agent 自由文本错误 → 64 字符内机器可读 error_code。
 func sanitizeErrorCode(ok bool, errText string) any {
@@ -1389,12 +1476,15 @@ func (a *API) agentCommandsReport(c *gin.Context) {
 		return
 	}
 	var request struct {
-		EventID string `json:"event_id"`
-		TaskID  string `json:"task_id"`
-		OK      bool   `json:"ok"`
-		Unknown bool   `json:"unknown"`
-		Error   string `json:"error"`
-		VMState string `json:"vm_state"`
+		EventID         string `json:"event_id"`
+		TaskID          string `json:"task_id"`
+		OK              bool   `json:"ok"`
+		Unknown         bool   `json:"unknown"`
+		Error           string `json:"error"`
+		VMState         string `json:"vm_state"`
+		ImageStorageRef string `json:"image_storage_ref"`
+		ImageSizeBytes  int64  `json:"image_size_bytes"`
+		ImageSHA256     string `json:"image_sha256"`
 	}
 	if !strictJSON(c, &request) {
 		return
@@ -1422,7 +1512,12 @@ func (a *API) agentCommandsReport(c *gin.Context) {
 	}
 	// AgentCommandReport 内部以 WHERE node_id=coreID 校验事件归属（防伪造回报）。
 	if err = a.AgentCommandReport(ctx, coreNodeID, eventID, taskID,
-		request.OK, request.Unknown, request.Error, request.VMState); err != nil {
+		request.OK, request.Unknown, request.Error, request.VMState,
+		imagePullResult{
+			StorageRef:     request.ImageStorageRef,
+			SizeBytes:      request.ImageSizeBytes,
+			ObservedSHA256: request.ImageSHA256,
+		}); err != nil {
 		var ace *AgentCommandError
 		if errors.As(err, &ace) {
 			fail(c, ace.Status, ace.Code)

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 type imagePipelineTestRunner struct {
@@ -39,7 +41,7 @@ func testImageSpec() ImagePullSpec {
 	return ImagePullSpec{
 		Name: "ubuntu-24.04-lts", Version: "1", Format: "qcow2",
 		DownloadURL: "https://mirrors.example.com/ubuntu.qcow2",
-		SizeLimit: 1073741824, AllowDomains: []string{"mirrors.example.com"},
+		SizeLimit:   1073741824, AllowDomains: []string{"mirrors.example.com"},
 	}
 }
 
@@ -114,5 +116,28 @@ func TestImagePipelineWhitelistedCommandSequence(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, spec.Name+".qcow2")); err != nil {
 		t.Fatalf("converted image missing: %v", err)
+	}
+}
+
+func TestImagePipelineUsesLocalImageIDForArtifactName(t *testing.T) {
+	image := []byte("image")
+	digest := sha256.Sum256(image)
+	spec := testImageSpec()
+	spec.LocalImageID = uuid.MustParse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").String()
+	spec.SHA256 = hex.EncodeToString(digest[:])
+	runner := &imagePipelineTestRunner{image: image}
+	dir := t.TempDir()
+	ip := &ImagePipeline{R: runner, DataDir: dir, LookupIPAddr: publicDNS}
+
+	path, err := ip.Prepare(spec)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	want := filepath.Join(dir, spec.LocalImageID+".qcow2")
+	if path != want {
+		t.Fatalf("artifact path = %q, want %q", path, want)
+	}
+	if _, err := os.Stat(want); err != nil {
+		t.Fatalf("local image artifact missing: %v", err)
 	}
 }

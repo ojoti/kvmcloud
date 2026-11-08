@@ -11,7 +11,9 @@ import (
 // TestAllDDLFilesReadableEveryFileMustExist 每个迁移文件都必须能被单独读取。
 //
 // 回归背景（v0.9.4）：存量库升级路径曾写
-//   ddl.ReadFile("009_network_align.sql 010_platform_read.sql")
+//
+//	ddl.ReadFile("009_network_align.sql 010_platform_read.sql")
+//
 // ——把两个文件名拼成一个参数，embed.FS 找不到该文件，导致每次启动都报
 // "file does not exist" 并中断升级分支（010 平台只读策略永远不执行）。
 // 这里逐文件校验，任何拼接/笔误都会立刻失败。
@@ -22,6 +24,7 @@ func TestAllDDLFilesReadableEveryFileMustExist(t *testing.T) {
 		"007_api_keys.sql", "008_node_network.sql", "009_network_align.sql",
 		"010_platform_read.sql", "011_node_credentials.sql",
 		"012_topup_integrity.sql", "013_recycle_purge.sql",
+		"014_node_local_images.sql",
 	}
 	for _, f := range files {
 		b, err := ddl.ReadFile(f)

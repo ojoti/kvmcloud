@@ -220,21 +220,33 @@ func (a *API) CreateVM(c *gin.Context) {
 	var imageID string
 	var imageSourceName any
 	var localImageID string
+	var imageNodeID string
+	var pendingImageSourceID, pendingRemoteImageID, pendingImageOSType string
 	// localImageStorageRef 命中 local_images 时的本地 qcow2 路径（Agent 直接用）。
 	var localImageStorageRef string
 	if request.ImageSourceName != "" {
 		imageSourceName = request.ImageSourceName
 		// 规范名路径：优先命中本地镜像库可用项（available + 已知大小 + 对租户可见）。
-		var storageRef sql.NullString
-		err = row(ctx, tx, query.Select("i.id", "i.storage_ref").From("kvmcloud_core.local_images i").
+		var storageRef, nodeID sql.NullString
+		err = row(ctx, tx, query.Select("i.storage_ref", "i.node_id::text").From("kvmcloud_core.local_images i").
+			Join("kvmcloud_core.nodes n ON n.id = i.node_id").
 			Where(sq.Eq{"i.name": request.ImageSourceName, "i.pull_state": "available"}).
 			Where(sq.Or{sq.Eq{"i.tenant_id": nil}, sq.Eq{"i.tenant_id": p.TenantID.String()}}).
 			Where("i.size_bytes IS NOT NULL").
-			Suffix("FOR SHARE"), &imageID, &storageRef)
+			Where(sq.Eq{"n.cluster_id": clusterID}).
+			Where(sq.Eq{"n.state": "online", "n.schedulable": true}).
+			Where("n.last_seen_at > now() - interval '90 seconds'").
+			Where(nodeGuards(request)).
+			OrderBy("n.used_vcpus::numeric / NULLIF(n.physical_vcpus::numeric * n.cpu_ratio, 0), i.id").
+			Limit(1).Suffix("FOR SHARE OF i"), &storageRef, &nodeID)
 		switch {
 		case err == nil:
+			if !storageRef.Valid || storageRef.String == "" || !nodeID.Valid {
+				fail(c, http.StatusConflict, "image_node_unavailable")
+				return
+			}
 			// 本地已有可用镜像，直接建机；带上本地路径给 Agent。
-			localImageStorageRef = storageRef.String
+			localImageStorageRef, imageNodeID = storageRef.String, nodeID.String
 		case errors.Is(err, sql.ErrNoRows):
 			// 本地无镜像：解析可见远端镜像（active 源 + 优先级序），登记 pending
 			// 拉取任务并随 vm.create 链执行——Agent 先跑 ImagePipeline 再建机。
@@ -259,13 +271,7 @@ func (a *API) CreateVM(c *gin.Context) {
 				osType = "linux"
 			}
 			localImageID = uuid.NewString()
-			if _, err = exec(ctx, tx, query.Insert("kvmcloud_core.local_images").
-				Columns("id", "tenant_id", "source_id", "remote_image_id", "name", "os_type", "pull_state").
-				Values(localImageID, p.TenantID.String(), sourceID, remoteID,
-					request.ImageSourceName, osType, "pending")); err != nil {
-				databaseError(c, err)
-				return
-			}
+			pendingImageSourceID, pendingRemoteImageID, pendingImageOSType = sourceID, remoteID, osType
 		default:
 			databaseError(c, err)
 			return
@@ -275,17 +281,23 @@ func (a *API) CreateVM(c *gin.Context) {
 		//  1) 镜像市场的本地镜像产物 local_images（前端"本地镜像"列表即此表）；
 		//  2) 经典 images 表（state=ready）。
 		// 优先 local_images（pull_state=available 且有 storage_ref），否则回退 images。
-		var storageRef sql.NullString
-		err = row(ctx, tx, query.Select("storage_ref").
+		var storageRef, nodeID sql.NullString
+		err = row(ctx, tx, query.Select("storage_ref", "node_id::text").
 			From("kvmcloud_core.local_images").
 			Where(sq.Eq{"id": request.ImageID.String(), "pull_state": "available"}).
 			Where(sq.Or{sq.Eq{"tenant_id": nil}, sq.Eq{"tenant_id": p.TenantID.String()}}),
-			&storageRef)
-		if err == nil && storageRef.Valid && storageRef.String != "" {
+			&storageRef, &nodeID)
+		if err == nil && storageRef.Valid && storageRef.String != "" && nodeID.Valid {
 			// 本地镜像可直接给 Agent 用（不需要下载/转换）。
-			imageID = request.ImageID.String()
 			localImageStorageRef = storageRef.String
-			imageSourceName = ""
+			imageNodeID = nodeID.String
+			var localImageName string
+			if err = row(ctx, tx, query.Select("name").From("kvmcloud_core.local_images").
+				Where(sq.Eq{"id": request.ImageID.String()}), &localImageName); err != nil {
+				databaseError(c, err)
+				return
+			}
+			imageSourceName = localImageName
 		} else if errors.Is(err, sql.ErrNoRows) || (err == nil && !storageRef.Valid) {
 			// 回退经典 images 表
 			err = row(ctx, tx, query.Select("id").From("kvmcloud_core.images").
@@ -300,6 +312,9 @@ func (a *API) CreateVM(c *gin.Context) {
 				databaseError(c, err)
 				return
 			}
+		} else if err == nil {
+			fail(c, http.StatusConflict, "image_node_unavailable")
+			return
 		} else if err != nil {
 			databaseError(c, err)
 			return
@@ -337,7 +352,11 @@ func (a *API) CreateVM(c *gin.Context) {
 
 	// 节点选择：集群内四维水位最低者，SKIP LOCKED 避免并发争抢。
 	var nodeID string
-	err = row(ctx, tx, candidateNode(clusterID, request), &nodeID)
+	nodeSelection := candidateNode(clusterID, request)
+	if imageNodeID != "" {
+		nodeSelection = nodeSelection.Where(sq.Eq{"id": imageNodeID})
+	}
+	err = row(ctx, tx, nodeSelection, &nodeID)
 	if errors.Is(err, sql.ErrNoRows) {
 		c.Header("Retry-After", "1")
 		fail(c, http.StatusConflict, "capacity_unavailable")
@@ -356,6 +375,15 @@ func (a *API) CreateVM(c *gin.Context) {
 	if !reserved {
 		fail(c, http.StatusConflict, "capacity_unavailable")
 		return
+	}
+	if localImageID != "" {
+		if _, err = exec(ctx, tx, query.Insert("kvmcloud_core.local_images").
+			Columns("id", "tenant_id", "source_id", "remote_image_id", "name", "os_type", "node_id", "pull_state").
+			Values(localImageID, p.TenantID.String(), pendingImageSourceID, pendingRemoteImageID,
+				request.ImageSourceName, pendingImageOSType, nodeID, "pending")); err != nil {
+			databaseError(c, err)
+			return
+		}
 	}
 
 	// 声明式 IPAM：主 NIC 私网地址在开通事务内分配（产品内页无需手工修正）。
