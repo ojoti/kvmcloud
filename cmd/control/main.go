@@ -220,6 +220,11 @@ func main() {
 
 	// --- 新架构租户面（12 模块 + 镜像模块）：前置缺失时降级 legacy-only ---
 	core, coreErr := mountCoreAPI(ctx, log, joinAuth)
+	if core != nil {
+		// 镜像源目录同步 worker（L-06 落地）：消费占位节点上的
+		// image.source.sync 事件（拉目录 → upsert remote_images → 任务收敛）。
+		go core.StartImageSyncWorker(ctx, log)
+	}
 	if coreErr != nil {
 		log.Warn("core api disabled (legacy console keeps working)", "err", coreErr)
 	}
