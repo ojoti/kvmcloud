@@ -344,16 +344,21 @@ func ensurePlatformReadPolicies(ctx context.Context, db *sql.DB) error {
 		"billing_ledger", "traffic_orders", "traffic_packages", "tenant_wallets",
 		"usage_reports", "traffic_debits", "tenants", "tenant_quotas", "vms", "volumes",
 	} {
+		// 表名来自上面的白名单常量（非用户输入）；这里必须内联到 SQL 文本里：
+		// 用 format('kvmcloud_core.%I', $1)::regclass 会让 Postgres 无法推断
+		// $1 的类型，报 42P18 "could not determine data type of parameter"。
+		qualified := "kvmcloud_core." + pgQuoteIdent(rel)
 		var exists bool
 		if err := db.QueryRowContext(ctx,
 			"SELECT EXISTS (SELECT 1 FROM pg_policy WHERE polname = 'platform_read' "+
-				"AND polrelid = format('kvmcloud_core.%I', $1)::regclass)", rel).Scan(&exists); err != nil {
+				"AND polrelid = '"+strings.ReplaceAll(qualified, "'", "''")+"'::regclass)",
+		).Scan(&exists); err != nil {
 			return fmt.Errorf("coredb platform_read probe %s: %w", rel, err)
 		}
 		if !exists {
 			continue // 表或策略尚未建立（极早期库），由 010 负责
 		}
-		stmt := "ALTER POLICY platform_read ON kvmcloud_core." + pgQuoteIdent(rel) +
+		stmt := "ALTER POLICY platform_read ON " + qualified +
 			" TO kvmcloud_core_api, " + role
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("coredb platform_read alter %s: %w", rel, err)
