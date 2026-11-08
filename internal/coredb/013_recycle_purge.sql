@@ -38,6 +38,9 @@ GRANT SELECT, UPDATE (state, node_id, desired_version, updated_at, pre_delete_st
     deleted_at, purge_after) ON kvmcloud_core.vms TO kvmcloud_core_command_worker;
 GRANT INSERT (id, tenant_id, vm_id, node_id, kind)
     ON kvmcloud_core.tasks TO kvmcloud_core_command_worker;
+-- 任务终态收敛（镜像同步 worker / 回收确认）：更新状态与脱敏结果。
+GRANT UPDATE (state, safe_result, updated_at, error_code)
+    ON kvmcloud_core.tasks TO kvmcloud_core_command_worker;
 GRANT INSERT (id, tenant_id, task_id, node_id, subject, payload)
     ON kvmcloud_core.outbox_events TO kvmcloud_core_command_worker;
 GRANT UPDATE (used_vcpus, used_memory_mib, used_disk_gib, used_min_kbps)
