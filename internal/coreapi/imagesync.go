@@ -36,6 +36,7 @@ type logger interface {
 }
 
 const (
+	maxSyncSubdirs      = 12
 	imageSyncInterval   = 5 * time.Second
 	imageSyncFetchLimit = 8 << 20 // 目录页上限 8 MiB
 	imageSyncTimeout    = 20 * time.Second
@@ -147,9 +148,28 @@ func (a *API) syncImageSource(ctx context.Context, tenantID, sourceID string) er
 	if err != nil {
 		return fmt.Errorf("目录拉取失败: %w", err)
 	}
-	links := parseDirectoryLinks(baseURL, body)
-	if len(links) == 0 {
-		return errors.New("目录页未发现镜像文件")
+	files, subdirs := parseDirectoryLinks(baseURL, body)
+	// 两级目录下钻：多数发行版源把镜像放在版本子目录（如 releases.ubuntu.com/noble/）。
+	if len(files) == 0 {
+		for i, d := range subdirs {
+			if i >= maxSyncSubdirs {
+				break
+			}
+			select {
+			case <-srcCtx.Done():
+				return errors.New("目录遍历超时")
+			default:
+			}
+			subBody, serr := a.fetchDirectory(srcCtx, d.URL, allow)
+			if serr != nil {
+				continue
+			}
+			subFiles, _ := parseDirectoryLinks(d.URL, subBody)
+			files = append(files, subFiles...)
+		}
+	}
+	if len(files) == 0 {
+		return errors.New("目录页未发现镜像文件（含一层子目录）")
 	}
 
 	tx, err := beginTenant(srcCtx, a.DB, uuid.MustParse(tenantID))
@@ -157,7 +177,7 @@ func (a *API) syncImageSource(ctx context.Context, tenantID, sourceID string) er
 		return err
 	}
 	defer tx.Rollback()
-	for _, l := range links {
+	for _, l := range files {
 		name := l.Name
 		if !imageFileRe.MatchString(name) || len(name) > 128 {
 			continue
@@ -188,41 +208,48 @@ type dirLink struct {
 	URL  string
 }
 
-// parseDirectoryLinks 从目录 HTML 提取指向镜像文件的链接（绝对 URL）。
-func parseDirectoryLinks(baseURL, body string) []dirLink {
+// parseDirectoryLinks 从目录 HTML 提取镜像文件链接与子目录（绝对 URL）。
+// 多数镜像源（releases.ubuntu.com 等）把 ISO 放在版本子目录里，根页只有目录；
+// 调用方对空结果下钻一层（syncImageSource 控制）。
+func parseDirectoryLinks(baseURL, body string) (files, dirs []dirLink) {
 	base, err := url.Parse(baseURL)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	hrefRe := regexp.MustCompile(`href="([^"?][^"]*)"`)
 	seen := map[string]bool{}
-	out := []dirLink{}
 	for _, m := range hrefRe.FindAllStringSubmatch(body, -1) {
-		raw := strings.TrimSuffix(m[1], "/")
-		name := raw
-		if i := strings.LastIndexByte(raw, '/'); i >= 0 {
-			name = raw[i+1:]
-		}
-		name, derr := url.PathUnescape(name)
-		if derr != nil || !imageExtRe.MatchString(strings.ToLower(name)) {
-			continue
-		}
 		ref, rerr := url.Parse(m[1])
-		if rerr != nil || ref.Host != "" && ref.Host != base.Host {
+		if rerr != nil || (ref.Host != "" && ref.Host != base.Host) {
 			continue
 		}
 		full := base.ResolveReference(ref)
 		if full.Scheme != "https" || full.Host != base.Host ||
-			!strings.HasPrefix(full.Path, base.Path) {
+			!strings.HasPrefix(full.Path, base.Path) || full.Path == base.Path {
 			continue
 		}
 		if seen[full.String()] {
 			continue
 		}
 		seen[full.String()] = true
-		out = append(out, dirLink{Name: name, URL: full.String()})
+		seg := strings.TrimPrefix(full.Path, base.Path)
+		seg = strings.Trim(seg, "/")
+		if strings.Contains(seg, "/") || seg == "" {
+			continue
+		}
+		name, derr := url.PathUnescape(seg)
+		if derr != nil {
+			continue
+		}
+		if strings.HasSuffix(seg, "/") || !strings.Contains(name, ".") {
+			dirs = append(dirs, dirLink{Name: name, URL: full.String() + "/"})
+			continue
+		}
+		if imageExtRe.MatchString(strings.ToLower(name)) {
+			files = append(files, dirLink{Name: name, URL: full.String()})
+		}
 	}
-	return out
+	return files, dirs
 }
 
 // fetchDirectory 拉取目录页：https、allowlist 主机、DNS 解析公网、大小/超时限制。

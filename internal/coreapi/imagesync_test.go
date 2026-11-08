@@ -22,9 +22,9 @@ func TestParseDirectoryLinks(t *testing.T) {
 <a href="https://evil.com/x.iso">abs</a>
 <a href="/other/path/x.qcow2">cross-prefix</a>
 </body></html>`
-	links := parseDirectoryLinks(base, body)
+	files, _ := parseDirectoryLinks(base, body)
 	names := map[string]bool{}
-	for _, l := range links {
+	for _, l := range files {
 		names[l.Name] = true
 		if !strings.HasPrefix(l.URL, base) {
 			t.Errorf("链接越出目录前缀: %s", l.URL)
@@ -38,6 +38,24 @@ func TestParseDirectoryLinks(t *testing.T) {
 	}
 	if names["SHA256SUMS"] || names["22.04"] {
 		t.Fatalf("父目录/非镜像混入: %v", names)
+	}
+}
+
+// TestParseDirectoryLinksTwoLevel 根页只有版本子目录 → dirs 非空、files 空。
+func TestParseDirectoryLinksTwoLevel(t *testing.T) {
+	base := "https://releases.ubuntu.com/"
+	body := `<a href="noble/">noble/</a><a href="jammy/">jammy/</a><a href="index.html">idx</a>`
+	files, dirs := parseDirectoryLinks(base, body)
+	if len(files) != 0 {
+		t.Fatalf("根页不应有镜像: %v", files)
+	}
+	if len(dirs) != 2 {
+		t.Fatalf("子目录数 %d", len(dirs))
+	}
+	for _, d := range dirs {
+		if !strings.HasPrefix(d.URL, base) || !strings.HasSuffix(d.URL, "/") {
+			t.Fatalf("子目录 URL 异常: %s", d.URL)
+		}
 	}
 }
 
