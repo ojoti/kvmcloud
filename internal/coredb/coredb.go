@@ -29,7 +29,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql 006_identity.sql 007_api_keys.sql 008_node_network.sql 009_network_align.sql 010_platform_read.sql 011_node_credentials.sql 012_topup_integrity.sql 013_recycle_purge.sql 014_node_local_images.sql
+//go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql 006_identity.sql 007_api_keys.sql 008_node_network.sql 009_network_align.sql 010_platform_read.sql 011_node_credentials.sql 012_topup_integrity.sql 013_recycle_purge.sql 014_node_local_images.sql 015_node_traffic_packages.sql
 var ddl embed.FS
 
 // 固定种子 UUID（部署内唯一；勿在运行期变更）。
@@ -152,6 +152,14 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
 			return fmt.Errorf("coredb node_credentials: %w", err)
 		}
+		// 流量包节点绑定（015）：node_id + external_ref + 索引。
+		sqlText, err = ddl.ReadFile("015_node_traffic_packages.sql")
+		if err != nil {
+			return err
+		}
+		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
+			return fmt.Errorf("coredb node_traffic_packages: %w", err)
+		}
 		// 充值对账完整性（012）：billing_ledger.external_ref + 唯一索引。
 		sqlText, err = ddl.ReadFile("012_topup_integrity.sql")
 		if err != nil {
@@ -199,6 +207,7 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		{"topup_integrity", "012_topup_integrity.sql"},
 		{"recycle_purge", "013_recycle_purge.sql"},
 		{"node_local_images", "014_node_local_images.sql"},
+		{"node_traffic_packages", "015_node_traffic_packages.sql"},
 	} {
 		sqlText, err := ddl.ReadFile(step.file)
 		if err != nil {

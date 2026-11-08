@@ -607,6 +607,24 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		log.Info("security groups applied", "vm_id", vmID, "rules", len(rules), "task_id", cmd.TaskID)
 		return true, "", ""
 
+	case "traffic.grant":
+		// 节点级流量包下发（v1.0.0）：控制面已记账，节点只做本地入账 + ack，
+		// 便于离线对账与本地展示；计费权威仍在控制面 FIFO 抵扣。
+		var p trafficGrantPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "traffic_grant_payload_invalid", ""
+		}
+		if p.PackageID == "" || p.TotalBytes <= 0 {
+			return false, "traffic_grant_invalid", ""
+		}
+		if err := recordLocalTrafficGrant(prov.DataDir, p); err != nil {
+			log.Warn("traffic grant local ledger failed", "package_id", p.PackageID, "err", err)
+			return false, "traffic_grant_ledger_failed", ""
+		}
+		log.Info("traffic package granted locally",
+			"package_id", p.PackageID, "total_bytes", p.TotalBytes, "expires_at", p.ExpiresAt)
+		return true, "", ""
+
 	case "volume.snapshot":
 		var p snapshotPayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
@@ -760,4 +778,50 @@ func (cc *commandClient) report(ctx context.Context, log *slog.Logger,
 		log.Error("report command result rejected", "task_id", cmd.TaskID,
 			"status", resp.StatusCode, "body", string(b))
 	}
+}
+
+// trafficGrantPayload 节点级流量包下发负载（traffic.grant）。
+type trafficGrantPayload struct {
+	PackageID   string `json:"package_id"`
+	NodeID      string `json:"node_id"`
+	TotalBytes  int64  `json:"total_bytes"`
+	ExpiresAt   string `json:"expires_at"`
+	ExternalRef string `json:"external_ref,omitempty"`
+}
+
+// localTrafficLedger 节点本地流量包台账（DataDir/traffic-packages.json）。
+type localTrafficLedger struct {
+	Packages []trafficGrantPayload `json:"packages"`
+}
+
+// recordLocalTrafficGrant 本地入账：按 package_id 幂等 upsert（重投安全）。
+func recordLocalTrafficGrant(dataDir string, p trafficGrantPayload) error {
+	path := filepath.Join(dataDir, "traffic-packages.json")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return err
+	}
+	var ledger localTrafficLedger
+	if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
+		_ = json.Unmarshal(raw, &ledger)
+	}
+	replaced := false
+	for i := range ledger.Packages {
+		if ledger.Packages[i].PackageID == p.PackageID {
+			ledger.Packages[i] = p // 重投：以最新下发为准（可能被延期/调整）
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		ledger.Packages = append(ledger.Packages, p)
+	}
+	body, err := json.MarshalIndent(ledger, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, body, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

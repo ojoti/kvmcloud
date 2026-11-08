@@ -754,3 +754,11 @@ func joinQuoted(items []string) string {
 	}
 	return out
 }
+
+// uuidText uuid.UUID → 文本（零值返回空串，调用方配 nullableText 转 NULL）。
+func uuidText(id uuid.UUID) string {
+	if id == uuid.Nil {
+		return ""
+	}
+	return id.String()
+}

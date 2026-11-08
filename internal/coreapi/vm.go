@@ -80,6 +80,10 @@ type CreateVMRequest struct {
 	// 注入，为租户提供"开通即可登录"通道；创建请求仍禁止 password/私钥字段。
 	SSHPublicKeys []string      `json:"ssh_public_keys,omitempty"`
 	NetworkID     uuid.UUID     `json:"network_id"`
+	// NodeID 指定在哪个计算节点开这台机（v1.0.0）。
+	// 省略 = 由调度器按水位自动选；指定 = 必须命中该节点（节点须在线可调度
+	// 且四维水位满足，否则 409 capacity_unavailable）。
+	NodeID uuid.UUID `json:"node_id,omitempty"`
 	VCPUs         int64         `json:"vcpus"`
 	MemoryMiB     int64         `json:"memory_mib"`
 	RootDiskGiB   int64         `json:"root_disk_gib"`
@@ -234,6 +238,9 @@ func (a *API) CreateVM(c *gin.Context) {
 			Where(sq.Or{sq.Eq{"i.tenant_id": nil}, sq.Eq{"i.tenant_id": p.TenantID.String()}}).
 			Where("i.size_bytes IS NOT NULL").
 			Where(sq.Eq{"n.cluster_id": clusterID}).
+			// 指定节点的建机请求（v1.0.0）：只认该节点上的镜像；
+			// 没有则落到远端拉取分支（Agent 在同节点边下边建）。
+			Where(sq.Eq{"i.node_id": request.NodeID.String()}).
 			Where(sq.Eq{"n.state": "online", "n.schedulable": true}).
 			Where("n.last_seen_at > now() - interval '90 seconds'").
 			Where(nodeGuards(request)).
@@ -353,7 +360,12 @@ func (a *API) CreateVM(c *gin.Context) {
 	// 节点选择：集群内四维水位最低者，SKIP LOCKED 避免并发争抢。
 	var nodeID string
 	nodeSelection := candidateNode(clusterID, request)
-	if imageNodeID != "" {
+	// 指定节点（v1.0.0）：显式 node_id 优先于自动调度；与「镜像所在节点」
+	// 冲突时以显式指定为准，但镜像就必须由该节点自行拉取（enrich 阶段会校验）。
+	switch {
+	case request.NodeID != uuid.Nil:
+		nodeSelection = nodeSelection.Where(sq.Eq{"id": request.NodeID.String()})
+	case imageNodeID != "":
 		nodeSelection = nodeSelection.Where(sq.Eq{"id": imageNodeID})
 	}
 	err = row(ctx, tx, nodeSelection, &nodeID)

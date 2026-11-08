@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -101,6 +102,12 @@ func (a *API) CreateSecurityGroup(c *gin.Context) {
 type purchaseTrafficRequest struct {
 	ProductID uuid.UUID `json:"product_id"`
 	Quantity  int       `json:"quantity"`
+	// NodeID 包归属节点（v1.0.0）：省略 = 租户级（全局 FIFO，兼容旧行为）；
+	// 指定 = 只抵扣该节点上 VM 的用量，并下发到该节点本地入账。
+	NodeID uuid.UUID `json:"node_id,omitempty"`
+	// ExternalRef 调用方（计费系统）的包 ID：重复推送同一 ref 幂等
+	// （唯一索引 traffic_packages_external_once 兜底）。
+	ExternalRef string `json:"external_ref,omitempty"`
 }
 
 // PurchaseTrafficPackage POST /api/v1/tenants/{id}/traffic-packages
@@ -125,6 +132,11 @@ func (a *API) PurchaseTrafficPackage(c *gin.Context) {
 	}
 	var req purchaseTrafficRequest
 	if !strictJSON(c, &req) {
+		return
+	}
+	if len(req.ExternalRef) > 128 {
+		failWithDetails(c, http.StatusUnprocessableEntity, "invalid_purchase",
+			gin.H{"field": "external_ref", "reason": "max_128_chars"})
 		return
 	}
 	if req.ProductID == uuid.Nil || req.Quantity < 1 || req.Quantity > 1000 {
@@ -205,9 +217,11 @@ func (a *API) PurchaseTrafficPackage(c *gin.Context) {
 			Values(orderID.String(), p.TenantID.String(), req.ProductID.String(),
 				req.Quantity, amountMinor, currency, "paid"),
 		query.Insert("kvmcloud_core.traffic_packages").Columns(
-			"id", "tenant_id", "order_id", "total_bytes", "remaining_bytes", "purchased_at", "expires_at").
+			"id", "tenant_id", "order_id", "total_bytes", "remaining_bytes",
+			"purchased_at", "expires_at", "node_id", "external_ref").
 			Values(packageID.String(), p.TenantID.String(), orderID.String(),
-				bytesPerPack*int64(req.Quantity), bytesPerPack*int64(req.Quantity), now, expires),
+				bytesPerPack*int64(req.Quantity), bytesPerPack*int64(req.Quantity), now, expires,
+				nullableText(uuidText(req.NodeID)), req.ExternalRef),
 		query.Insert("kvmcloud_core.billing_ledger").Columns(
 			"id", "tenant_id", "currency", "order_id", "amount_minor", "kind").
 			Values(ledgerID.String(), p.TenantID.String(), currency, orderID.String(),
@@ -219,14 +233,61 @@ func (a *API) PurchaseTrafficPackage(c *gin.Context) {
 			return
 		}
 	}
+	// 节点级流量包：下发 traffic.grant，由节点本地入账（v1.0.0）。
+	// 租户级包（node_id 为空）保持纯控制面记账，不下发。
+	grantTaskID := uuid.Nil
+	if req.NodeID != uuid.Nil {
+		grantTaskID = uuid.New()
+		grantEventID := uuid.New()
+		grantBody, _, gerr := digestJSON(struct {
+			EventID     uuid.UUID `json:"event_id"`
+			TaskID      uuid.UUID `json:"task_id"`
+			PackageID   uuid.UUID `json:"package_id"`
+			NodeID      uuid.UUID `json:"node_id"`
+			TotalBytes  int64     `json:"total_bytes"`
+			ExpiresAt   string    `json:"expires_at"`
+			ExternalRef string    `json:"external_ref,omitempty"`
+		}{grantEventID, grantTaskID, packageID, req.NodeID,
+			bytesPerPack * int64(req.Quantity), expires.Format(time.RFC3339), req.ExternalRef})
+		if gerr != nil {
+			fail(c, http.StatusInternalServerError, "serialization_failed")
+			return
+		}
+		for _, write := range []sq.Sqlizer{
+			query.Insert("kvmcloud_core.tasks").Columns(
+				"id", "tenant_id", "node_id", "kind", "safe_result").
+				Values(grantTaskID.String(), p.TenantID.String(), req.NodeID.String(),
+					"traffic.grant", fmt.Sprintf(`{"package_id":%q,"total_bytes":%d}`,
+						packageID, bytesPerPack*int64(req.Quantity))),
+			query.Insert("kvmcloud_core.outbox_events").Columns(
+				"id", "tenant_id", "task_id", "node_id", "subject", "payload").
+				Values(grantEventID.String(), p.TenantID.String(), grantTaskID.String(),
+					req.NodeID.String(), "kvmcloud.commands."+req.NodeID.String(), string(grantBody)),
+		} {
+			if _, err = exec(ctx, tx, write); err != nil {
+				databaseError(c, err)
+				return
+			}
+		}
+	}
 	if err = audit(ctx, tx, c, p, p.TenantID.String(), "billing.traffic.purchase", "traffic_package", packageID); err != nil {
 		databaseError(c, err)
 		return
 	}
 	response, err := a.cacheIdempotentResponse(ctx, tx, p, operation, key,
 		"/api/v1/tenants/"+tenantID.String()+"/traffic-packages", http.StatusCreated,
-		gin.H{"order_id": orderID, "package_id": packageID,
-			"total_bytes": bytesPerPack * int64(req.Quantity), "expires_at": expires})
+		func() gin.H {
+			out := gin.H{"order_id": orderID, "package_id": packageID,
+				"total_bytes": bytesPerPack * int64(req.Quantity), "expires_at": expires}
+			if req.NodeID != uuid.Nil {
+				out["node_id"] = req.NodeID
+				out["grant_task_id"] = grantTaskID
+			}
+			if req.ExternalRef != "" {
+				out["external_ref"] = req.ExternalRef
+			}
+			return out
+		}())
 	if err != nil {
 		databaseError(c, err)
 		return

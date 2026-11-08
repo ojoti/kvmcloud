@@ -149,7 +149,7 @@ func (a *API) recordUsage(ctx context.Context, nodeID uuid.UUID, e usageEntry) (
 	}
 
 	if e.EgressDelta > 0 {
-		if err = a.debitFIFO(ctx, tx, tenantID, reportID, e.EgressDelta); err != nil {
+		if err = a.debitFIFO(ctx, tx, tenantID, reportID, e.EgressDelta, nodeID.String()); err != nil {
 			return "error", "debit_failed"
 		}
 	}
@@ -165,12 +165,15 @@ func (a *API) recordUsage(ctx context.Context, nodeID uuid.UUID, e usageEntry) (
 // WHERE remaining_bytes > 0 —— 先买先用。每扣一个包写一条 traffic_debits
 // (kind='package')；剩余量写一条 overage（同报告唯一）。
 func (a *API) debitFIFO(ctx context.Context, tx *sql.Tx, tenantID string,
-	reportID uuid.UUID, delta int64) error {
+	reportID uuid.UUID, delta int64, nodeID string) error {
 	remaining := delta
+	// 节点级包（v1.0.0）：只抵扣该节点上 VM 的用量；租户级包（node_id IS NULL）
+	// 继续对所有节点生效 —— 客户按节点买包时不会被别的节点吃掉。
 	rows, err := tx.QueryContext(ctx,
 		"SELECT id::text, remaining_bytes FROM kvmcloud_core.traffic_packages "+
 			"WHERE tenant_id = $1 AND remaining_bytes > 0 AND expires_at > now() "+
-			"ORDER BY purchased_at, id FOR UPDATE", tenantID)
+			"AND (node_id IS NULL OR node_id::text = $2) "+
+			"ORDER BY purchased_at, id FOR UPDATE", tenantID, nodeID)
 	if err != nil {
 		return err
 	}
