@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -389,12 +390,28 @@ func failWithDetails(c *gin.Context, status int, code string, details any) {
 }
 
 // databaseError 永不回传 SQL/驱动/宿主信息；唯一冲突单独成码。
+//
+// 响应只给机器码，但服务端必须留下可排查的痕迹：此前所有 DB 失败都静默成
+// transaction_retry，运维只能看到 503、日志里却什么都没有（v1.0.0 全量对接
+// 测试里 /billing/usage-reports 恒 503 就是靠这段日志才定位到列扫描失败）。
 func databaseError(c *gin.Context, err error) {
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "23505" {
 		fail(c, http.StatusConflict, "resource_conflict")
 		return
 	}
+	// 只记录错误类型与 PG 错误码/约束名，不记录 SQL 文本与参数（可能含敏感值）。
+	attrs := []any{
+		"path", c.Request.URL.Path,
+		"method", c.Request.Method,
+		"request_id", c.GetString(requestIDKey),
+		"err", err.Error(),
+	}
+	if errors.As(err, &pe) {
+		attrs = append(attrs, "pg_code", pe.Code, "pg_constraint", pe.ConstraintName,
+			"pg_table", pe.TableName, "pg_column", pe.ColumnName)
+	}
+	slog.Warn("coreapi database error", attrs...)
 	fail(c, http.StatusServiceUnavailable, "transaction_retry")
 }
 

@@ -33,9 +33,14 @@ const billingPageLimit = 200
 
 // beginPlatformRead 开启只读事务；持有 platform:read 时绑定平台读变量，
 // 使 010 的 platform_read 策略生效（可跨租户）。否则退化为租户视图。
+//
+// bug 修复（v1.0.0）：此前这里 `ctx, cancel := context.WithTimeout(...)` 后
+// `defer cancel()`，函数一返回就取消了事务的 context —— 调用方拿到的 tx 已经
+// 失效，任何后续查询都报 "sql: transaction has already been committed or
+// rolled back"，/billing/* 随机 503。超时改为在事务内用 statement_timeout 表达，
+// 事务生命周期跟随请求 context。
 func (a *API) beginPlatformRead(c *gin.Context, p Principal) (*sql.Tx, bool, error) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
-	defer cancel()
+	ctx := c.Request.Context()
 	tx, err := a.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, false, err
@@ -43,7 +48,9 @@ func (a *API) beginPlatformRead(c *gin.Context, p Principal) (*sql.Tx, bool, err
 	platform := p.Scopes["platform:read"]
 	// 同时绑定租户（普通密钥）与平台标志（平台密钥）；两者互不冲突：
 	// 策略是 OR 语义，租户连接看到自己、平台连接看到全部。
-	sqlText := "SELECT set_config('app.tenant_id', $1, true), set_config('app.platform_read', $2, true)"
+	sqlText := "SELECT set_config('app.tenant_id', $1, true), " +
+		"set_config('app.platform_read', $2, true), " +
+		"set_config('statement_timeout', '5s', true)"
 	if _, err = tx.ExecContext(ctx, sqlText, p.TenantID.String(), boolStr(platform)); err != nil {
 		_ = tx.Rollback()
 		return nil, false, err

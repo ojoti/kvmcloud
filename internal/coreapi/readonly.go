@@ -360,15 +360,17 @@ func (a *API) ListSecurityGroups(c *gin.Context) {
 	}
 	defer groupRows.Close()
 	type groupView struct {
-		ID    string `json:"id"`
-		Name  string `json:"name"`
-		Rules int    `json:"rules"`
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Version int    `json:"version"`
+		Rules   int    `json:"rules"`
 	}
 	groups := []groupView{}
 	ids := make([]string, 0, 16)
 	for groupRows.Next() {
 		var g groupView
-		if err = groupRows.Scan(&g.ID, &g.Name, &g.Rules); err != nil {
+		// 查询选了 4 列（id/name/version/rules），这里必须 4 个目标。
+		if err = groupRows.Scan(&g.ID, &g.Name, &g.Version, &g.Rules); err != nil {
 			databaseError(c, err)
 			return
 		}

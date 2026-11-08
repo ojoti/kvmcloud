@@ -190,6 +190,11 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if err := ensureAPIKeyLookupPolicy(ctx, db); err != nil {
 			return err
 		}
+		// 平台只读报表策略同修：010 只 TO kvmcloud_core_api，而 HTTP 连接用属主
+		// kvmcloud → /billing/usage-reports 与 /billing/traffic-debits 稳定 503。
+		if err := ensurePlatformReadPolicies(ctx, db); err != nil {
+			return err
+		}
 		return nil
 	}
 	for _, step := range []struct{ name, file string }{
@@ -227,6 +232,10 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 	}
 	// API Key 鉴权策略同修（M-13）。
 	if err := ensureAPIKeyLookupPolicy(ctx, db); err != nil {
+		return err
+	}
+	// 平台只读报表策略同修（见 ensurePlatformReadPolicies）。
+	if err := ensurePlatformReadPolicies(ctx, db); err != nil {
 		return err
 	}
 	// 新装库的预置源由 003 写入；这里补上补种标记，保证用户后续清空镜像源后
@@ -304,9 +313,49 @@ func ensureAPIKeyLookupPolicy(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+// ensurePlatformReadPolicies 平台只读报表策略补实际连接角色（v1.0.0）。
+//
+// 010_platform_read.sql 把 platform_read 策略写成 `FOR SELECT TO kvmcloud_core_api`，
+// 而生产 DSN 用属主 kvmcloud 直连 HTTP 请求 → 策略对该角色完全不生效 →
+// beginPlatformRead 里 set_config('app.platform_read','true') 白设，
+// GET /billing/usage-reports 与 /billing/traffic-debits 被 RLS 拒绝，稳定 503。
+//
+// 解法与 ensureMembershipLookupPolicy / ensureAPIKeyLookupPolicy 同源：按
+// current_user 动态把实际角色补进策略的 TO 列表。策略语义不变——放行条件仍
+// 是 app.platform_read = 'true'，只有持有 platform:read scope 的密钥才会设置它。
+func ensurePlatformReadPolicies(ctx context.Context, db *sql.DB) error {
+	var cur string
+	if err := db.QueryRowContext(ctx, "SELECT current_user").Scan(&cur); err != nil {
+		return fmt.Errorf("coredb platform_read current_user: %w", err)
+	}
+	if !identOK.MatchString(cur) {
+		return fmt.Errorf("coredb platform_read policy: unusual current_user %q", cur)
+	}
+	role := pgQuoteIdent(cur)
+	for _, rel := range []string{
+		"billing_ledger", "traffic_orders", "traffic_packages", "tenant_wallets",
+		"usage_reports", "traffic_debits", "tenants", "tenant_quotas", "vms", "volumes",
+	} {
+		var exists bool
+		if err := db.QueryRowContext(ctx,
+			"SELECT EXISTS (SELECT 1 FROM pg_policy WHERE polname = 'platform_read' "+
+				"AND polrelid = format('kvmcloud_core.%I', $1)::regclass)", rel).Scan(&exists); err != nil {
+			return fmt.Errorf("coredb platform_read probe %s: %w", rel, err)
+		}
+		if !exists {
+			continue // 表或策略尚未建立（极早期库），由 010 负责
+		}
+		stmt := "ALTER POLICY platform_read ON kvmcloud_core." + pgQuoteIdent(rel) +
+			" TO kvmcloud_core_api, " + role
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("coredb platform_read alter %s: %w", rel, err)
+		}
+	}
+	return nil
+}
+
 // identOK 允许的 SQL 标识符形态（角色名）。
 var identOK = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
-
 // pgQuoteIdent 双引号转义（标识符已过 identOK）。
 func pgQuoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
