@@ -172,7 +172,8 @@ func (a *API) syncImageSource(ctx context.Context, tenantID, sourceID string) er
 		return errors.New("目录页未发现镜像文件（含一层子目录）")
 	}
 
-	tx, err := beginTenant(srcCtx, a.DB, uuid.MustParse(tenantID))
+	// 写事务走 worker 通道：remote_images 的 INSERT 策略只授 command_worker。
+	tx, err := beginTenant(srcCtx, a.commandDB(), uuid.MustParse(tenantID))
 	if err != nil {
 		return err
 	}
