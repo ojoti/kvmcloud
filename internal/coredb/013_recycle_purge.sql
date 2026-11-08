@@ -41,6 +41,22 @@ GRANT INSERT (id, tenant_id, vm_id, node_id, kind)
 -- 任务终态收敛（镜像同步 worker / 回收确认）：更新状态与脱敏结果。
 GRANT UPDATE (state, safe_result, updated_at, error_code)
     ON kvmcloud_core.tasks TO kvmcloud_core_command_worker;
+
+-- 镜像源目录同步（v0.9.6）：worker 把解析出的镜像写进 remote_images
+-- （该表历史上只有 SELECT 授权 —— 同步 worker 从未存在）。
+GRANT SELECT, INSERT, UPDATE (download_url, last_seen_at)
+    ON kvmcloud_core.remote_images TO kvmcloud_core_command_worker;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_policy
+        WHERE polname = 'remote_images_worker_write'
+          AND polrelid = 'kvmcloud_core.remote_images'::regclass) THEN
+        CREATE POLICY remote_images_worker_write ON kvmcloud_core.remote_images
+            FOR ALL TO kvmcloud_core_command_worker
+            USING (true) WITH CHECK (true);
+    END IF;
+END
+$$;
 GRANT INSERT (id, tenant_id, task_id, node_id, subject, payload)
     ON kvmcloud_core.outbox_events TO kvmcloud_core_command_worker;
 GRANT UPDATE (used_vcpus, used_memory_mib, used_disk_gib, used_min_kbps)
