@@ -748,6 +748,62 @@ install_agent_remote() {
     info "节点 ${NODE_NAME} 已接入主控 ${CONTROL_ADDR}"
 }
 
+# ---------------- 授权（v1.0.0） ----------------
+# 安装主控时自动向授权站申请授权码，并把结果写入 /etc/cloud/license.env（0600）。
+# 授权是"识别部署实例"用的软标记，不是功能开关：申请失败只告警，绝不阻塞安装。
+AUTH_SITE="${KC_AUTH_SITE:-https://auth.kvm.mianyun.cloud}"
+
+request_license() {
+    local host version install_id body resp
+    host="$(hostname 2>/dev/null || echo unknown)"
+    version="${VERSION}"
+    # install_id：本机一次性标识，用于运营侧区分同机重装
+    install_id="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "${host}-$(date +%s)")"
+
+    # 安装令牌：优先环境变量 KC_INSTALL_TOKEN；未配置时改用临时令牌
+    # （授权站未设置 AUTHSITE_INSTALL_TOKEN 时不校验该字段，便于内网/自建场景）。
+    local token="${KC_INSTALL_TOKEN:-public-install}"
+    # 构造请求体（JSON 转义由 printf 保证：字段值均来自受控来源）
+    body="$(printf '{"install_token":"%s","hostname":"%s","version":"%s","install_id":"%s"}' \
+        "$token" "$host" "$version" "$install_id")"
+
+    resp="$(curl -fsS --proto '=https' --max-time 20 \
+        -H 'Content-Type: application/json' \
+        -X POST "${AUTH_SITE}/api/install/issue" \
+        --data-binary "$body" 2>/dev/null)" || return 1
+
+    local code user pass
+    code="$(printf '%s' "$resp" | sed -n 's/.*"code":"\([^"]*\)".*/\1/p')"
+    user="$(printf '%s' "$resp" | sed -n 's/.*"username":"\([^"]*\)".*/\1/p')"
+    pass="$(printf '%s' "$resp" | sed -n 's/.*"password":"\([^"]*\)".*/\1/p')"
+    [[ -n "$code" && -n "$user" && -n "$pass" ]] || return 1
+
+    umask 077
+    cat > /etc/cloud/license.env <<EOF
+# kvmcloud 授权信息（安装时自动申请；0600）
+# 授权站：${AUTH_SITE}
+LICENSE_CODE=${code}
+LICENSE_USERNAME=${user}
+LICENSE_PASSWORD=${pass}
+LICENSE_PORTAL=${AUTH_SITE}/app/
+LICENSE_ISSUED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
+    chmod 600 /etc/cloud/license.env
+    return 0
+}
+
+print_license_block() {
+    [[ -f /etc/cloud/license.env ]] || return 0
+    local code user portal
+    code="$(grep '^LICENSE_CODE=' /etc/cloud/license.env | cut -d= -f2)"
+    user="$(grep '^LICENSE_USERNAME=' /etc/cloud/license.env | cut -d= -f2)"
+    portal="$(grep '^LICENSE_PORTAL=' /etc/cloud/license.env | cut -d= -f2)"
+    [[ -n "$code" ]] || return 0
+    echo "  授权码     : ${GREEN}${code}${NC}"
+    echo "  授权账号   : ${user}（初始密码见 /etc/cloud/license.env，0600）"
+    echo "  绑定账户   : ${portal}   首次登录后绑定账户名 / 改密 / 绑邮箱"
+}
+
 # ---------------- 安装摘要 ----------------
 print_summary() {
     local ip; ip=$(primary_ip)
@@ -762,6 +818,16 @@ print_summary() {
         ui_path="$(cat /var/lib/kvmcloud/control-ui-path 2>/dev/null)"
     local base_url="http://127.0.0.1:${port}"
     [[ -n "$ui_path" ]] && base_url="${base_url}${ui_path}/"
+    # 主控首次安装时申请授权码（失败只告警，不阻塞安装）
+    if [[ "$ROLE" == "control" || "$ROLE" == "all-in-one" ]]; then
+        if [[ ! -f /etc/cloud/license.env ]]; then
+            if request_license; then
+                info "已向授权站申请授权码（/etc/cloud/license.env）"
+            else
+                warn "授权码申请失败（不影响使用）：可稍后重跑安装器，或手动到 ${AUTH_SITE}/app/ 申请"
+            fi
+        fi
+    fi
     echo
     echo "${CYAN}──────────────────────────────────────────────────────────${NC}"
     echo "${GREEN}  kvmcloud ${VERSION} · ${ROLE} 安装完成${NC}"
@@ -779,6 +845,7 @@ print_summary() {
             echo "  添加节点   : curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kc-agent.sh"
             echo "                 sudo bash /tmp/kc-agent.sh agent --control-addr CONTROL_TLS_DOMAIN:9443 --control-http-url https://CONTROL_TLS_DOMAIN --token-stdin"
             echo "  服务管理   : systemctl status cloud-control"
+            print_license_block
             echo
             echo "  配置 HTTPS：${NC}先经 SSH 隧道访问本机控制台并上传证书，或设置"
             echo "    CONTROL_TLS_CERT / CONTROL_TLS_KEY；有效证书启用远程控制台和 Agent TLS。"
@@ -794,6 +861,7 @@ print_summary() {
             echo "  下一步     : 1) /etc/cloud/agent.env 配置 AGENT_BASE_IMAGE 后重启 cloud-agent"
             echo "             2) 节点就绪检查：curl -s http://127.0.0.1:${port}/api/v1/nodes"
             echo "  服务管理   : systemctl status cloud-control cloud-agent"
+            print_license_block
             echo
             echo "  ${YELLOW}远程访问：${NC}HTTP 与 gRPC 明文仅限本机；经 SSH 隧道上传有效 TLS 证书，"
             echo "    或配置 CONTROL_TLS_CERT/CONTROL_TLS_KEY。远端 Agent 使用证书域名和 HTTPS。"
