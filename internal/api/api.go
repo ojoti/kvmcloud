@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"path"
 	"regexp"
@@ -96,10 +97,9 @@ func (s *Server) Router() *gin.Engine {
 
 	api := r.Group("/api/v1")
 	{
-		// legacy 管理面（v0.9.6 加认证，C-01）：此前与 Agent 端点同组裸奔，
-		// 匿名即可读节点/VM 清单、改超开比、建池。现在统一要求 coreapi 凭据
-		// （控制台会话 / 静态令牌 / API Key）。
-		guarded := api.Group("", s.requireCoreAuth())
+		// Legacy handlers operate on global tables without tenant scoping. Restrict
+		// them to the dedicated platform-only scope, not merely any logged-in user.
+		guarded := api.Group("", s.requireCoreAuth(), s.requireLegacyAdmin())
 		{
 			// 节点
 			guarded.GET("/nodes", s.listNodes)
@@ -133,9 +133,9 @@ func (s *Server) Router() *gin.Engine {
 		}
 
 		// Agent 内部 API：建机任务拉取与结果回报（见 agent.go）。
-		// coreapi 在位时走节点凭据校验（X-Node-Secret，兼容未 enroll 的存量
-		// Agent）；coreapi 降级时保持旧行为（整体降级场景）。
-		agentAPI := api.Group("")
+		// 节点凭据校验依赖 coreapi；coreapi 不可用时必须 fail closed，
+		// 不能退回历史上的匿名任务通道。
+		agentAPI := api.Group("", s.requireAgentCore())
 		{
 			agentAPI.GET("/agent/tasks/pending", s.agentPendingTasks)
 			agentAPI.POST("/agent/tasks/report", s.agentReportTask)
@@ -150,6 +150,27 @@ func (s *Server) Router() *gin.Engine {
 	}
 	s.mountWebUI(r)
 	return r
+}
+
+func (s *Server) requireAgentCore() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if s.core == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "node_auth_unavailable"})
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+func (s *Server) requireLegacyAdmin() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if s.core == nil || !s.core.HasScope(c, "legacy:admin") {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "forbidden"})
+			return
+		}
+		c.Next()
+	}
 }
 
 // requireCoreAuth legacy 管理面认证（v0.9.6，C-01）。
@@ -366,10 +387,12 @@ func (s *Server) ListenAndServeTLS(ctx context.Context, addr string) error {
 }
 
 // ListenAndServe 阻塞提供 HTTP 服务。
-// 内置 HTTPS 已就绪时（H-02）：浏览器入口（非 /api/、非 /healthz 的 GET）
-// 301 到 https 同路径 —— 防管理员停在明文会话；/api/ 不跳（Agent 明文通道
-// 兼容，POST 跳转会破坏语义），/healthz 不跳（探活）。
+// HTTP listener 只允许 loopback；远程访问必须走 HTTPS。配置证书后，本机
+// 浏览器入口（非 /api/、非 /healthz 的 GET）跳到证书域名；API 保持原语义。
 func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
+	if err := validateLoopbackHTTPAddr(addr); err != nil {
+		return err
+	}
 	var handler http.Handler = s.Router()
 	if s.tls != nil && s.tls.Enabled() {
 		// 跳转目标主机：优先证书域名（公网可信）；无域名则不跳
@@ -400,6 +423,21 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 		return nil
 	}
 	return err
+}
+
+func validateLoopbackHTTPAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil || !ip.IsLoopback() {
+		return errors.New("CONTROL_HTTP_ADDR must bind to loopback; expose the control plane through HTTPS")
+	}
+	return nil
 }
 
 func requestLogger(log *slog.Logger) gin.HandlerFunc {

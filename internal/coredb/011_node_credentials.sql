@@ -6,8 +6,7 @@
 -- 现在节点 enroll 时以 JOIN_TOKEN 换取每节点唯一的 node secret
 -- （明文仅签发时返回一次，库里只存 SHA-256），之后所有 Agent HTTP 请求
 -- 必须带 X-Node-ID + X-Node-Secret。
--- 兼容滚动升级：本列为空 = 该节点尚未 enroll，控制面放行并打 WARN；
--- 新版 Agent 启动即自动 enroll，签发后强制校验。
+-- 未签发凭据的存量节点由控制面拒绝访问 Agent 通道，部署需完成 enroll。
 BEGIN;
 
 ALTER TABLE kvmcloud_core.nodes

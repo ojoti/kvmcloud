@@ -3,6 +3,7 @@ package grpcserver
 
 import (
 	"context"
+	"crypto/tls"
 	"log/slog"
 	"net"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/kvm-cloud/platform/internal/monitor"
 	cloudv1 "github.com/kvm-cloud/platform/internal/pb/cloudv1"
 	"github.com/kvm-cloud/platform/internal/store"
+	"github.com/kvm-cloud/platform/internal/tlsmgr"
 )
 
 // CoreNodeSyncer 把已注册节点同步进 kvmcloud_core.nodes（coreapi 调度用的表）。
@@ -43,16 +45,36 @@ type Server struct {
 	joinAuth *auth.Validator
 	log      *slog.Logger
 	coreSync CoreNodeSyncer    // 可选：nil 时仅写 legacy 节点表（降级）
-	credAuth NodeCredValidator // 可选：nil 时心跳不校验凭据（降级兼容）
+	credAuth NodeCredValidator // nil 时心跳 fail-closed
+	tls      *tlsmgr.Manager
 }
 
-// NodeCredValidator 心跳凭据校验（coreapi.API 实现；未 enroll 的节点放行）。
+// NodeCredValidator 心跳凭据校验（coreapi.API 实现；未 enroll 节点拒绝）。
 type NodeCredValidator interface {
 	ValidateNodeCredentialByHostname(ctx context.Context, hostname, idHeader, secret string) error
 }
 
-// SetCredentialValidator 注入心跳凭据校验器（coreapi 在位时接线；nil 安全）。
+func (s *Server) authorizeRegistration(ctx context.Context, nodeName, token string, existing bool) error {
+	if existing {
+		if s.credAuth == nil {
+			return status.Error(codes.Unavailable, "node credential validation unavailable")
+		}
+		if err := s.credAuth.ValidateNodeCredentialByHostname(ctx, nodeName, "", token); err != nil {
+			return status.Error(codes.PermissionDenied, "node credential required")
+		}
+		return nil
+	}
+	if s.joinAuth == nil || s.joinAuth.ValidateRegistration(token, nodeName) != nil {
+		return status.Error(codes.PermissionDenied, "invalid join token")
+	}
+	return nil
+}
+
+// SetCredentialValidator 注入心跳凭据校验器（coreapi 不可用时心跳仍 fail-closed）。
 func (s *Server) SetCredentialValidator(v NodeCredValidator) { s.credAuth = v }
+
+// SetTLSManager attaches the control-plane certificate source for remote gRPC.
+func (s *Server) SetTLSManager(m *tlsmgr.Manager) { s.tls = m }
 
 // New 构造。
 func New(st *store.Store, mon *monitor.Monitor, joinAuth *auth.Validator, log *slog.Logger) *Server {
@@ -83,23 +105,34 @@ func (s *Server) Listen(ctx context.Context, addr string) error {
 	gs := grpc.NewServer()
 	cloudv1.RegisterNodeServiceServer(gs, s)
 	cloudv1.RegisterQoSServiceServer(gs, s)
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2"},
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if s.tls == nil {
+				return nil, tlsmgr.ErrNoTLS
+			}
+			return s.tls.GetCertificate(hello)
+		}}
+	lis = newLocalTLSListener(lis, tlsConfig)
 	go func() {
 		<-ctx.Done()
 		gs.GracefulStop()
 	}()
-	s.log.Info("grpc listening", "addr", addr)
+	s.log.Info("grpc listening", "addr", addr, "remote_tls", true, "loopback_cleartext", true)
 	return gs.Serve(lis)
 }
 
 // Register 节点注册：token 校验；同 node_name 幂等返回已有 ID；注册后节点置 online。
 func (s *Server) Register(ctx context.Context, req *cloudv1.RegisterRequest) (*cloudv1.RegisterResponse, error) {
-	if err := s.joinAuth.Validate(req.Token); err != nil {
-		s.log.Warn("register denied", "node", req.GetNodeName(), "err", err)
-		return nil, status.Error(codes.PermissionDenied, "invalid join token")
-	}
 	hostname := req.GetHostname()
 	if hostname == "" {
 		hostname = req.GetNodeName()
+	}
+	nodeName := req.GetNodeName()
+	if nodeName == "" {
+		nodeName = hostname
+	}
+	if nodeName == "" {
+		return nil, status.Error(codes.InvalidArgument, "node name is required")
 	}
 	ip := req.GetIp()
 	if ip == "" {
@@ -111,7 +144,7 @@ func (s *Server) Register(ctx context.Context, req *cloudv1.RegisterRequest) (*c
 	}
 
 	n := &model.Node{
-		Hostname:            req.GetNodeName(),
+		Hostname:            nodeName,
 		Status:              model.NodeStatusOnline,
 		PhysicalVCPUs:       req.GetPhysicalVcpus(),
 		PhysicalMemMB:       req.GetPhysicalMemMb(),
@@ -135,8 +168,14 @@ func (s *Server) Register(ctx context.Context, req *cloudv1.RegisterRequest) (*c
 		n.BWOvercommitRatio = 1.0
 	}
 
-	// 幂等：先查同名节点；存在则回填最新上报的物理容量/超开比（非零值生效）
+	// Shared bootstrap tokens may create a new node, but must never authorize
+	// changes to an existing node. Existing nodes prove possession of their
+	// per-node secret before their capacity or status can be updated.
 	if existing, err := s.st.GetNodeByName(ctx, n.Hostname); err == nil {
+		if authErr := s.authorizeRegistration(ctx, existing.Hostname, req.GetToken(), true); authErr != nil {
+			s.log.Warn("register denied: node credential required", "node", existing.Hostname)
+			return nil, authErr
+		}
 		if err := s.st.UpdateNodeCapacity(ctx, existing.ID, n); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
@@ -148,6 +187,10 @@ func (s *Server) Register(ctx context.Context, req *cloudv1.RegisterRequest) (*c
 		return s.response(ctx, merged, false), nil
 	} else if err != store.ErrNotFound {
 		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if authErr := s.authorizeRegistration(ctx, nodeName, req.GetToken(), false); authErr != nil {
+		s.log.Warn("register denied: invalid join token", "node", nodeName)
+		return nil, authErr
 	}
 	if err := s.st.CreateNode(ctx, n); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -169,16 +212,15 @@ func (s *Server) Heartbeat(ctx context.Context, req *cloudv1.HeartbeatRequest) (
 	if err != nil {
 		return nil, status.Error(codes.NotFound, "node not registered")
 	}
-	// 心跳凭据（v0.9.6，H-01）：token 字段携带节点 enroll 签发的 secret。
-	// 未 enroll（hash 空）时 ValidateNodeCredential 放行 —— 存量 Agent 的
-	// 心跳（带的是 JOIN_TOKEN）继续工作；一旦该节点 enroll 过（新版 Agent
-	// 启动即 enroll），伪造心跳（含容量覆盖）即被拒，容量不再可被污染。
-	if s.credAuth != nil && n.Hostname != "" {
-		if err := s.credAuth.ValidateNodeCredentialByHostname(ctx, n.Hostname,
-			"", req.GetToken()); err != nil {
-			s.log.Warn("heartbeat credential rejected", "node", n.ID, "err", err)
-			return nil, status.Error(codes.PermissionDenied, "node credential mismatch")
-		}
+	// Heartbeats require the per-node credential validator. In degraded mode,
+	// failing open would let anyone with a node ID keep it online and rewrite capacity.
+	if s.credAuth == nil || n.Hostname == "" {
+		return nil, status.Error(codes.Unavailable, "node credential validation unavailable")
+	}
+	if err := s.credAuth.ValidateNodeCredentialByHostname(ctx, n.Hostname,
+		"", req.GetToken()); err != nil {
+		s.log.Warn("heartbeat credential rejected", "node", n.ID, "err", err)
+		return nil, status.Error(codes.PermissionDenied, "node credential mismatch")
 	}
 	s.touchSeen(n.ID)
 	if n.Status != model.NodeStatusOnline {

@@ -17,6 +17,11 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	maxSnapshotsPerVolume = 16
+	maxSnapshotsPerTenant = 128
+)
+
 type CreateSnapshotRequest struct {
 	Name string `json:"name"` // 人类可读名称；物理 backend_ref 以快照 UUID 生成
 }
@@ -67,11 +72,26 @@ func (a *API) CreateSnapshot(c *gin.Context) {
 	if replayed {
 		return
 	}
+	// Serialize snapshot creation within a tenant before checking the limits.
+	// Locking the tenant row prevents concurrent requests on different volumes
+	// from observing the same remaining tenant quota.
+	var lockedTenant string
+	err = row(ctx, tx, query.Select("id").From("kvmcloud_core.tenants").
+		Where(sq.Eq{"id": p.TenantID.String()}).Suffix("FOR UPDATE"), &lockedTenant)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(c, http.StatusNotFound, "tenant_not_found")
+		return
+	}
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
 
 	var nodeID, backend, volumeState string
 	err = row(ctx, tx, query.Select("node_id", "backend", "state").
 		From("kvmcloud_core.volumes").
-		Where(sq.Eq{"id": volumeID.String(), "tenant_id": p.TenantID.String()}),
+		Where(sq.Eq{"id": volumeID.String(), "tenant_id": p.TenantID.String()}).
+		Suffix("FOR UPDATE"),
 		&nodeID, &backend, &volumeState)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "volume_not_found")
@@ -83,6 +103,22 @@ func (a *API) CreateSnapshot(c *gin.Context) {
 	}
 	if volumeState != "available" && volumeState != "attached" {
 		fail(c, http.StatusConflict, "volume_state_conflict")
+		return
+	}
+	var volumeSnapshotCount, tenantSnapshotCount int64
+	err = row(ctx, tx, query.Select().
+		Column(sq.Expr("COUNT(*) FILTER (WHERE volume_id = ?)", volumeID.String())).
+		Column("COUNT(*)").
+		From("kvmcloud_core.volume_snapshots").
+		Where(sq.Eq{"tenant_id": p.TenantID.String()}).
+		Where(sq.NotEq{"state": "deleted"}),
+		&volumeSnapshotCount, &tenantSnapshotCount)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	if volumeSnapshotCount >= maxSnapshotsPerVolume || tenantSnapshotCount >= maxSnapshotsPerTenant {
+		fail(c, http.StatusConflict, "snapshot_quota_exceeded")
 		return
 	}
 

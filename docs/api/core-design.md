@@ -58,7 +58,7 @@ OIDC 必须校验签名算法白名单、issuer、audience、exp、nbf；API Key
 | 3. 租户配额 | `GET /tenants/{id}/quotas` | 必须与当前租户一致；读取已聚合配额快照，非修改配额接口 |
 | 3. 带宽监控 | `GET /vms/{id}/bandwidth-metrics` | 鉴权后 Redis GET，入/出 kbps、egress 字节、时间序列、stale |
 | 3. 总览 | `GET /dashboard/summary` | 当前租户聚合；管理员聚合使用另一个受控读模型，不接受任意 tenant_id |
-| 4. 安全接入 | `POST /nodes/install-token` | `cluster_id,expected_spki_sha256?`；201；节点 ID、10 分钟到期时间、安装命令 |
+| 4. 安全接入 | `POST /nodes/install-token` | 当前固定 503；短期令牌尚未接入 gRPC 注册与 Agent 凭据签发 |
 | 5. 流量包 | `POST /tenants/{id}/traffic-packages` | `product_id,quantity`；服务端定价、锁钱包、扣余额、订单/包/账本同事务，201 |
 | 5. 余额查询 | `GET /tenants/{id}/traffic-packages` | 有效包、余量、购买/到期时间；字节和金额用十进制字符串 |
 | 6. NAT | `POST /vms/{vm_id}/port-forwardings` | `public_ip_id,protocol,external_port,internal_port`；目标 IP 从主网卡取，202 |
@@ -232,9 +232,15 @@ XML 构造使用 encoding/xml，不能把请求字段直接插入 XML；不允�
 qemu-img 仅 Agent 固定二进制+参数列表，卷 UUID 在专用存储目录解析；使用符号链接/路径穿越防护与格式白名单。
 迁移通过 libvirt 受控 TLS URI，不接收客户指定的 URI；数据面权限通过独立特权 helper 最小化，不给整个控制服务 root。
 
-## 5. 一次性 Pull 接入
+## 5. 一次性 Pull 接入（未启用）
 
-签发只允许 nodes:enroll；256 位随机 token，Redis 只保存 token SHA-256 派生键及非秘密 claims，`SET NX PX`，10 分钟失效。
+当前 `POST /nodes/install-token` 固定返回 503。虽然数据库表和消费校验原语已存在，
+当前 gRPC `Register` 对新节点使用共享 `CONTROL_JOIN_TOKEN`；同名节点更新必须提供
+per-node secret。HTTP `/agent/enroll` 仍使用共享令牌为尚未签发 secret 的已登记节点首次签发，
+存在首次认领竞态。尚未调用 `ConsumeJoinToken`，也未把签发的 node/cluster/SPKI 绑定贯穿注册过程。
+不得因配置安装器地址而启用签发；只有下述注册、持久化消费和证书身份流程完整落地并有端到端测试后才能重新开放。
+
+设计目标：签发只允许 nodes:enroll；256 位随机 token，Redis 只保存 token SHA-256 派生键及非秘密 claims，`SET NX PX`，10 分钟失效。
 安装命令固定部署 HTTPS URL，先校验由控制配置固定的 SHA-256 再执行；API 只返回字符串，不执行命令。
 客户端自行执行安装；Agent 在本机产生私钥/CSR；私钥永不上传。安装包与二进制还需签名验证和固定发布版本。
 可预先绑定 expected_spki_sha256；未绑定时 token 是 first-claim bearer，持有者即有接入权，必须在安全通道交付。
@@ -259,7 +265,7 @@ COMMIT;
 
 CA signer 重试只为已持久化的相同节点/SPKI 签名，不因注册响应丢失给另一个密钥签证书；更新 consumed_at 后的未知结果先查注册状态。
 令牌原文仅出现在首次 HTTPS 响应中；禁用此路由的 body capture、APM 正文和缓存，禁止在 URL、日志、审计、浏览器 localStorage 中保存。
-命令里的 `--token` 可能进入终端历史/进程参数；生产安装器应提供 `--token-stdin` 或受限文件描述符输入，前端标注敏感并在到期时销毁展示。
+安装器拒绝明文 `--token` 参数，使用 `--token-stdin` 从隐藏终端提示或 stdin 读取；重新开放向导时仍需避免浏览器历史、日志和遥测捕获令牌，并在到期时清除展示。
 不使用 HTTP 安装 URL，不使用 curl `-k`，不返回主机 SSH/Root 凭据。
 
 ## 6. 流量包与 FIFO 计费

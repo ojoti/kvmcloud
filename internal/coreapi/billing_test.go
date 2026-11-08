@@ -4,6 +4,7 @@ package coreapi
 
 import (
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,16 @@ func newQueryCtx(query string) *gin.Context {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("GET", "/api/v1/billing/ledger?"+query, nil)
 	return c
+}
+
+func TestTopupWalletRequiresDedicatedScope(t *testing.T) {
+	api, _, _ := testAPI(t, nil, "billing:write")
+	w := requestAPI(api, "POST", "/api/v1/billing/wallets/USD/topups",
+		`{"amount_minor":100,"external_ref":"offline-receipt-1"}`,
+		"11111111-2222-4333-8444-555555555555")
+	if w.Code != 403 || !strings.Contains(w.Body.String(), `"code":"forbidden"`) {
+		t.Fatalf("billing:write alone must be rejected by scope authorization, got %d: %s", w.Code, w.Body.String())
+	}
 }
 
 // TestParseTimeWindow 默认窗口 / 显式窗口 / 非法格式 / 跨度上限 / 顺序校验。

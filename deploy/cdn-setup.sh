@@ -15,6 +15,7 @@
 #   6) 自检：磁盘/nginx/本地回环下载
 # ============================================================================
 set -euo pipefail
+umask 077
 
 RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; NC=$'\e[0m'
 info()  { echo "${GREEN}[INFO]${NC} $*"; }
@@ -25,7 +26,6 @@ die()   { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 DOMAIN="${KC_CDN_DOMAIN:-cdn.kvm.mianyun.cloud}"
 GITEE_OWNER="${KC_GITEE_OWNER:-yuntianojo}"
 GITEE_REPO="${KC_GITEE_REPO:-kvmcloud}"
-RAW="https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/raw/main"
 API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"
 V="${1:-}"
 
@@ -33,10 +33,10 @@ command -v curl >/dev/null || { apt-get update -qq; apt-get install -y -qq curl 
 
 # 初始版本：未指定时取 gitee latest release
 if [[ -z "$V" ]]; then
-    V="$(curl -fsSL -m 15 "${API}/releases/latest" | grep -oE '"tag_name"\s*:\s*"[^"]+"' | head -1 | cut -d'"' -f4 || true)"
+    V="$(curl -fsSL --proto '=https' --proto-redir '=https' -m 15 "${API}/releases/latest" | grep -oE '"tag_name"\s*:\s*"[^"]+"' | head -1 | cut -d'"' -f4 || true)"
 fi
 [[ "$V" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "无法确定初始版本（gitee API 不可达或无 release），请传参指定，如: $0 v0.3.0"
-echo "$V" > /tmp/kvmcloud-cdn-version
+RAW="https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/raw/${V}"
 info "分发版本: $V"
 
 export DEBIAN_FRONTEND=noninteractive
@@ -44,23 +44,54 @@ apt-get update -qq
 apt-get install -y -qq nginx curl ca-certificates >/dev/null
 
 ROOT=/var/www/kvmcloud-cdn
-mkdir -p "$ROOT/dist/$V" "$ROOT/.well-known"
+[[ ! -L "$ROOT" ]] || die "CDN 根目录不能是符号链接"
+[[ ! -L "$ROOT/dist" && ! -L "$ROOT/.well-known" ]] || die "CDN 公共目录不能是符号链接"
+mkdir -p "$ROOT/dist" "$ROOT/.well-known" /var/lib/kvmcloud-cdn
+[[ ! -L "$ROOT/dist" && ! -L "$ROOT/.well-known" ]] || die "CDN 公共目录不能是符号链接"
+chown root:root "$ROOT" "$ROOT/dist" "$ROOT/.well-known"
+chmod 0755 "$ROOT" "$ROOT/dist" "$ROOT/.well-known"
+[[ ! -L /var/lib/kvmcloud-cdn ]] || die "CDN 状态目录不能是符号链接"
+chown root:root /var/lib/kvmcloud-cdn
+chmod 0700 /var/lib/kvmcloud-cdn
+STAGE="$(mktemp -d /var/tmp/kvmcloud-cdn-setup.XXXXXX)"
+trap 'rm -rf -- "$STAGE"' EXIT
+mkdir -p "$STAGE/dist/$V"
 
 # ---- 拉取安装器与发行包（gitee raw + release 资产） ----
-fetch() { curl -fsSL --retry 3 --connect-timeout 15 -o "$2" "$1"; }
-fetch "$RAW/install.sh"          "$ROOT/install.sh"
-fetch "$RAW/install-overseas.sh" "$ROOT/install-overseas.sh"
+fetch() { curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 300 -o "$2" "$1"; }
+fetch "$RAW/install.sh"          "$STAGE/install.sh"
+fetch "$RAW/install-overseas.sh" "$STAGE/install-overseas.sh"
+fetch "${API}/releases/${V}/attach_files?filename=checksums.txt" "$STAGE/upstream-checksums.txt" \
+    || fetch "https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/download/${V}/checksums.txt" "$STAGE/upstream-checksums.txt" \
+    || die "无法获取 ${V} 上游 checksums.txt，拒绝发布"
+grep -qE '^[0-9a-f]{64}[[:space:]]' "$STAGE/upstream-checksums.txt" \
+    || die "上游 checksums.txt 格式异常，拒绝发布"
+verify_asset() {
+    local name="$1" path="$2" expected actual
+    expected="$(awk -v n="$name" '$2 == n || $2 == "*" n {print $1; exit}' "$STAGE/upstream-checksums.txt")"
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "上游清单缺少有效条目：$name"
+    actual="$(sha256sum "$path" | awk '{print $1}')"
+    [[ "$actual" == "$expected" ]] || die "上游发行包校验失败：$name"
+}
 for f in kvmcloud-control_linux_amd64.tar.gz kvmcloud-control_linux_arm64.tar.gz \
          kvmcloud-agent_linux_amd64.tar.gz kvmcloud-agent_linux_arm64.tar.gz; do
-    # 只从发行页拉取。历史实现在此接受 /tmp/kc-pkg-<资产名> 预置包并直接
-    # mv 进 dist/ 再写入"官方" checksums —— CDN 主机上任一本地用户都能投毒，
-    # 且校验和由被控端现算，无法发现（C-06）。离线分发请改用已签名产物。
     info "拉取 $f"
-    fetch "${API}/releases/${V}/attach_files?filename=${f}" "$ROOT/dist/$V/$f" \
-        || fetch "https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/download/${V}/${f}" "$ROOT/dist/$V/$f" \
+    fetch "${API}/releases/${V}/attach_files?filename=${f}" "$STAGE/dist/$V/$f" \
+        || fetch "https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/download/${V}/${f}" "$STAGE/dist/$V/$f" \
         || die "发行包拉取失败: $f"
+    verify_asset "$f" "$STAGE/dist/$V/$f"
 done
-chmod 0644 "$ROOT/install.sh" "$ROOT/install-overseas.sh" "$ROOT"/dist/$V/*
+chmod 0644 "$STAGE/install.sh" "$STAGE/install-overseas.sh" "$STAGE"/dist/$V/*
+mv -f -- "$STAGE/install.sh" "$ROOT/install.sh"
+mv -f -- "$STAGE/install-overseas.sh" "$ROOT/install-overseas.sh"
+mkdir -p "$ROOT/dist/$V"
+[[ ! -L "$ROOT/dist/$V" ]] || die "版本目录不能是符号链接：$V"
+chmod 0755 "$ROOT/dist/$V"
+mv -f -- "$STAGE"/dist/$V/* "$ROOT/dist/$V/"
+version_tmp="$(mktemp /var/lib/kvmcloud-cdn/.version.XXXXXX)"
+printf '%s\n' "$V" > "$version_tmp"
+chmod 0600 "$version_tmp"
+mv -f -- "$version_tmp" /var/lib/kvmcloud-cdn/version
 
 # ---- 清单重算（含 install.sh 自身；路径相对站点根） ----
 ( cd "$ROOT" && find . -type f ! -name 'checksums.txt' -printf '%P\n' | sort | xargs sha256sum ) > "$ROOT/dist/$V/checksums.txt"

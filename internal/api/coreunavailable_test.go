@@ -47,10 +47,14 @@ func TestCoreUnavailableExplicitErrors(t *testing.T) {
 
 	// 关键业务端点同样明确 503（不是 404）。
 	for _, p := range []string{"/api/v1/vms", "/api/v1/node-overviews",
-		"/api/v1/settings/tls", "/api/v1/billing/ledger"} {
+		"/api/v1/settings/tls", "/api/v1/billing/ledger",
+		"/api/v1/agent/tasks/pending?node_id=00000000-0000-4000-8000-000000000001"} {
 		if w := get(http.MethodGet, p); w.Code != http.StatusServiceUnavailable {
 			t.Errorf("GET %s: code=%d（应为 503）", p, w.Code)
 		}
+	}
+	if w := get(http.MethodPost, "/api/v1/agent/tasks/report"); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("POST /api/v1/agent/tasks/report: code=%d（应为 503）", w.Code)
 	}
 	// 真正不存在的路径仍是 404（不能把所有 404 都变成 503）。
 	if w := get(http.MethodGet, "/api/v1/definitely-not-a-route"); w.Code != http.StatusNotFound {

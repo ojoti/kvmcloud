@@ -34,10 +34,13 @@ func LoadFromEnv() (*JoinTokenConfig, error) {
 	}
 	cfg := &JoinTokenConfig{Token: tok}
 	if v := os.Getenv("CONTROL_JOIN_TOKEN_TTL_HOURS"); v != "" {
-		if h, err := strconv.Atoi(v); err == nil && h > 0 {
-			t := time.Now().Add(time.Duration(h) * time.Hour)
-			cfg.ExpiresAt = &t
+		h, err := strconv.ParseInt(v, 10, 64)
+		const maxDurationHours = (1<<63 - 1) / int64(time.Hour)
+		if err != nil || h <= 0 || h > maxDurationHours {
+			return nil, errors.New("CONTROL_JOIN_TOKEN_TTL_HOURS must be a positive duration in hours")
 		}
+		t := time.Now().Add(time.Duration(h) * time.Hour)
+		cfg.ExpiresAt = &t
 	}
 	cfg.SingleUse = strings.EqualFold(os.Getenv("CONTROL_JOIN_TOKEN_SINGLE_USE"), "true")
 	return cfg, nil
@@ -48,12 +51,64 @@ type Validator struct {
 	mu   sync.Mutex
 	cfg  *JoinTokenConfig
 	used bool
+	node string
 }
 
 // NewValidator 构造。
 func NewValidator(cfg *JoinTokenConfig) *Validator { return &Validator{cfg: cfg} }
 
-// Validate 常量时间比较 + 有效期 + 一次性检查。
+func (v *Validator) Configured() bool {
+	return v != nil && v.cfg != nil && v.cfg.Token != ""
+}
+
+// ValidateRegistration 验证节点注册令牌。一次性令牌在首个节点使用后，
+// 允许该节点重启时重复注册，但不允许令牌被用于另一节点。
+func (v *Validator) ValidateRegistration(token, node string) error {
+	if v.cfg == nil || v.cfg.Token == "" {
+		return ErrNoToken
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(v.cfg.Token)) != 1 {
+		return ErrBadToken
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	node = strings.ToLower(strings.TrimSpace(node))
+	if v.cfg.ExpiresAt != nil && time.Now().After(*v.cfg.ExpiresAt) {
+		return ErrExpired
+	}
+	if v.cfg.SingleUse && v.used && v.node != node {
+		return ErrSingleUse
+	}
+	if v.cfg.SingleUse && !v.used {
+		v.used = true
+		v.node = node
+	}
+	return nil
+}
+
+// ValidateEnrollment 验证 HTTP 凭据签发请求。它沿用注册时的过期时间；
+// 一次性令牌只允许为首个注册节点签发凭据，不会再次消费令牌。
+func (v *Validator) ValidateEnrollment(token, node string) error {
+	if v.cfg == nil || v.cfg.Token == "" {
+		return ErrNoToken
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(v.cfg.Token)) != 1 {
+		return ErrBadToken
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	node = strings.ToLower(strings.TrimSpace(node))
+	if v.cfg.ExpiresAt != nil && time.Now().After(*v.cfg.ExpiresAt) {
+		return ErrExpired
+	}
+	if v.cfg.SingleUse && (!v.used || v.node != node) {
+		return ErrSingleUse
+	}
+	return nil
+}
+
+// Validate 保留给不包含节点身份的旧调用方；生产注册路径应使用
+// ValidateRegistration，以便将一次性令牌绑定到节点。
 func (v *Validator) Validate(token string) error {
 	if v.cfg == nil || v.cfg.Token == "" {
 		return ErrNoToken
@@ -69,6 +124,8 @@ func (v *Validator) Validate(token string) error {
 	if v.cfg.SingleUse && v.used {
 		return ErrSingleUse
 	}
-	v.used = true
+	if v.cfg.SingleUse {
+		v.used = true
+	}
 	return nil
 }

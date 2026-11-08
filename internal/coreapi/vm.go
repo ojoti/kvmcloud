@@ -560,6 +560,12 @@ func (a *API) claimIdempotency(ctx context.Context, tx *sql.Tx, c *gin.Context,
 	if !status.Valid || len(response) == 0 || !location.Valid {
 		return false, errors.New("incomplete committed idempotency record")
 	}
+	if isResetPasswordOperation(operation) {
+		response, err = decryptSensitiveValue(a.sensitiveDataKey, response)
+		if err != nil {
+			return false, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return false, err
 	}

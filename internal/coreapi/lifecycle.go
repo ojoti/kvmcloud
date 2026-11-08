@@ -25,7 +25,8 @@ const recycleGracePeriod = 7 * 24 * time.Hour
 // vmStateMutable 终态/回收站中的 VM 拒绝一切变更任务。
 func vmStateMutable(state string) bool {
 	switch state {
-	case "deleted", "recycled", "recycling", "deleting":
+	case "creating", "resizing", "adopting", "migrating", "deleted", "recycled",
+		"recycling", "restoring", "purging", "deleting":
 		return false
 	}
 	return true
@@ -99,7 +100,8 @@ func (a *API) ResizeVM(c *gin.Context) {
 	var curVCPUs, curMem, curDisk int64
 	err = row(ctx, tx, query.Select("node_id", "state", "vcpus", "memory_mib", "root_disk_gib").
 		From("kvmcloud_core.vms").
-		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}), &nodeID, &vmState,
+		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}).
+		Suffix("FOR UPDATE"), &nodeID, &vmState,
 		&curVCPUs, &curMem, &curDisk)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "vm_not_found")
@@ -109,17 +111,26 @@ func (a *API) ResizeVM(c *gin.Context) {
 		databaseError(c, err)
 		return
 	}
-	if !vmStateMutable(vmState) || vmState == "creating" {
+	if !vmStateMutable(vmState) || vmState == "creating" || vmState == "resizing" {
 		fail(c, http.StatusConflict, "vm_state_conflict")
 		return
 	}
-	// 只允许扩量：根盘缩容需走重装/新盘流程（回退语义复杂，直接在入口拒绝）。
+	// 只允许扩量：资源缩容需先解决 Agent live/config 状态与账本回滚的一致性。
 	dVCPUs, dMem, dDisk := int64(0), int64(0), int64(0)
 	if request.VCPUs != nil {
 		dVCPUs = *request.VCPUs - curVCPUs
 	}
 	if request.MemoryMiB != nil {
 		dMem = *request.MemoryMiB - curMem
+	}
+	if dVCPUs < 0 || dMem < 0 {
+		field, current := "vcpus", curVCPUs
+		if dMem < 0 {
+			field, current = "memory_mib", curMem
+		}
+		failWithDetails(c, http.StatusUnprocessableEntity, "resource_shrink_unsupported",
+			gin.H{"field": field, "reason": "shrink_unsupported", "current": current})
+		return
 	}
 	if request.RootDiskGiB != nil {
 		if *request.RootDiskGiB < curDisk {
@@ -130,8 +141,8 @@ func (a *API) ResizeVM(c *gin.Context) {
 		}
 		dDisk = *request.RootDiskGiB - curDisk
 	}
-	if dVCPUs > 0 || dMem > 0 || dDisk > 0 {
-		// 节点四维水位守卫扣减（负增量自然放行）。
+	if dVCPUs != 0 || dMem != 0 || dDisk != 0 {
+		// 节点四维水位守卫按非负 delta 调整。
 		result, err := exec(ctx, tx, query.Update("kvmcloud_core.nodes").
 			Set("used_vcpus", sq.Expr("used_vcpus + ?", dVCPUs)).
 			Set("used_memory_mib", sq.Expr("used_memory_mib + ?", dMem)).
@@ -176,7 +187,8 @@ func (a *API) ResizeVM(c *gin.Context) {
 			return
 		}
 	}
-	// 目标规格与状态落库；Agent 热插拔失败由任务 failed 分支回退本事务账本。
+	// Resource reductions are rejected above. Keeping increased allocations charged
+	// after a partial Agent failure is conservative and cannot overcommit the node.
 	newVCPUs, newMem, newDisk := curVCPUs, curMem, curDisk
 	if request.VCPUs != nil {
 		newVCPUs = *request.VCPUs
@@ -192,19 +204,29 @@ func (a *API) ResizeVM(c *gin.Context) {
 		EventID     uuid.UUID `json:"event_id"`
 		TaskID      uuid.UUID `json:"task_id"`
 		VMID        uuid.UUID `json:"vm_id"`
+		PreviousState string  `json:"previous_state"`
 		VCPUs       int64     `json:"vcpus"`
 		MemoryMiB   int64     `json:"memory_mib"`
 		RootDiskGiB int64     `json:"root_disk_gib"`
-	}{eventID, taskID, vmID, newVCPUs, newMem, newDisk})
+	}{eventID, taskID, vmID, vmState, newVCPUs, newMem, newDisk})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "serialization_failed")
 		return
 	}
+	result, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+		Set("vcpus", newVCPUs).Set("memory_mib", newMem).Set("root_disk_gib", newDisk).
+		Set("state", "resizing").Set("desired_version", sq.Expr("desired_version + 1")).
+		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String(), "state": vmState}))
+	updated, err := changed(result, err)
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	if !updated {
+		fail(c, http.StatusConflict, "vm_state_conflict")
+		return
+	}
 	writes := []sq.Sqlizer{
-		query.Update("kvmcloud_core.vms").
-			Set("vcpus", newVCPUs).Set("memory_mib", newMem).Set("root_disk_gib", newDisk).
-			Set("state", "resizing").Set("desired_version", sq.Expr("desired_version + 1")).
-			Where(sq.Eq{"id": vmID.String()}).Where(sq.Eq{"state": vmState}),
 		query.Insert("kvmcloud_core.tasks").Columns("id", "tenant_id", "vm_id", "node_id", "kind").
 			Values(taskID.String(), p.TenantID.String(), vmID.String(), nodeID, "vm.resize"),
 		query.Insert("kvmcloud_core.outbox_events").Columns(
@@ -294,7 +316,8 @@ func (a *API) MigrateVM(c *gin.Context) {
 		Join("kvmcloud_core.nodes cur ON cur.id = v.node_id").
 		LeftJoin("kvmcloud_core.vm_nics n ON n.vm_id = v.id AND n.primary_nic").
 		LeftJoin("kvmcloud_core.bandwidth_policies bp ON bp.nic_id = n.id").
-		Where(sq.Eq{"v.id": vmID.String(), "v.tenant_id": p.TenantID.String()}),
+		Where(sq.Eq{"v.id": vmID.String(), "v.tenant_id": p.TenantID.String()}).
+		Suffix("FOR UPDATE OF v"),
 		&sourceNode, &vmState, &vcpus, &mem, &disk, &clusterID, &minKbps)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "vm_not_found")
@@ -339,7 +362,12 @@ func (a *API) MigrateVM(c *gin.Context) {
 			return
 		}
 	}
-	// 目标预留 + 源释放（同一事务；源释放失败视为账本损坏，整体回滚）。
+	if targetNode == sourceNode {
+		fail(c, http.StatusUnprocessableEntity, "target_node_is_source")
+		return
+	}
+	// Hold target capacity while the VM remains accounted to its source. The
+	// source allocation is released only after the Agent confirms migration.
 	result, err := exec(ctx, tx, reserveNode(targetNode, spec))
 	reserved, err := changed(result, err)
 	if err != nil {
@@ -352,25 +380,6 @@ func (a *API) MigrateVM(c *gin.Context) {
 		fail(c, http.StatusConflict, "capacity_unavailable")
 		return
 	}
-	result, err = exec(ctx, tx, query.Update("kvmcloud_core.nodes").
-		Set("used_vcpus", sq.Expr("used_vcpus - ?", vcpus)).
-		Set("used_memory_mib", sq.Expr("used_memory_mib - ?", mem)).
-		Set("used_disk_gib", sq.Expr("used_disk_gib - ?", disk)).
-		Set("used_min_kbps", sq.Expr("used_min_kbps - ?", minKbps)).
-		Where(sq.Eq{"id": sourceNode}).
-		Where(sq.Expr("used_vcpus >= ?", vcpus)).
-		Where(sq.Expr("used_memory_mib >= ?", mem)).
-		Where(sq.Expr("used_disk_gib >= ?", disk)).
-		Where(sq.Expr("used_min_kbps >= ?", minKbps)))
-	released, err := changed(result, err)
-	if err != nil {
-		databaseError(c, err)
-		return
-	}
-	if !released {
-		databaseError(c, errors.New("node ledger invariant violated"))
-		return
-	}
 	taskID, eventID := uuid.New(), uuid.New()
 	body, _, err := digestJSON(struct {
 		EventID      uuid.UUID `json:"event_id"`
@@ -378,27 +387,38 @@ func (a *API) MigrateVM(c *gin.Context) {
 		VMID         uuid.UUID `json:"vm_id"`
 		SourceNodeID string    `json:"source_node_id"`
 		TargetNodeID string    `json:"target_node_id"`
-	}{eventID, taskID, vmID, sourceNode, targetNode})
+		SourceState  string    `json:"source_state"`
+	}{eventID, taskID, vmID, sourceNode, targetNode, vmState})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "serialization_failed")
 		return
 	}
 	writes := []sq.Sqlizer{
 		query.Update("kvmcloud_core.vms").
-			Set("node_id", targetNode).Set("state", "migrating").
+			Set("state", "migrating").
 			Set("desired_version", sq.Expr("desired_version + 1")).
-			Where(sq.Eq{"id": vmID.String()}),
+			Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String(), "node_id": sourceNode, "state": vmState}),
 		query.Insert("kvmcloud_core.tasks").Columns("id", "tenant_id", "vm_id", "node_id", "kind").
-			Values(taskID.String(), p.TenantID.String(), vmID.String(), targetNode, "vm.migrate"),
+			Values(taskID.String(), p.TenantID.String(), vmID.String(), sourceNode, "vm.migrate"),
 		query.Insert("kvmcloud_core.outbox_events").Columns(
 			"id", "tenant_id", "task_id", "node_id", "subject", "payload").
-			Values(eventID.String(), p.TenantID.String(), taskID.String(), targetNode,
-				"kvmcloud.commands."+targetNode, string(body)),
+			Values(eventID.String(), p.TenantID.String(), taskID.String(), sourceNode,
+				"kvmcloud.commands."+sourceNode, string(body)),
 	}
-	for _, write := range writes {
-		if _, err = exec(ctx, tx, write); err != nil {
+	for index, write := range writes {
+		result, err = exec(ctx, tx, write)
+		if err != nil {
 			databaseError(c, err)
 			return
+		}
+		if index == 0 {
+			if updated, changeErr := changed(result, nil); changeErr != nil {
+				databaseError(c, changeErr)
+				return
+			} else if !updated {
+				fail(c, http.StatusConflict, "vm_state_conflict")
+				return
+			}
 		}
 	}
 	if err = audit(ctx, tx, c, p, p.TenantID.String(), "vms.migrate", "vm", vmID); err != nil {
@@ -446,7 +466,8 @@ func (a *API) DeleteVM(c *gin.Context) {
 	var nodeID, vmState string
 	err = row(ctx, tx, query.Select("node_id", "state").
 		From("kvmcloud_core.vms").
-		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}), &nodeID, &vmState)
+		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}).
+		Suffix("FOR UPDATE"), &nodeID, &vmState)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "vm_not_found")
 		return
@@ -509,14 +530,9 @@ func (a *API) DeleteVM(c *gin.Context) {
 
 // ---------------- 模块 11：回收站恢复 ---------------------------------------
 
-// restoreTargets 恢复允许回退的目标态（其余一律按 stopped 兜底，客户自行开机）。
-var restoreTargets = map[string]bool{"running": true, "stopped": true, "error": true}
-
 // RestoreVM POST /api/v1/vms/{id}/restore：回收站保留期内恢复。
-// 状态机：recycling → pre_delete_state（缺省 stopped）；节点账本在删除时未释放，
-// 恢复无需账本变更。仅 recycling 态可恢复（recycled = 已物理清理，409 不可逆）。
-// 若 vm.recycle 任务仍在途，任务唯一活跃索引会以 resource_conflict 拒绝，
-// 待其终态后用原幂等键重试。
+// 已完成 Agent 回收后才可恢复；purging 已开始或宽限期届满时不可逆。
+// VM 行锁与 purge scheduler 互斥，防止一边恢复一边删除磁盘。
 func (a *API) RestoreVM(c *gin.Context) {
 	p, ok := principal(c, "vms:write", true)
 	if !ok {
@@ -558,11 +574,12 @@ func (a *API) RestoreVM(c *gin.Context) {
 	if replayed {
 		return
 	}
-	var vmState, preState, nodeID string
-	err = row(ctx, tx, query.Select("state", "pre_delete_state", "node_id").
+	var vmState, nodeID string
+	var purgeAfter sql.NullTime
+	err = row(ctx, tx, query.Select("state", "node_id", "purge_after").
 		From("kvmcloud_core.vms").
 		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}).Suffix("FOR UPDATE"),
-		&vmState, &preState, &nodeID)
+		&vmState, &nodeID, &purgeAfter)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "vm_not_found")
 		return
@@ -571,31 +588,35 @@ func (a *API) RestoreVM(c *gin.Context) {
 		databaseError(c, err)
 		return
 	}
-	if vmState != "recycling" {
-		// 已物理清理（recycled）或非回收站状态：不可逆/不允许，404 不泄露细节差异。
+	if vmState != "deleted" || !purgeAfter.Valid || !purgeAfter.Time.After(a.Now()) {
+		// purging/recycled 或宽限期结束均不可恢复；不泄露 VM 状态细节。
 		fail(c, http.StatusConflict, "vm_state_conflict")
 		return
 	}
-	target := preState
-	if !restoreTargets[target] {
-		target = "stopped" // 恢复后默认停机；电源控制不在 core API 契约内
-	}
 	taskID, eventID := uuid.New(), uuid.New()
 	body, _, err := digestJSON(struct {
-		EventID     uuid.UUID `json:"event_id"`
-		TaskID      uuid.UUID `json:"task_id"`
-		VMID        uuid.UUID `json:"vm_id"`
-		TargetState string    `json:"target_state"`
-	}{eventID, taskID, vmID, target})
+		EventID uuid.UUID `json:"event_id"`
+		TaskID  uuid.UUID `json:"task_id"`
+		VMID    uuid.UUID `json:"vm_id"`
+	}{eventID, taskID, vmID})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "serialization_failed")
 		return
 	}
+	result, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+		Set("state", "restoring").
+		Set("desired_version", sq.Expr("desired_version + 1")).
+		Set("updated_at", sq.Expr("now()")).
+		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String(), "state": "deleted"}).
+		Where("purge_after > now()"))
+	if updated, changeErr := changed(result, err); changeErr != nil {
+		databaseError(c, changeErr)
+		return
+	} else if !updated {
+		fail(c, http.StatusConflict, "vm_state_conflict")
+		return
+	}
 	writes := []sq.Sqlizer{
-		query.Update("kvmcloud_core.vms").
-			Set("state", target).Set("pre_delete_state", "").
-			Set("desired_version", sq.Expr("desired_version + 1")).
-			Where(sq.Eq{"id": vmID.String()}).Where(sq.Eq{"state": "recycling"}),
 		query.Insert("kvmcloud_core.tasks").Columns("id", "tenant_id", "vm_id", "node_id", "kind").
 			Values(taskID.String(), p.TenantID.String(), vmID.String(), nodeID, "vm.restore"),
 		query.Insert("kvmcloud_core.outbox_events").Columns(
@@ -615,7 +636,7 @@ func (a *API) RestoreVM(c *gin.Context) {
 	}
 	response, err := a.cacheIdempotentResponse(ctx, tx, p, operation, key,
 		"/api/v1/tasks/"+taskID.String(), http.StatusAccepted,
-		Accepted{VMID: vmID, TaskID: taskID, State: target})
+		Accepted{VMID: vmID, TaskID: taskID, State: "restoring"})
 	if err != nil {
 		databaseError(c, err)
 		return

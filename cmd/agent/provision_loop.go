@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,31 +19,44 @@ import (
 	"github.com/kvm-cloud/platform/internal/agentlib"
 )
 
-// deriveHTTPAddr 从 CONTROL_ADDR（gRPC host:port）推导控制面 HTTP 地址。
+// deriveHTTPAddr 从 CONTROL_ADDR（gRPC host:port）推导 API 地址：loopback 保留
+// 同机 HTTP，远程目标使用默认 HTTPS 端口。
 func deriveHTTPAddr(grpcAddr, httpPort string) string {
-	host := grpcAddr
-	if i := strings.LastIndex(grpcAddr, ":"); i > 0 {
-		host = grpcAddr[:i]
+	host, _, err := net.SplitHostPort(grpcAddr)
+	if err != nil || host == "" {
+		return ""
 	}
-	if host == "" {
-		host = "127.0.0.1"
+	host = strings.Trim(host, "[]")
+	if isLoopbackControlTarget(grpcAddr) {
+		return "http://" + net.JoinHostPort(host, httpPort)
 	}
-	return "http://" + host + ":" + httpPort
+	return "https://" + net.JoinHostPort(host, "443")
 }
 
-// resolveControlHTTP 解析控制面 HTTP 基址（v0.9.6，M-14）：
-//   - CONTROL_HTTP_ADDR 带 scheme（http:// 或 https://）→ 直接使用（推荐，
-//     安装器/运维写完整地址，端口与 scheme 都不再靠猜）；
-//   - 只有 host:port → 补 http://；
-//   - 未配置 → 从 gRPC 地址推导（历史行为，端口可能不对——保留兼容）。
-func resolveControlHTTP(envAddr, grpcAddr, httpPort string) string {
+// resolveControlHTTP 解析控制面 API 基址：带 scheme 的地址必须满足远端 HTTPS
+// 约束；未配置时 loopback 使用本地 HTTP，远程使用 https://host:443。
+func resolveControlHTTP(envAddr, grpcAddr, httpPort string) (string, error) {
 	if v := strings.TrimSpace(envAddr); v != "" {
 		if strings.Contains(v, "://") {
-			return strings.TrimRight(v, "/")
+			v = strings.TrimRight(v, "/")
+			if err := validateControlHTTPURL(v); err != nil {
+				return "", err
+			}
+			return v, nil
 		}
-		return "http://" + v
+		if isLoopbackControlTarget(v) {
+			return "http://" + v, nil
+		}
+		return "", errors.New("remote CONTROL_HTTP_ADDR must include https://")
 	}
-	return deriveHTTPAddr(grpcAddr, httpPort)
+	derived := deriveHTTPAddr(grpcAddr, httpPort)
+	if derived == "" {
+		return "", errors.New("cannot derive control API address; set CONTROL_HTTP_ADDR")
+	}
+	if err := validateControlHTTPURL(derived); err != nil {
+		return "", err
+	}
+	return derived, nil
 }
 
 // provisionTask 对应控制面 GET /api/v1/agent/tasks/pending 的任务条目。

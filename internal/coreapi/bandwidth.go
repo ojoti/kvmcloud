@@ -77,17 +77,32 @@ func (a *API) SetVMBandwidth(c *gin.Context) {
 		return
 	}
 
-	// VM + 主 NIC + 当前策略一次读取（策略行改写由守卫 UPDATE 收敛；adopted VM 可能无策略）。
-	var vmState, nicID, nodeID string
+	// Lock the VM before reading the current policy so concurrent bandwidth
+	// changes serialize and compute their delta from the last committed value.
+	var vmState, nodeID string
+	err = row(ctx, tx, query.Select("state", "node_id").
+		From("kvmcloud_core.vms").
+		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}).
+		Suffix("FOR UPDATE"), &vmState, &nodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		fail(c, http.StatusNotFound, "vm_not_found")
+		return
+	}
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	// adopted VM 可能还没有 bandwidth policy；此查询发生在锁住 VM 之后，
+	// 因此并发请求会看到前一个事务已提交的新策略。
+	var nicID string
 	var policyID, oldMin sql.NullString
 	var oldPool sql.NullString
-	err = row(ctx, tx, query.Select("v.state", "v.node_id", "n.id AS nic", "bp.id AS policy",
+	err = row(ctx, tx, query.Select("n.id AS nic", "bp.id AS policy",
 		"bp.min_kbps::text AS min", "bp.shared_pool_id::text AS pool").
-		From("kvmcloud_core.vms v").
-		Join("kvmcloud_core.vm_nics n ON n.vm_id = v.id AND n.primary_nic").
+		From("kvmcloud_core.vm_nics n").
 		LeftJoin("kvmcloud_core.bandwidth_policies bp ON bp.nic_id = n.id AND bp.direction = 'egress'").
-		Where(sq.Eq{"v.id": vmID.String(), "v.tenant_id": p.TenantID.String()}),
-		&vmState, &nodeID, &nicID, &policyID, &oldMin, &oldPool)
+		Where(sq.Eq{"n.vm_id": vmID.String(), "n.tenant_id": p.TenantID.String(), "n.primary_nic": true}),
+		&nicID, &policyID, &oldMin, &oldPool)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "vm_not_found")
 		return
@@ -118,8 +133,13 @@ func (a *API) SetVMBandwidth(c *gin.Context) {
 			Set("priority", request.Priority).
 			Set("desired_version", sq.Expr("desired_version + 1")).
 			Where(sq.Eq{"id": policyID.String}))
-		if _, err = changed(result, err); err != nil {
+		updated, err := changed(result, err)
+		if err != nil {
 			databaseError(c, err)
+			return
+		}
+		if !updated {
+			fail(c, http.StatusConflict, "bandwidth_policy_conflict")
 			return
 		}
 	} else {

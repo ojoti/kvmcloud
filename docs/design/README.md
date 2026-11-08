@@ -39,7 +39,7 @@
 | 1 | 端口级带宽调度 | `bandwidth_policies`、`shared_bandwidth_pools`、`bandwidth_leases`、`vm_nics` | `PUT /vms/:id/bandwidth` → `SetVMBandwidth` | `vm.bandwidth` | `QoSApplier`（TC HTB：rate=min / ceil=仲裁值）+ `bandwidth.Decide`（借用/抢占纯函数） |
 | 2 | 四维超开调度 | `nodes`、`tenant_quotas`、`resource_reservations` | `POST /vms` → `CreateVM`（五维配额+四维节点原子扣减，SKIP LOCKED） | `vm.create` | `Provisioner`（qcow2 + virsh define/start） |
 | 3 | 资源/状态只读查询 | `nodes`、`tenant_quotas`、Redis 聚合 | `GetNodeMetrics`、`GetTenantQuotas`、`GetVMBandwidthMetrics`、`GetDashboardSummary` | —（只读，不触发底层） | — |
-| 4 | 节点安全接入（Pull） | `clusters`、`node_join_issuances` | `POST /nodes/install-token` → `GenerateInstallToken`（Redis 一次性 Token + 校验和钉死的 install.sh） | gRPC 注册/CSR | gRPC mTLS 注册（`grpcserver`，SPKI 指纹绑定） |
+| 4 | 节点安全接入（Pull） | `clusters`、`node_join_issuances` | 规划中；当前 `POST /nodes/install-token` 固定 503 | 注册消费协议未接通 | mTLS/SPKI 绑定尚未实现 |
 | 5 | 流量包与计费 | `traffic_products/orders/packages`、`tenant_wallets`、`usage_reports`、`traffic_debits`、`billing_ledger` | `POST /tenants/:id/traffic-packages` → `BuyTrafficPackage`（钱包守卫扣减） | 上报侧：Agent Egress 周期上报 | FIFO 抵扣在计费引擎（`traffic_packages_fifo` 索引序 + 唯一索引幂等） |
 | 6 | 单 IP NAT 转发 | `public_ips`、`port_forwardings` | `POST /vms/:id/port-forwardings` → `CreatePortForwarding` | `vm.nat` | `NftApplier.ApplyNAT`（与 TC 分层共存） |
 | 7 | 在线变配 | `vms(desired/observed_version)`、`nodes` | `POST /vms/:id/resize` → `ResizeVM`（增量守卫扣减） | `vm.resize` | virsh 热插拔；失败回退账本 |

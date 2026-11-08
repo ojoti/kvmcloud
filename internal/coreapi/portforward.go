@@ -92,7 +92,8 @@ func (a *API) CreatePortForwarding(c *gin.Context) {
 	err = row(ctx, tx, query.Select("v.state", "v.node_id", "n.id AS nic", "n.private_ipv4::text AS ip").
 		From("kvmcloud_core.vms v").
 		Join("kvmcloud_core.vm_nics n ON n.vm_id = v.id AND n.primary_nic").
-		Where(sq.Eq{"v.id": vmID.String(), "v.tenant_id": p.TenantID.String()}),
+		Where(sq.Eq{"v.id": vmID.String(), "v.tenant_id": p.TenantID.String()}).
+		Suffix("FOR UPDATE OF v"),
 		&vmState, &nodeID, &nicID, &privateIPv4)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "vm_not_found")
@@ -119,7 +120,8 @@ func (a *API) CreatePortForwarding(c *gin.Context) {
 	var publicAddress, gatewayNodeID, publicIPState string
 	err = row(ctx, tx, query.Select("host(address)", "gateway_node_id", "state").
 		From("kvmcloud_core.public_ips").
-		Where(sq.Eq{"id": request.PublicIPID.String(), "tenant_id": p.TenantID.String()}),
+		Where(sq.Eq{"id": request.PublicIPID.String(), "tenant_id": p.TenantID.String()}).
+		Suffix("FOR UPDATE"),
 		&publicAddress, &gatewayNodeID, &publicIPState)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "public_ip_not_found")

@@ -11,15 +11,17 @@ package agentlib
 //   - 下载经白名单 curl 参数列表执行（不经 shell）：--proto =https、--max-filesize
 //     大小硬上限、--max-time 7200s 网络超时、--max-redirs 3 重定向次数限制；
 //   - 落盘路径 = DataDir 前缀 + 校验过的规范名，杜绝路径穿越与命令注入；
-//   - SHA-256 期望值来自源 CHECKSUM（VerifyImage）；observed 摘要经 HashFile
+//   - SHA-256 期望值必须来自可信源 CHECKSUM；observed 摘要经 HashFile
 //     计算并回传控制面；
 //   - 失败回退：cleanup 删除 .partial 与半成品，幂等（不存在视为成功）。
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -46,8 +48,9 @@ type ImagePullSpec struct {
 
 // ImagePipeline 镜像准备执行器；依赖 Runner（curl / qemu-img / genisoimage / timeout 均在白名单）。
 type ImagePipeline struct {
-	R       Runner
-	DataDir string // 镜像池根目录，默认 /var/lib/kvmcloud/images
+	R            Runner
+	DataDir      string // 镜像池根目录，默认 /var/lib/kvmcloud/images
+	LookupIPAddr func(context.Context, string) ([]net.IPAddr, error)
 }
 
 // 默认资源上限：单镜像 16GiB、下载 2h、转换 1h、genisoimage 5m。
@@ -72,7 +75,8 @@ func (ip *ImagePipeline) Prepare(spec ImagePullSpec) (string, error) {
 	if !imageNameRe.MatchString(spec.Name) {
 		return "", fmt.Errorf("镜像规范名非法 %q", spec.Name)
 	}
-	if err := ip.checkURL(spec); err != nil {
+	resolve, err := ip.checkURL(spec)
+	if err != nil {
 		return "", err
 	}
 	final := filepath.Join(ip.DataDir, spec.Name+".qcow2")
@@ -80,7 +84,7 @@ func (ip *ImagePipeline) Prepare(spec ImagePullSpec) (string, error) {
 		return final, nil // 幂等重试
 	}
 	tmp := final + partialSuffix
-	if err := ip.DownloadImage(spec, tmp); err != nil {
+	if err := ip.downloadImage(spec, tmp, resolve); err != nil {
 		cleanup(tmp)
 		return "", fmt.Errorf("下载镜像失败: %w", err)
 	}
@@ -103,7 +107,20 @@ func (ip *ImagePipeline) Prepare(spec ImagePullSpec) (string, error) {
 // --max-filesize 大小硬上限、--max-time 网络超时、--max-redirs 重定向次数限制、
 // 输出到 DataDir 内固定 .partial 后缀。
 func (ip *ImagePipeline) DownloadImage(spec ImagePullSpec, dst string) error {
+	resolve, err := ip.checkURL(spec)
+	if err != nil {
+		return err
+	}
+	return ip.downloadImage(spec, dst, resolve)
+}
+
+func (ip *ImagePipeline) downloadImage(spec ImagePullSpec, dst, resolve string) error {
+	// 目标目录必须先建（DataDir/images 首次拉取时不存在，curl 直接失败）。
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return fmt.Errorf("创建下载目录失败: %w", err)
+	}
 	args := []string{"--fail", "--silent", "--show-error", "--proto", "=https",
+		"--proto-redir", "=https", "--resolve", resolve,
 		"--max-filesize", strconv.FormatInt(ip.limit(spec), 10),
 		"--max-time", strconv.Itoa(int(downloadTimeout.Seconds())),
 		"--max-redirs", strconv.Itoa(maxRedirects)}
@@ -112,12 +129,11 @@ func (ip *ImagePipeline) DownloadImage(spec ImagePullSpec, dst string) error {
 	return err
 }
 
-// VerifyImage SHA-256 校验：期望值来自源 CHECKSUM（非空时强校验，大小写不敏感）；
-// 期望为空时跳过（observed 摘要由汇报阶段用 HashFile 计算并回传控制面）。
+// VerifyImage 要求可信源提供 SHA-256，并以大小写不敏感方式校验下载内容。
 // limit 同时约束读取上限，防磁盘耗尽。
 func VerifyImage(path, expect string, limit int64) error {
 	if expect == "" {
-		return nil
+		return fmt.Errorf("镜像缺少可信 SHA256 校验值")
 	}
 	if !sha256HexRe.MatchString(expect) {
 		return fmt.Errorf("期望 SHA256 格式非法")
@@ -163,27 +179,86 @@ func HashFile(path string, limit int64) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// checkURL 下载 URL 校验：https + 带主机名 + 主机命中 allowlist + 拒绝 IP 字面量
-//（环回/私有/保留地址天然被拒，防 SSRF 与内网探测）。
-func (ip *ImagePipeline) checkURL(spec ImagePullSpec) error {
+// checkURL 验证 allowlist 与 DNS 结果，并返回 curl --resolve 参数固定使用的
+// 公网 IP，避免 DNS rebinding 在检查与实际连接之间切换到内网地址。
+func (ip *ImagePipeline) checkURL(spec ImagePullSpec) (string, error) {
 	u, err := url.Parse(spec.DownloadURL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-		return fmt.Errorf("下载 URL 非法（仅允许 https 且带主机名）: %q", spec.DownloadURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return "", fmt.Errorf("下载 URL 非法（仅允许 https 且带主机名）: %q", spec.DownloadURL)
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return fmt.Errorf("下载主机不允许为 IP 字面量（含环回/私有/保留地址）: %s", addr)
+		return "", fmt.Errorf("下载主机不允许为 IP 字面量: %s", addr)
 	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	} else if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("下载 URL 端口非法")
+	}
+	allowed := false
 	for _, d := range spec.AllowDomains {
 		// allowlist 条目本身也必须是合法域名（拒绝把 IP 写进白名单）。
-		if _, err := netip.ParseAddr(strings.ToLower(d)); err == nil {
+		d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+		if _, err := netip.ParseAddr(d); err == nil {
 			continue
 		}
 		if host == strings.ToLower(d) {
-			return nil
+			allowed = true
+			break
 		}
 	}
-	return fmt.Errorf("下载主机 %q 不在源 allowlist 内", host)
+	if !allowed {
+		return "", fmt.Errorf("下载主机 %q 不在源 allowlist 内", host)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	lookup := ip.LookupIPAddr
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
+	addresses, err := lookup(ctx, host)
+	if err != nil || len(addresses) == 0 {
+		return "", fmt.Errorf("下载主机 DNS 解析失败")
+	}
+	for _, address := range addresses {
+		addr, ok := netip.AddrFromSlice(address.IP)
+		if !ok || address.Zone != "" || !isPublicImageAddress(addr.Unmap()) {
+			return "", fmt.Errorf("下载主机解析到非公网地址，拒绝连接")
+		}
+	}
+	// Unmap 先行：net.ParseIP 恒 16 字节（IPv4-mapped 形态），不 Unmap 会
+	// 把 IPv4 误判为 IPv6 加上 `[]` —— curl --resolve 的 IPv4 值不接受括号。
+	raw, _ := netip.AddrFromSlice(addresses[0].IP)
+	addr := raw.Unmap()
+	resolvedIP := addr.String()
+	if addr.Is6() {
+		resolvedIP = "[" + resolvedIP + "]"
+	}
+	return host + ":" + port + ":" + resolvedIP, nil
+}
+
+func isPublicImageAddress(addr netip.Addr) bool {
+	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	blocked := []string{
+		"100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
+		"198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
+		"2001::/23", "2001:db8::/32",
+	}
+	for _, raw := range blocked {
+		prefix := netip.MustParsePrefix(raw)
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	if addr.Is6() && !netip.MustParsePrefix("2000::/3").Contains(addr) {
+		return false
+	}
+	return true
 }
 
 // limit 单镜像大小上限：spec 显式值优先，否则默认 16GiB；上限封顶 16GiB（防线炸）。

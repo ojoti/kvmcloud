@@ -476,12 +476,12 @@ type topupRequest struct {
 // TopupWallet POST /api/v1/billing/wallets/{currency}/topups
 // 钱包入账 + billing_ledger(kind='topup') + 审计，单事务；幂等键必填。
 func (a *API) TopupWallet(c *gin.Context) {
-	p, ok := principal(c, "billing:write", true)
+	p, ok := principal(c, "billing:topup", true)
 	if !ok {
 		return
 	}
-	// 充值只允许平台管理员执行（v0.9.6，H-07）：此前任何持 billing:write 的
-	// 主体（含租户自己的 billing 角色与对接密钥）都能凭空给自己加余额。
+	// 专用 scope 阻止持通用 billing:write 的主体（含平台 billing 角色与对接密钥）
+	// 凭空给钱包加余额；租户 ID 检查再限定为平台代充值操作。
 	// 平台管理员代充 = 线下收款后的入账动作；在线支付网关接入前不存在
 	// "租户自助充值"这个合法入口。
 	if p.TenantID.String() != coredb.PlatformTenantID {

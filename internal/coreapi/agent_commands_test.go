@@ -7,6 +7,8 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,9 +27,8 @@ func agentResolveStep(rowValue any) sqlStep {
 }
 
 // nodeAuthSteps nodeAuth 中间件的事务外查询（hostname 解析 + 凭据哈希）。
-// 凭据哈希返回空串 = 节点未 enroll（兼容窗口放行）。
-// coreNodeID 为 nil 表示 hostname 未纳管：解析查询返回空结果集
-// （→ ErrNoRows → uuid.Nil），中间件放行、不查凭据。
+// 凭据哈希必须存在且匹配；coreNodeID 为 nil 表示 hostname 未纳管，
+// 中间件应拒绝请求。
 func nodeAuthSteps(coreNodeID any) []sqlStep {
 	step := sqlStep{query: true, contains: "SELECT id FROM kvmcloud_core.nodes WHERE hostname"}
 	if coreNodeID != nil {
@@ -39,8 +40,21 @@ func nodeAuthSteps(coreNodeID any) []sqlStep {
 	}
 	return append(steps, sqlStep{
 		query: true, contains: "SELECT node_secret_hash FROM kvmcloud_core.nodes WHERE id",
-		rows: [][]driver.Value{{""}},
+		rows: [][]driver.Value{{nodeSecretHash("test-secret")}},
 	})
+}
+
+func requestNodeAPI(a *API, method, path, body, key string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Node-ID", testCoreNode.String())
+	request.Header.Set("X-Node-Secret", "test-secret")
+	if key != "" {
+		request.Header.Set("Idempotency-Key", key)
+	}
+	recorder := httptest.NewRecorder()
+	a.Router().ServeHTTP(recorder, request)
+	return recorder
 }
 
 func TestAgentCommandsPending_EnrichesReinstall(t *testing.T) {
@@ -49,9 +63,12 @@ func TestAgentCommandsPending_EnrichesReinstall(t *testing.T) {
 	steps := append(nodeAuthSteps(testCoreNode.String()),
 		[]sqlStep{
 			agentResolveStep(testCoreNode.String()),
+			{contains: "set_config('app.node_id'", affected: 1},
+			{query: true, contains: "WITH candidates AS MATERIALIZED", rows: [][]driver.Value{}},
 			{query: true, contains: "FOR UPDATE SKIP LOCKED", rows: [][]driver.Value{{
 				testEvent.String(), testTenant.String(), testTask.String(), []byte(payload),
 			}}},
+			{contains: "set_config('app.tenant_id'", affected: 1},
 			{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.reinstall", testVM.String()}}},
 			{query: true, contains: "kvmcloud_core.vms", rows: [][]driver.Value{{int64(40)}}},
 			{query: true, contains: "kvmcloud_core.local_images", rows: [][]driver.Value{{
@@ -61,7 +78,7 @@ func TestAgentCommandsPending_EnrichesReinstall(t *testing.T) {
 			{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
 		}...)
 	a, script, _ := testAPI(t, steps)
-	response := requestAPI(a, http.MethodGet,
+	response := requestNodeAPI(a, http.MethodGet,
 		"/api/v1/agent/commands/pending?hostname=node-01&limit=2", "", "")
 	if response.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
@@ -102,21 +119,28 @@ func TestAgentCommandsPending_EnrichesReinstall(t *testing.T) {
 	}
 }
 
-func TestAgentCommandsPending_UnknownHostnameEmptyList(t *testing.T) {
-	// nodeAuth：未纳管 hostname 放行（无凭据可查）；handler 内 resolve 短事务
-	// 再次解析并返回空队列（存量语义）。
-	steps := append(nodeAuthSteps(nil), agentResolveStep(nil))
-	a, script, _ := testAPI(t, steps)
+func TestAgentCommandsPending_UnknownHostnameRejected(t *testing.T) {
+	a, script, _ := testAPI(t, nodeAuthSteps(nil))
 	response := requestAPI(a, http.MethodGet,
 		"/api/v1/agent/commands/pending?hostname=ghost-01", "", "")
-	if response.Code != http.StatusOK {
-		t.Fatalf("status=%d", response.Code)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown node should be rejected, status=%d body=%s", response.Code, response.Body.String())
 	}
-	if response.Body.String() != `{"commands":[]}` {
-		t.Fatalf("unexpected body: %s", response.Body.String())
+	if len(script.steps) != 0 {
+		t.Fatalf("unknown node should not reach command handler: %+v", script)
 	}
-	if script.begins != 1 || script.commits != 1 {
-		t.Fatalf("resolve-only path must be exactly one short transaction: %+v", script)
+}
+
+func TestAgentCommandsPending_UnenrolledNodeRejected(t *testing.T) {
+	steps := []sqlStep{
+		{query: true, contains: "SELECT id FROM kvmcloud_core.nodes WHERE hostname", rows: [][]driver.Value{{testCoreNode.String()}}},
+		{query: true, contains: "SELECT node_secret_hash FROM kvmcloud_core.nodes WHERE id", rows: [][]driver.Value{{""}}},
+	}
+	a, _, _ := testAPI(t, steps)
+	response := requestAPI(a, http.MethodGet,
+		"/api/v1/agent/commands/pending?hostname=node-01", "", "")
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("unenrolled node should be rejected, status=%d body=%s", response.Code, response.Body.String())
 	}
 }
 
@@ -125,15 +149,17 @@ func TestAgentCommandsReport_SuccessAdvancesTaskAndVM(t *testing.T) {
 		[]sqlStep{
 			agentResolveStep(testCoreNode.String()),
 			{contains: "kvmcloud_core.outbox_events", affected: 1},
+			{contains: "set_config('app.node_id'", affected: 1},
 			// v0.9.0：回报收敛需要 task 的 tenant_id（建机配额释放 / NAT 归属）。
 			{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.power", testVM.String(), testTenant.String()}}},
+			{contains: "set_config('app.tenant_id'", affected: 1},
 			{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
 			{contains: "kvmcloud_core.vms", affected: 1},
 		}...)
 	a, script, _ := testAPI(t, steps)
 	body := `{"event_id":"` + testEvent.String() + `","task_id":"` + testTask.String() +
 		`","ok":true,"error":"","vm_state":"running"}`
-	response := requestAPI(a, http.MethodPost,
+	response := requestNodeAPI(a, http.MethodPost,
 		"/api/v1/agent/commands/report?hostname=node-01", body, "")
 	if response.Code != http.StatusOK || response.Body.String() != `{"ok":true}` {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
@@ -148,10 +174,11 @@ func TestAgentCommandsReport_UnknownEventIs404(t *testing.T) {
 		[]sqlStep{
 			agentResolveStep(testCoreNode.String()),
 			{contains: "kvmcloud_core.outbox_events", affected: 0},
+			{contains: "set_config('app.node_id'", affected: 1},
 		}...)
 	a, script, _ := testAPI(t, steps)
 	body := `{"event_id":"` + testEvent.String() + `","task_id":"` + testTask.String() + `","ok":true}`
-	response := requestAPI(a, http.MethodPost,
+	response := requestNodeAPI(a, http.MethodPost,
 		"/api/v1/agent/commands/report?hostname=node-01", body, "")
 	if response.Code != http.StatusNotFound || script.commits != 1 {
 		t.Fatalf("status=%d commits=%d", response.Code, script.commits)
@@ -164,14 +191,85 @@ func TestAgentCommandsReport_TerminalTaskIdempotent(t *testing.T) {
 		[]sqlStep{
 			agentResolveStep(testCoreNode.String()),
 			{contains: "kvmcloud_core.outbox_events", affected: 1},
+			{contains: "set_config('app.node_id'", affected: 1},
 			{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{}},
 		}...)
 	a, script, _ := testAPI(t, steps)
 	body := `{"event_id":"` + testEvent.String() + `","task_id":"` + testTask.String() + `","ok":true}`
-	response := requestAPI(a, http.MethodPost,
+	response := requestNodeAPI(a, http.MethodPost,
 		"/api/v1/agent/commands/report?hostname=node-01", body, "")
 	if response.Code != http.StatusOK || script.commits != 2 {
 		t.Fatalf("status=%d commits=%d", response.Code, script.commits)
+	}
+}
+
+func TestAgentCommandsReport_MigrationMovesLedgerOnlyAfterSuccess(t *testing.T) {
+	targetNode := "55555555-6666-4777-8888-999999999999"
+	payload := `{"source_node_id":"` + testCoreNode.String() + `","target_node_id":"` +
+		targetNode + `","source_state":"stopped"}`
+	steps := append(nodeAuthSteps(testCoreNode.String()), []sqlStep{
+		agentResolveStep(testCoreNode.String()),
+		{contains: "kvmcloud_core.outbox_events", affected: 1},
+		{contains: "set_config('app.node_id'", affected: 1},
+		{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{
+			"vm.migrate", testVM.String(), testTenant.String(),
+		}}},
+		{contains: "set_config('app.tenant_id'", affected: 1},
+		{query: true, contains: "SELECT payload FROM kvmcloud_core.outbox_events", rows: [][]driver.Value{{[]byte(payload)}}},
+		{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
+		{query: true, contains: "FOR UPDATE", rows: [][]driver.Value{{
+			testCoreNode.String(), int64(4), int64(4096), int64(40),
+		}}},
+		{query: true, contains: "kvmcloud_core.bandwidth_policies", rows: [][]driver.Value{{int64(1000)}}},
+		{contains: "UPDATE kvmcloud_core.nodes", affected: 1},
+		{contains: "set_config('app.migration_target_node'", affected: 1},
+		{contains: "SET node_id", affected: 1},
+		{contains: "set_config('app.node_id'", affected: 1},
+		{contains: "SET state", affected: 1},
+	}...)
+	a, script, _ := testAPI(t, steps)
+	body := `{"event_id":"` + testEvent.String() + `","task_id":"` + testTask.String() +
+		`","ok":true}`
+	response := requestNodeAPI(a, http.MethodPost,
+		"/api/v1/agent/commands/report?hostname=node-01", body, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if len(script.steps) != 0 {
+		t.Fatalf("migration finalization left %d SQL statements", len(script.steps))
+	}
+}
+
+func TestAgentCommandsReport_UnknownMigrationKeepsResourcesReserved(t *testing.T) {
+	steps := append(nodeAuthSteps(testCoreNode.String()), []sqlStep{
+		agentResolveStep(testCoreNode.String()),
+		{contains: "kvmcloud_core.outbox_events", affected: 1},
+		{contains: "set_config('app.node_id'", affected: 1},
+		{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{
+			"vm.migrate", testVM.String(), testTenant.String(),
+		}}},
+		{contains: "set_config('app.tenant_id'", affected: 1},
+		{query: true, contains: "SELECT payload FROM kvmcloud_core.outbox_events", rows: [][]driver.Value{{
+			[]byte(`{"source_node_id":"` + testCoreNode.String() + `","target_node_id":"55555555-6666-4777-8888-999999999999","source_state":"running"}`),
+		}}},
+		{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
+	}...)
+	a, script, _ := testAPI(t, steps)
+	body := `{"event_id":"` + testEvent.String() + `","task_id":"` + testTask.String() +
+		`","ok":false,"unknown":true,"error":"migration_outcome_unknown"}`
+	response := requestNodeAPI(a, http.MethodPost,
+		"/api/v1/agent/commands/report?hostname=node-01", body, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if len(script.steps) != 0 {
+		t.Fatalf("unknown migration unexpectedly finalized accounting (%d SQL statements remain)", len(script.steps))
+	}
+}
+
+func TestPriorVMStatePreservesStoppedState(t *testing.T) {
+	if got := priorVMState([]byte(`{"previous_state":"stopped"}`), "previous_state"); got != "stopped" {
+		t.Fatalf("stopped VM state became %q", got)
 	}
 }
 
@@ -183,7 +281,7 @@ func TestAgentCommandsPending_RejectsBadInput(t *testing.T) {
 		http.StatusBadRequest {
 		t.Fatal("missing hostname accepted")
 	}
-	if requestAPI(a, http.MethodPost, "/api/v1/agent/commands/report?hostname=node-01",
+	if requestNodeAPI(a, http.MethodPost, "/api/v1/agent/commands/report?hostname=node-01",
 		`{"event_id":"not-a-uuid"}`, "").Code != http.StatusBadRequest {
 		t.Fatal("invalid event id accepted")
 	}

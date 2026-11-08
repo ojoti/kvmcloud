@@ -2,21 +2,72 @@
 # kvmcloud CDN 自动更新 + 自检（由 kvmcloud-cdn-sync.timer 每小时驱动）
 # 行为:
 #   1) 查询 gitee latest release；若出现比本站更新的 tag → 拉取新发行包/安装器并重算清单
-#   2) 每次运行都同步 main 分支的 install.sh / install-overseas.sh / frontend-install.sh（安装器修复即时生效）
+#   2) 每次运行都同步固定 INSTALLER_TAG 的 install.sh / install-overseas.sh / frontend-install.sh
 #   3) 前端发行件 web-dist.tar.gz：版本目录缺失时从 gitee 发行页补拉（前端发版与新架构同 tag 发布）
 #   4) 自检: 磁盘水位 / nginx active / 本地回环下载各文件 / 输出状态摘要
 set -uo pipefail
+umask 077
 
 DOMAIN="${KC_CDN_DOMAIN:-cdn.kvm.mianyun.cloud}"
 GITEE_OWNER="${KC_GITEE_OWNER:-yuntianojo}"
 GITEE_REPO="${KC_GITEE_REPO:-kvmcloud}"
 API="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"
-RAW="https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/raw/main"
 ROOT=/var/www/kvmcloud-cdn
+STATE_DIR=/var/lib/kvmcloud-cdn
+STATE_FILE="$STATE_DIR/version"
 LOG=/var/log/kvmcloud-cdn-sync.log
 
+[[ -d "$ROOT" && ! -L "$ROOT" ]] || { echo "CDN root directory is missing or unsafe" >&2; exit 1; }
+mkdir -p "$ROOT/dist"
+[[ ! -L "$ROOT/dist" ]] || { echo "CDN dist directory must not be a symlink" >&2; exit 1; }
+chown root:root "$ROOT" "$ROOT/dist"
+chmod 0755 "$ROOT" "$ROOT/dist"
+
 log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
-cur() { cat /tmp/kvmcloud-cdn-version 2>/dev/null || echo v0.0.0; }
+cur() { cat "$STATE_FILE" 2>/dev/null || echo v0.0.0; }
+
+mkdir -p "$STATE_DIR"
+[[ ! -L "$STATE_DIR" ]] || { echo "state directory must not be a symlink" >&2; exit 1; }
+chown root:root "$STATE_DIR"
+chmod 0700 "$STATE_DIR"
+
+curl_https() {
+    curl -fsSL --proto '=https' --proto-redir '=https' "$@"
+}
+
+fetch() { # URL -> atomically replace destination
+    local url="$1" dest="$2" timeout="${3:-300}" tmp
+    tmp="$(mktemp "${dest}.XXXXXX")" || return 1
+    if curl_https --max-time "$timeout" --retry 3 --connect-timeout 15 -o "$tmp" "$url"; then
+        chmod 0644 "$tmp"
+        mv -f -- "$tmp" "$dest"
+    else
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
+
+fetch_release_asset() { # tag, asset, destination
+    local tag="$1" asset="$2" dest="$3"
+    fetch "${API}/releases/${tag}/attach_files?filename=${asset}" "$dest" \
+        || fetch "https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/download/${tag}/${asset}" "$dest"
+}
+
+verify_release_asset() { # manifest, asset, file
+    local manifest="$1" asset="$2" file="$3" expected actual
+    expected="$(awk -v n="$asset" '$2 == n || $2 == "*" n {print $1; exit}' "$manifest")"
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || return 1
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+    [[ "$actual" == "$expected" ]]
+}
+
+save_cur() {
+    local value="$1" tmp
+    tmp="$(mktemp "$STATE_DIR/.version.XXXXXX")" || return 1
+    printf '%s\n' "$value" >"$tmp"
+    chmod 0600 "$tmp"
+    mv -f -- "$tmp" "$STATE_FILE"
+}
 
 exec >> "$LOG" 2>&1
 log "=== sync start ==="
@@ -39,7 +90,7 @@ if [[ ! "$INSTALLER_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 else
     for f in install.sh install-overseas.sh frontend-install.sh; do
         url="https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/raw/${INSTALLER_TAG}/${f}"
-        if curl -fsSL -m 30 "$url" -o "$ROOT/$f.new"; then
+        if fetch "$url" "$ROOT/$f.new" 30; then
             # 内容形态检查：必须是可执行的 shell 脚本（有 shebang 且非空）。
             if [[ -s "$ROOT/$f.new" ]] && head -1 "$ROOT/$f.new" | grep -q '^#!'; then
                 if cmp -s "$ROOT/$f.new" "$ROOT/$f"; then
@@ -60,7 +111,7 @@ else
 fi
 
 # ---- 版本跟踪：只升不降 ----
-latest="$(curl -fsSL -m 15 "${API}/releases/latest" 2>/dev/null | grep -oE '"tag_name"\s*:\s*"[^"]+"' | head -1 | cut -d'"' -f4 || true)"
+latest="$(curl_https -m 15 "${API}/releases/latest" 2>/dev/null | grep -oE '"tag_name"\s*:\s*"[^"]+"' | head -1 | cut -d'"' -f4 || true)"
 cur="$(cur)"
 if [[ -z "$latest" ]]; then
     log "WARN: gitee API 不可达，跳过版本检测"
@@ -79,29 +130,51 @@ if [[ "$latest" == "$cur" ]]; then
     log "版本无变化 ($cur)"
 else
     log "发现新版本 $cur → $latest，开始同步"
-    mkdir -p "$ROOT/dist/$latest"
+    stage="$(mktemp -d "$ROOT/.stage-${latest}.XXXXXX")" || exit 1
+    mkdir -p "$stage/dist"
+    if ! fetch_release_asset "$latest" checksums.txt "$stage/checksums.txt"; then
+        log "ERROR: $latest 上游 checksums.txt 获取失败"
+        rm -rf -- "$stage"
+        exit 1
+    fi
+    grep -qE '^[0-9a-f]{64}[[:space:]]' "$stage/checksums.txt" || {
+        log "ERROR: $latest 上游 checksums.txt 格式异常"
+        rm -rf -- "$stage"
+        exit 1
+    }
     ok=1
-    for f in kvmcloud-control_linux_amd64.tar.gz kvmcloud-control_linux_arm64.tar.gz \
-             kvmcloud-agent_linux_amd64.tar.gz kvmcloud-agent_linux_arm64.tar.gz \
-             web-dist.tar.gz; do
-        url="${API}/releases/${latest}/attach_files?filename=${f}"
-        alt="https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/download/${latest}/${f}"
-        if curl -fsSL -m 300 "$url" -o "$ROOT/dist/$latest/$f" \
-           || curl -fsSL -m 300 "$alt" -o "$ROOT/dist/$latest/$f"; then
-            log "synced $f"
+    required=(kvmcloud-control_linux_amd64.tar.gz kvmcloud-control_linux_arm64.tar.gz \
+              kvmcloud-agent_linux_amd64.tar.gz kvmcloud-agent_linux_arm64.tar.gz)
+    for f in "${required[@]}"; do
+        if fetch_release_asset "$latest" "$f" "$stage/dist/$f" \
+           && verify_release_asset "$stage/checksums.txt" "$f" "$stage/dist/$f"; then
+            log "verified $f against upstream release checksum"
         else
-            # 前端包缺失不算致命（旧 tag 无 web-dist），记录后继续
-            if [[ "$f" == web-dist.tar.gz ]]; then
-                log "WARN: web-dist.tar.gz 未随 $latest 发布（旧版本前端可继续使用）"
-                rm -f "$ROOT/dist/$latest/$f"
-            else
-                log "ERROR: $f 同步失败，回滚 $latest"
-                rm -rf "$ROOT/dist/$latest"
-                exit 1
-            fi
+            log "ERROR: $f missing or checksum mismatch for $latest"
+            ok=0
+            break
         fi
     done
-    echo "$latest" > /tmp/kvmcloud-cdn-version
+    if [[ $ok -eq 1 ]] && fetch_release_asset "$latest" web-dist.tar.gz "$stage/dist/web-dist.tar.gz"; then
+        if ! verify_release_asset "$stage/checksums.txt" web-dist.tar.gz "$stage/dist/web-dist.tar.gz"; then
+            log "ERROR: web-dist.tar.gz checksum mismatch for $latest"
+            ok=0
+        fi
+    else
+        log "WARN: web-dist.tar.gz 未随 $latest 发布（旧 tag 可继续使用）"
+    fi
+    if [[ $ok -ne 1 ]]; then
+        rm -rf -- "$stage"
+        exit 1
+    fi
+    chmod 0644 "$stage/dist"/*
+    mkdir -p "$ROOT/dist/$latest"
+    [[ ! -L "$ROOT/dist/$latest" ]] || { log "ERROR: target version path is a symlink"; rm -rf -- "$stage"; exit 1; }
+    chown root:root "$ROOT/dist/$latest"
+    chmod 0755 "$ROOT/dist/$latest"
+    mv -f -- "$stage/dist"/* "$ROOT/dist/$latest/"
+    rm -rf -- "$stage"
+    save_cur "$latest" || { log "ERROR: 无法原子更新版本状态"; exit 1; }
     cur="$latest"   # 同步成功后立刻更新，否则下面的 web-dist 兜底会补到旧版本
     log "已更新到 $latest"
 fi
@@ -118,7 +191,7 @@ backfill_versions() {
     local page list tags t f ok_all
     tags=""
     for page in 1 2 3; do
-        list="$(curl -fsSL -m 30 "${API}/releases?per_page=30&page=${page}" 2>/dev/null || true)"
+        list="$(curl_https -m 30 "${API}/releases?per_page=30&page=${page}" 2>/dev/null || true)"
         [[ -n "$list" ]] || break
         local found
         found="$(printf '%s' "$list" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' \
@@ -134,24 +207,37 @@ backfill_versions() {
         [[ "$t" == "$latest" ]] && continue
         [[ -d "$ROOT/dist/$t" ]] && continue
         log "回填缺失版本 $t"
-        mkdir -p "$ROOT/dist/$t"
+        stage="$(mktemp -d "$ROOT/.stage-${t}.XXXXXX")" || continue
+        mkdir -p "$stage/dist"
+        if ! fetch_release_asset "$t" checksums.txt "$stage/checksums.txt" \
+            || ! grep -qE '^[0-9a-f]{64}[[:space:]]' "$stage/checksums.txt"; then
+            log "WARN: $t 上游校验清单获取失败，跳过回填"
+            rm -rf -- "$stage"
+            continue
+        fi
         ok_all=1
         for f in kvmcloud-control_linux_amd64.tar.gz kvmcloud-control_linux_arm64.tar.gz \
                  kvmcloud-agent_linux_amd64.tar.gz kvmcloud-agent_linux_arm64.tar.gz; do
-            if curl -fsSL -m 300 "${API}/releases/${t}/attach_files?filename=${f}" -o "$ROOT/dist/$t/$f" \
-               || curl -fsSL -m 300 "https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/download/${t}/${f}" -o "$ROOT/dist/$t/$f"; then
-                :
+            if fetch_release_asset "$t" "$f" "$stage/dist/$f" \
+                && verify_release_asset "$stage/checksums.txt" "$f" "$stage/dist/$f"; then
+                log "verified historical asset $t/$f"
             else
                 ok_all=0
                 break
             fi
         done
         if [[ $ok_all -eq 1 ]]; then
+            chmod 0644 "$stage/dist"/*
+            mkdir -p "$ROOT/dist/$t"
+            [[ ! -L "$ROOT/dist/$t" ]] || { log "WARN: $t target is a symlink; skipping"; rm -rf -- "$stage"; continue; }
+            chown root:root "$ROOT/dist/$t"
+            chmod 0755 "$ROOT/dist/$t"
+            mv -f -- "$stage/dist"/* "$ROOT/dist/$t/"
             log "回填完成 $t"
         else
-            log "WARN: $t 回填失败（发行页可能已无该版本资产），清理半成品"
-            rm -rf "$ROOT/dist/$t"
+            log "WARN: $t 回填失败或校验不匹配，保留本站现有文件"
         fi
+        rm -rf -- "$stage"
     done
 }
 backfill_versions
@@ -165,13 +251,18 @@ for d in "$ROOT"/dist/v*; do
     [[ -s "$d/web-dist.tar.gz" ]] && continue
     url="${API}/releases/${v}/attach_files?filename=web-dist.tar.gz"
     alt="https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/download/${v}/web-dist.tar.gz"
-    if curl -fsSL -m 300 "$url" -o "$d/web-dist.tar.gz" \
-       || curl -fsSL -m 300 "$alt" -o "$d/web-dist.tar.gz"; then
+    stage="$(mktemp "$ROOT/.web-dist.XXXXXX")" || continue
+    sums="$(mktemp "$ROOT/.checksums.XXXXXX")" || { rm -f -- "$stage"; continue; }
+    if fetch_release_asset "$v" checksums.txt "$sums" \
+       && fetch_release_asset "$v" web-dist.tar.gz "$stage" \
+       && verify_release_asset "$sums" web-dist.tar.gz "$stage"; then
+        chmod 0644 "$stage"
+        mv -f -- "$stage" "$d/web-dist.tar.gz"
         log "synced(补) $v/web-dist.tar.gz"
     else
         log "WARN: $v 无 web-dist.tar.gz（该 tag 可能未发布前端包）"
-        rm -f "$d/web-dist.tar.gz"
     fi
+    rm -f -- "$stage" "$sums"
 done
 
 # ---- 清单重算（覆盖所有版本目录 + 安装器） ----

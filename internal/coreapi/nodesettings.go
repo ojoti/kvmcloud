@@ -324,6 +324,19 @@ func (a *API) DeletePublicIP(c *gin.Context) {
 		"SELECT set_config('app.tenant_id', $1, true)", p.TenantID.String()); err != nil {
 		return
 	}
+	var gatewayNodeID, ipState string
+	err = row(ctx, tx, query.Select("gateway_node_id", "state").
+		From("kvmcloud_core.public_ips").
+		Where(sq.Eq{"id": ipID.String(), "tenant_id": p.TenantID.String()}).
+		Suffix("FOR UPDATE"), &gatewayNodeID, &ipState)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && ipState != "active") {
+		fail(c, http.StatusNotFound, "public_ip_not_found")
+		return
+	}
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
 	res, err := exec(ctx, tx, query.Update("kvmcloud_core.public_ips").
 		Set("state", "disabled").
 		Where(sq.Eq{"id": ipID.String(), "tenant_id": p.TenantID.String(), "state": "active"}))
@@ -334,6 +347,52 @@ func (a *API) DeletePublicIP(c *gin.Context) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		fail(c, http.StatusNotFound, "public_ip_not_found")
 		return
+	}
+	// Disabling an address must also remove its live nftables mappings. Locking
+	// the IP row above serializes this against CreatePortForwarding, which takes
+	// the same row lock before accepting a new mapping.
+	var syncVMID string
+	err = row(ctx, tx, query.Select("n.vm_id::text").
+		From("kvmcloud_core.port_forwardings pf").
+		Join("kvmcloud_core.vm_nics n ON n.id = pf.nic_id").
+		Where(sq.Eq{"pf.public_ip_id": ipID.String(), "pf.tenant_id": p.TenantID.String()}).
+		Where("pf.state <> 'deleted'").OrderBy("pf.id").Limit(1), &syncVMID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		databaseError(c, err)
+		return
+	}
+	if err == nil {
+		taskID, eventID := uuid.New(), uuid.New()
+		payload, _, marshalErr := digestJSON(struct {
+			EventID uuid.UUID `json:"event_id"`
+			TaskID  uuid.UUID `json:"task_id"`
+			VMID    string    `json:"vm_id"`
+			Action  string    `json:"action"`
+		}{eventID, taskID, syncVMID, "sync"})
+		if marshalErr != nil {
+			fail(c, http.StatusInternalServerError, "serialization_failed")
+			return
+		}
+		writes := []sq.Sqlizer{
+			query.Update("kvmcloud_core.port_forwardings").
+				Set("state", "deleting").
+				Set("desired_version", sq.Expr("desired_version + 1")).
+				Where(sq.Eq{"public_ip_id": ipID.String(), "tenant_id": p.TenantID.String()}).
+				Where("state IN ('pending','active','error')"),
+			query.Insert("kvmcloud_core.tasks").
+				Columns("id", "tenant_id", "vm_id", "node_id", "kind").
+				Values(taskID.String(), p.TenantID.String(), syncVMID, gatewayNodeID, "vm.nat"),
+			query.Insert("kvmcloud_core.outbox_events").
+				Columns("id", "tenant_id", "task_id", "node_id", "subject", "payload").
+				Values(eventID.String(), p.TenantID.String(), taskID.String(), gatewayNodeID,
+					"kvmcloud.commands."+gatewayNodeID, string(payload)),
+		}
+		for _, write := range writes {
+			if _, err = exec(ctx, tx, write); err != nil {
+				databaseError(c, err)
+				return
+			}
+		}
 	}
 	if err = audit(ctx, tx, c, p, p.TenantID.String(), "public_ips.disable", "public_ip", ipID); err != nil {
 		databaseError(c, err)

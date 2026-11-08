@@ -40,7 +40,8 @@ ROLE="menu"
 VERSION="${KC_VERSION:-v0.9.5}"
 KC_MIRROR="${KC_MIRROR:-auto}"           # auto | gitee | github | cdn
 SWAP_MIRRORS=true
-CONTROL_ADDR=""; JOIN_TOKEN=""; NODE_NAME="$(hostname 2>/dev/null || echo node)"; NO_DEPS=false
+CONTROL_ADDR=""; JOIN_TOKEN=""; TOKEN_STDIN=false; CONTROL_HTTP_URL=""; CONTROL_CA_CERT=""; CONTROL_TLS_SERVER_NAME=""
+NODE_NAME="$(hostname 2>/dev/null || echo node)"; NO_DEPS=false
 NODE_ID=""; CLUSTER_ID=""
 LOCAL_PKG=""; LOCAL_SHA256=""     # 离线安装：显式指定包与摘要（不再信任 /tmp 同名文件）
 CPU_RATIO="4"; MEM_RATIO="1.5"; DISK_RATIO="2"; BW_RATIO="1"
@@ -63,7 +64,10 @@ usage() {
 
 选项:
   --control-addr ADDR   主控 gRPC 地址（agent 必填）
-  --token TOKEN         节点注册令牌（agent 必填；主控上 cat /etc/cloud/join-token）
+  --control-http-url URL 主控 HTTPS API 基址（远程可选，默认 https://<gRPC主机>:443）
+  --control-ca-cert PATH 私有 CA PEM 路径（远程 agent 使用；公有 CA 留空）
+  --control-tls-server-name NAME TLS 证书名称（CONTROL_ADDR 使用 IP/别名时配置）
+  --token-stdin         从隐藏终端提示或 stdin 读取节点注册令牌（agent 必填）
   --node-name NAME      节点名（默认 $(hostname)）
   --mirror SRC          下载通道：gitee | github | cdn（默认 auto 探测；海外入口 install-overseas.sh 默认 cdn）
   --local-pkg PATH      离线安装：使用本地发行包（必须同时给 --local-sha256）
@@ -83,7 +87,11 @@ while [[ $# -gt 0 ]]; do
         all-in-one|control|agent|deps) ROLE="$1"; shift ;;
         uninstall) ROLE="uninstall"; [[ -n "${2:-}" && "$2" != -* ]] && { UNINSTALL_TARGET="$2"; shift; }; shift ;;
         --control-addr) CONTROL_ADDR="$2"; shift 2 ;;
-        --token)        JOIN_TOKEN="$2"; shift 2 ;;
+        --control-http-url) CONTROL_HTTP_URL="$2"; shift 2 ;;
+        --control-ca-cert) CONTROL_CA_CERT="$2"; shift 2 ;;
+        --control-tls-server-name) CONTROL_TLS_SERVER_NAME="$2"; shift 2 ;;
+        --token)        die "不接受明文 --token 参数；请使用 --token-stdin" ;;
+        --token-stdin)  TOKEN_STDIN=true; shift ;;
         --node-name)    NODE_NAME="$2"; shift 2 ;;
         # 接入向导生成的命令会带这两个参数（core 节点身份）；agent.env 记录后
         # 由控制面按 hostname 关联，当前仅接受以避免"未知参数"退出。
@@ -107,10 +115,31 @@ done
 
 [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "版本号非法: $VERSION"
 case "$KC_MIRROR" in auto|gitee|github|cdn) ;; *) die "mirror 只支持 auto|gitee|github|cdn" ;; esac
+[[ ${#NODE_NAME} -le 255 && "$NODE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
+    die "节点名只能包含 1-255 位字母、数字、点、下划线和连字符，且不能以符号开头"
+uuid_re='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+[[ -z "$NODE_ID" || "$NODE_ID" =~ $uuid_re ]] || die "NODE_ID 必须是 UUID"
+[[ -z "$CLUSTER_ID" || "$CLUSTER_ID" =~ $uuid_re ]] || die "CLUSTER_ID 必须是 UUID"
+for ratio in "$CPU_RATIO" "$MEM_RATIO" "$DISK_RATIO" "$BW_RATIO"; do
+    [[ "$ratio" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "资源超开比必须是非负十进制数"
+done
 [[ "$(id -u)" -eq 0 ]] || die "请以 root 运行：curl -fsSL <url> -o /tmp/kvmcloud-install.sh && sudo bash /tmp/kvmcloud-install.sh ${ROLE}"
 
+if [[ "$ROLE" == "agent" ]]; then
+    [[ "$TOKEN_STDIN" == "true" ]] || die "agent 模式需要 --token-stdin；不要把令牌放在命令参数中"
+    if [[ -t 0 ]]; then
+        [[ -r /dev/tty ]] || die "无法读取终端；请通过 stdin 安全传入令牌"
+        IFS= read -r -s -p "JOIN_TOKEN: " JOIN_TOKEN </dev/tty || die "读取 JOIN_TOKEN 失败"
+        printf '\n' >/dev/tty
+    else
+        IFS= read -r JOIN_TOKEN || [[ -n "$JOIN_TOKEN" ]] || die "stdin 中没有 JOIN_TOKEN"
+    fi
+    [[ "$JOIN_TOKEN" =~ ^[A-Za-z0-9._~+/=-]{1,512}$ ]] ||
+        die "JOIN_TOKEN 为空、过长或包含不支持的字符（允许 1-512 位字母、数字及 ._~+/=-）"
+fi
+
 # ---------------- 基础探测 ----------------
-command -v curl >/dev/null || command -v wget >/dev/null || die "需要 curl 或 wget"
+command -v curl >/dev/null || die "需要 curl（必须支持 HTTPS-only 重定向校验）"
 
 http_probe() { # $1=url → 0=可达
     if command -v curl >/dev/null; then curl -m 3 -fsSI "$1" >/dev/null 2>&1
@@ -118,14 +147,10 @@ http_probe() { # $1=url → 0=可达
 }
 
 fetch() { # $1=url $2=dest（仅 https，由调用方保证主机白名单）
-    if command -v curl >/dev/null; then
-        # --proto/--proto-redir 双约束：初始请求与所有重定向都必须是 https，
-        # 防止 30x 降级到明文 HTTP（C-05 的横向问题）。
-        curl -fsSL --proto '=https' --proto-redir '=https' \
-            --retry 3 --connect-timeout 10 -o "$2" "$1"
-    else
-        wget -q --https-only -T 20 -t 3 -O "$2" "$1"
-    fi
+    # --proto/--proto-redir 双约束：初始请求与所有重定向都必须是 https，
+    # 防止 30x 降级到明文 HTTP。GNU Wget 的 --https-only 不提供同等保证。
+    curl -fsSL --proto '=https' --proto-redir '=https' \
+        --retry 3 --connect-timeout 10 -o "$2" "$1"
 }
 
 # 下载通道：gitee（国内快）/ github / cdn（海外自建分发站）；auto 优先探测 gitee，不通回退 github。
@@ -270,6 +295,8 @@ provision_database() {
     local i
     for i in 1 2 3 4 5 6 7 8 9 10; do pg_isready -h 127.0.0.1 -q && break; sleep 1; done
     [[ -z "$DB_PASSWORD" ]] && DB_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 24)"
+    [[ "$DB_PASSWORD" =~ ^[A-Za-z0-9._~-]{16,128}$ ]] ||
+        die "数据库口令必须为 16-128 位 URL 安全字符（字母、数字、. _ ~ -）"
     if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='kvmcloud'" 2>/dev/null | grep -q 1; then
         sudo -u postgres psql -qc "CREATE ROLE kvmcloud LOGIN PASSWORD '${DB_PASSWORD}' CREATEDB CREATEROLE" >/dev/null
     else
@@ -378,6 +405,39 @@ fetch_binary() {
     trap 'rm -rf "'"$workdir"'"' EXIT
     tmp="$workdir/kvmcloud-${name}-${VERSION}.tar.gz"
 
+    validate_tarball() {
+        local archive="$1" expected="$2"
+        local listing
+        # Validate every member before extraction.  GNU tar's
+        # --no-same-owner/--no-same-permissions do not prevent absolute paths
+        # or parent-directory traversal.
+        listing="$(tar -tzf "$archive")" ||
+            die "发行包无法读取，拒绝解包：$archive"
+        if grep -Eq '(^/|(^|/)\.\.(/|$))' <<<"$listing"; then
+            die "发行包包含非法路径成员，拒绝解包：$archive"
+        fi
+        [[ "$(grep -Fxc "$expected" <<<"$listing")" == 1 ]] ||
+            die "发行包缺少预期二进制：$expected"
+    }
+
+    install_tar_binary() {
+        local archive="$1" expected="$2" extracted="$workdir/$expected" staged magic
+        validate_tarball "$archive" "$expected"
+        # Extract only the named entry as data into the private work directory.
+        # This avoids honoring archive paths, links, ownership, or permissions.
+        tar -xOzf "$archive" "$expected" >"$extracted" ||
+            die "无法从发行包提取二进制：$expected"
+        magic="$(od -An -tx1 -N4 "$extracted" | tr -d ' \n')"
+        [[ "$magic" == "7f454c46" ]] || die "发行包目标不是 ELF 二进制：$expected"
+        staged="$(mktemp "/usr/local/bin/.kvmcloud-${name}.XXXXXX")" || die "无法创建二进制暂存文件"
+        if ! cp -- "$extracted" "$staged"; then
+            rm -f -- "$staged"
+            die "无法暂存二进制：$expected"
+        fi
+        chmod 0755 "$staged"
+        mv -f -- "$staged" "/usr/local/bin/kvmcloud-${name}"
+    }
+
     # 离线安装：必须显式 --local-pkg 指定包 + --local-sha256 指定摘要。
     # 历史实现会无条件信任 /tmp/kvmcloud-<name>-<version>.tar.gz：
     # /tmp 是 1777，文件名可预测，任何本地低权用户预先放置同名包即可在
@@ -386,19 +446,17 @@ fetch_binary() {
         [[ -f "$LOCAL_PKG" ]] || die "本地包不存在：$LOCAL_PKG"
         [[ -n "$LOCAL_SHA256" ]] || die "使用 --local-pkg 必须同时提供 --local-sha256（离线包同样要校验）"
         [[ "$LOCAL_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "--local-sha256 必须是 64 位小写十六进制"
+        # Hash and extract the same private copy. Reopening the caller-controlled
+        # path after hashing would permit replacement between verification/use.
+        local local_archive="$workdir/local-package.tar.gz"
+        cp -- "$LOCAL_PKG" "$local_archive" || die "无法复制本地包到私有临时目录"
         local actual
-        actual="$(sha256sum "$LOCAL_PKG" | awk '{print $1}')"
+        actual="$(sha256sum "$local_archive" | awk '{print $1}')"
         [[ "$actual" == "$LOCAL_SHA256" ]] || die "本地包 sha256 校验失败：$LOCAL_PKG"
         info "本地包 sha256 校验通过"
-        # tar 安全解包：拒绝绝对路径/父目录穿越；不还原属主。
-        if ! tar -xzf "$LOCAL_PKG" -C /usr/local/bin/ \
-                --no-same-owner --no-same-permissions 2>/dev/null; then
-            # 旧版 tar 不支持上述选项时回退，但先做成员名检查。
-            tar -tzf "$LOCAL_PKG" | grep -qE '(^/|(^|/)\.\.(/|$))' \
-                && die "本地包包含非法路径成员，拒绝解包"
-            tar -xzf "$LOCAL_PKG" -C /usr/local/bin/
-        fi
-        chmod 0755 "/usr/local/bin/kvmcloud-${name}"
+        install_tar_binary "$local_archive" "kvmcloud-${name}"
+        rm -rf -- "$workdir"
+        trap - EXIT
         return 0
     fi
 
@@ -406,8 +464,9 @@ fetch_binary() {
         info "下载 kvmcloud-${name}（${ch}）"
         if fetch "$(release_asset_url "$name" "$ch")" "$tmp" \
             && verify_checksum "kvmcloud-${name}_linux_${ARCH}.tar.gz" "$tmp" "$ch" \
-            && tar -xzf "$tmp" -C /usr/local/bin/; then
-            chmod 0755 "/usr/local/bin/kvmcloud-${name}"
+            && install_tar_binary "$tmp" "kvmcloud-${name}"; then
+            rm -rf -- "$workdir"
+            trap - EXIT
             return 0
         fi
         rm -f "$tmp"
@@ -418,22 +477,30 @@ fetch_binary() {
 
 # ---------------- 内联配置与 systemd 单元（独立执行无仓库依赖） ----------------
 pick_http_port() {
-    # 随机 HTTP 端口（20000-29000）：面板不落常见扫描列表；重装时保留旧值。
-    # 显式 CONTROL_HTTP_ADDR 环境变量覆盖；8080 固定值用 KC_HTTP_PORT=8080。
-    if [[ -n "${CONTROL_HTTP_ADDR:-}" ]]; then echo "$CONTROL_HTTP_ADDR"; return; fi
-    if [[ -n "${KC_HTTP_PORT:-}" ]]; then echo ":${KC_HTTP_PORT}"; return; fi
-    if [[ -f /etc/cloud/control.env ]] && grep -q '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env; then
-        grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2
-        return
+    # HTTP is loopback-only; remote console and Agent traffic must use HTTPS.
+    local addr=""
+    if [[ -n "${CONTROL_HTTP_ADDR:-}" ]]; then
+        addr="$CONTROL_HTTP_ADDR"
+    elif [[ -n "${KC_HTTP_PORT:-}" ]]; then
+        addr="127.0.0.1:${KC_HTTP_PORT}"
+    elif [[ -f /etc/cloud/control.env ]] && grep -q '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env; then
+        addr="$(grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2)"
+    else
+        addr="127.0.0.1:$((20000 + RANDOM % 9001))"
     fi
-    echo ":$((20000 + RANDOM % 9001))"
+    # Migrate prior wildcard-only forms to loopback; reject all other interfaces.
+    if [[ "$addr" =~ ^:([0-9]+)$ ]]; then addr="127.0.0.1:${BASH_REMATCH[1]}"; fi
+    if [[ ! "$addr" =~ ^(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$ ]]; then
+        die "CONTROL_HTTP_ADDR 必须绑定 loopback（如 127.0.0.1:8080）；远程访问请配置 HTTPS"
+    fi
+    echo "$addr"
 }
 
 write_control_env() {
     mkdir -p /etc/cloud /var/log/cloud
     # 目录本身也收紧（默认 mkdir 是 0755，即使文件 0600，文件名与存在性仍可枚举）。
     chmod 0700 /etc/cloud 2>/dev/null || true
-    local console_token installer_sha admin_password
+    local console_token admin_password
     # 控制台令牌：与 provision_database 的口令生成同源同形（0600 env 内）。
     console_token="$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 48)"
     # 初始管理员密码（v0.6.0 登录体系）：主控启动时惰性建号 admin。
@@ -442,11 +509,17 @@ write_control_env() {
     if [[ -f /etc/cloud/control.env ]] && grep -q '^ADMIN_PASSWORD=' /etc/cloud/control.env; then
         admin_password="$(grep '^ADMIN_PASSWORD=' /etc/cloud/control.env | head -1 | cut -d= -f2-)"
     fi
-    # 安装器自校验和：两步式下载时 $0 即下载文件（与 verify_checksum 同源）。
-    installer_sha="$(sha256sum "$0" | awk '{print $1}')"
-    if [[ ! "$installer_sha" =~ ^[0-9a-f]{64}$ ]]; then installer_sha=""; fi
+    local dsn_re='^postgres(ql)?://[^[:space:]]+$' backslash=$'\\' double_quote='"' single_quote="'"
+    [[ "${DATABASE_URL:-}" =~ $dsn_re ]] &&
+        [[ "$DATABASE_URL" != *"$backslash"* && "$DATABASE_URL" != *"$double_quote"* &&
+           "$DATABASE_URL" != *"$single_quote"* ]] ||
+        die "DATABASE_URL 必须是单行 PostgreSQL URI（特殊字符需 URL 编码）"
+    [[ "${CONTROL_JOIN_TOKEN:-}" =~ ^[A-Za-z0-9._~+/=-]{1,512}$ ]] ||
+        die "CONTROL_JOIN_TOKEN 格式非法"
+    [[ "$admin_password" =~ ^[A-Za-z0-9._~!@%+=:-]{8,128}$ ]] ||
+        die "ADMIN_PASSWORD 必须为 8-128 位安全字符"
     local http_addr; http_addr="$(pick_http_port)"
-    cat > /etc/cloud/control.env <<EOF
+    write_private_file /etc/cloud/control.env <<EOF
 # kvmcloud-control 配置（0600；由安装器生成，含凭据勿提交）
 DATABASE_URL=${DATABASE_URL}
 CONTROL_JOIN_TOKEN=${CONTROL_JOIN_TOKEN}
@@ -460,8 +533,8 @@ CONTROL_GRPC_ADDR=:9443
 # 修改密码用：kvmcloud-control passwd <用户名> <新密码>（旧会话全体失效）。
 ADMIN_USERNAME=admin
 ADMIN_PASSWORD=${admin_password}
-# 内置 HTTPS（可选）：配好证书路径后取消注释，外部续期后热生效无需重启；
-# 也可以不做任何配置，稍后在控制台「系统设置」页上传证书（效果相同）。
+# HTTP 只监听 loopback；远程控制台及 Agent 必须走 HTTPS。
+# 证书可用 env 配置，或经本机/SSH 隧道访问控制台后上传；gRPC 远端复用同一证书。
 #CONTROL_TLS_CERT=/etc/cloud/tls/panel.example.com.fullchain.pem
 #CONTROL_TLS_KEY=/etc/cloud/tls/panel.example.com.key
 #CONTROL_HTTPS_ADDR=:443
@@ -474,29 +547,39 @@ NODE_WATCHDOG_INTERVAL=30s
 KVMCLOUD_CONSOLE_TOKEN=${console_token}
 KVMCLOUD_CORE_MIGRATE=true
 REDIS_URL=redis://127.0.0.1:6379
-INSTALLER_URL=https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh
-INSTALLER_SHA256=${installer_sha}
 EOF
-    chmod 0600 /etc/cloud/control.env
-    require_private_perms /etc/cloud/control.env
 }
 
 write_agent_env() { # $1=control_addr $2=join_token $3=control_http_url（可空）
     mkdir -p /etc/cloud /var/log/cloud /var/lib/kvmcloud
-    # 控制面 HTTP 地址（v0.9.6，M-14）：Agent 的命令/建机通道走 HTTP，
-    # 历史上不写此行时 Agent 从 gRPC 地址猜 http://<host>:8080 —— 而安装器
-    # 的 HTTP 端口是随机的，通道从来就不通。本机安装必写真实地址；
-    # 远程节点由接入命令或运维显式提供（KC_CONTROL_HTTP_URL）。
-    local http_line=""
-    if [[ -n "${KC_CONTROL_HTTP_URL:-}" ]]; then
-        http_line="CONTROL_HTTP_ADDR=${KC_CONTROL_HTTP_URL}"
-    elif [[ -n "$3" ]]; then
-        http_line="CONTROL_HTTP_ADDR=$3"
+    [[ "$1" =~ ^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}$ ]] || die "CONTROL_ADDR 必须是 host:port"
+    # Local all-in-one uses loopback HTTP; remote nodes use a verified HTTPS URL.
+    local http_line="" ca_line="" tls_name_line="" http_url="${CONTROL_HTTP_URL:-${KC_CONTROL_HTTP_URL:-}}"
+    [[ -n "$3" || -n "$http_url" ]] && http_url="${http_url:-$3}"
+    if [[ -n "$http_url" ]]; then
+        if [[ ! "$http_url" =~ ^https://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?$ ]] &&
+            [[ ! "$http_url" =~ ^http://(localhost|127\.0\.0\.1)(:[0-9]{1,5})?$ ]] &&
+            [[ ! "$http_url" =~ ^http://\[::1\](:[0-9]{1,5})?$ ]]; then
+            die "Agent 控制面 URL 必须为 HTTPS（loopback 可用 HTTP）"
+        fi
+        http_line="CONTROL_HTTP_ADDR=${http_url}"
     fi
-    cat > /etc/cloud/agent.env <<EOF
+    local ca_cert="${CONTROL_CA_CERT:-${KC_CONTROL_CA_CERT:-}}"
+    if [[ -n "$ca_cert" ]]; then
+        [[ "$ca_cert" =~ ^/[A-Za-z0-9._/-]+$ && -r "$ca_cert" ]] || die "私有 CA 文件必须是可读的安全绝对路径"
+        ca_line="AGENT_TLS_CA_CERT=${ca_cert}"
+    fi
+    local tls_server_name="${CONTROL_TLS_SERVER_NAME:-${KC_CONTROL_TLS_SERVER_NAME:-}}"
+    if [[ -n "$tls_server_name" ]]; then
+        [[ "$tls_server_name" =~ ^[A-Za-z0-9.-]+$ ]] || die "TLS server name 格式非法"
+        tls_name_line="AGENT_TLS_SERVER_NAME=${tls_server_name}"
+    fi
+    write_private_file /etc/cloud/agent.env <<EOF
 # kvmcloud-agent 配置（0600；由安装器生成）
 CONTROL_ADDR=$1
 ${http_line}
+${ca_line}
+${tls_name_line}
 JOIN_TOKEN=$2
 NODE_NAME=${NODE_NAME}
 # 接入向导下发的 core 节点身份（可选；控制面按 hostname 关联，留空亦可）
@@ -516,15 +599,14 @@ AGENT_BRIDGE=virbr0
 MEM_BALLOON_ENABLED=false
 KSM_ENABLED=false
 EOF
-    chmod 0600 /etc/cloud/agent.env
-    require_private_perms /etc/cloud/agent.env
 }
 
 # control_http_url 本机控制面的 HTTP 基址（从 control.env 读取端口）。
 control_http_url() {
-    local port
+    local port addr
     if [[ -f /etc/cloud/control.env ]] && grep -q '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env; then
-        port="$(grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2 | sed 's/^[:a-zA-Z]*//')"
+        addr="$(grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2)"
+        port="${addr##*:}"
     fi
     [[ -n "$port" ]] || return 0
     echo "http://127.0.0.1:${port}"
@@ -601,6 +683,26 @@ require_private_perms() { # $1=path
     die "凭据文件权限无法收紧到 0600：$p（当前 ${mode:-unknown}）"
 }
 
+# write_private_file writes through a same-directory 0600 temporary file and
+# atomically replaces the destination.  This avoids exposing an existing
+# 0644 credential file while it is being rewritten during upgrades.
+write_private_file() { # stdin -> $1
+    local path="$1" dir tmp
+    dir="${path%/*}"
+    [[ "$dir" == "$path" ]] && dir="."
+    mkdir -p -- "$dir"
+    [[ ! -L "$dir" ]] || die "凭据目录不能是符号链接：$dir"
+    chown root:root "$dir" && chmod 0700 "$dir" || die "无法保护凭据目录：$dir"
+    tmp="$(mktemp "$dir/.kvmcloud-secret.XXXXXX")" || die "无法创建临时凭据文件：$path"
+    chmod 0600 "$tmp"
+    if ! cat >"$tmp"; then
+        rm -f -- "$tmp"
+        die "写入凭据文件失败：$path"
+    fi
+    mv -f -- "$tmp" "$path"
+    require_private_perms "$path"
+}
+
 # ---------------- control 侧 ----------------
 install_control() {
     [[ "$NO_DEPS" == false ]] && install_deps_control
@@ -611,16 +713,15 @@ install_control() {
     if [[ -z "${CONTROL_JOIN_TOKEN:-}" ]]; then
         CONTROL_JOIN_TOKEN="$(head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 40)"
         info "已生成注册令牌 /etc/cloud/join-token"
-        echo -n "${CONTROL_JOIN_TOKEN}" > /etc/cloud/join-token
-        chmod 0600 /etc/cloud/join-token
-        require_private_perms /etc/cloud/join-token
+        printf '%s' "${CONTROL_JOIN_TOKEN}" | write_private_file /etc/cloud/join-token
     fi
     write_control_env
     write_systemd_units
     systemctl enable --now cloud-control
     sleep 2
     systemctl is-active --quiet cloud-control || { journalctl -u cloud-control --no-pager | tail -20; die "控制面启动失败"; }
-    HTTP_PORT="$(grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2 | sed 's/^[:a-zA-Z]*//')"
+    local http_addr; http_addr="$(grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2)"
+    HTTP_PORT="${http_addr##*:}"
     info "控制面就绪：HTTP ${HTTP_PORT:-8080}  gRPC :9443"
 }
 
@@ -651,12 +752,15 @@ install_agent_remote() {
 print_summary() {
     local ip; ip=$(primary_ip)
     local port="8080" ui_path=""
-    [[ -f /etc/cloud/control.env ]] && \
-        port="$(grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2 | sed 's/^[:a-zA-Z]*//')"
+    if [[ -f /etc/cloud/control.env ]]; then
+        local http_addr
+        http_addr="$(grep '^CONTROL_HTTP_ADDR=' /etc/cloud/control.env | head -1 | cut -d= -f2)"
+        [[ -n "$http_addr" ]] && port="${http_addr##*:}"
+    fi
     [[ -z "$port" ]] && port="8080"
     [[ -f /var/lib/kvmcloud/control-ui-path ]] && \
         ui_path="$(cat /var/lib/kvmcloud/control-ui-path 2>/dev/null)"
-    local base_url="http://${ip}:${port}"
+    local base_url="http://127.0.0.1:${port}"
     [[ -n "$ui_path" ]] && base_url="${base_url}${ui_path}/"
     echo
     echo "${CYAN}──────────────────────────────────────────────────────────${NC}"
@@ -664,26 +768,23 @@ print_summary() {
     echo "${CYAN}──────────────────────────────────────────────────────────${NC}"
     case "$ROLE" in
         control)
-            echo "  控制台入口 : ${GREEN}${base_url}${NC}   （浏览器打开，账号密码登录）"
+            echo "  控制台入口 : ${GREEN}${base_url}${NC}   （仅本机；远程请用 SSH 隧道或配置 HTTPS）"
             echo "  初始账号   : admin（密码见 /etc/cloud/control.env 的 ADMIN_PASSWORD）"
             [[ -n "$ui_path" ]] && echo "  入口找回   : cat /var/lib/kvmcloud/control-ui-path（隐身路径，/ 不再直接出面板）"
             echo "  健康检查   : curl http://127.0.0.1:${port}/healthz"
             echo "  gRPC 接入  : ${ip}:9443"
+            echo "  远程节点   : 需先配置有效 TLS 证书，并使用证书域名接入；远端明文会被拒绝"
             echo "  数据库     : $(mask_url "${DATABASE_URL:-<沿用 control.env>}")"
             echo "  注册令牌   : /etc/cloud/join-token（节点接入用，0600）"
-            echo "  添加节点   : curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh \\"
-            echo "                 -o /tmp/kc-agent.sh && sudo bash /tmp/kc-agent.sh agent \\"
-            echo "                 --control-addr ${ip}:9443 --token \$(cat /etc/cloud/join-token)"
+            echo "  添加节点   : curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kc-agent.sh"
+            echo "                 sudo bash /tmp/kc-agent.sh agent --control-addr CONTROL_TLS_DOMAIN:9443 --control-http-url https://CONTROL_TLS_DOMAIN --token-stdin"
             echo "  服务管理   : systemctl status cloud-control"
             echo
-            echo "  ${YELLOW}启用 HTTPS：${NC}"
-            echo "    方式一：控制台「系统设置」上传证书（热生效）："
-            echo "      浏览器打开 ${base_url} → 系统设置 → 上传证书 + 域名"
-            echo "    方式二：/etc/cloud/control.env 配置 CONTROL_TLS_CERT / CONTROL_TLS_KEY"
-            echo "      后 systemctl restart cloud-control（后续续期热生效无需再重启）"
+            echo "  配置 HTTPS：${NC}先经 SSH 隧道访问本机控制台并上传证书，或设置"
+            echo "    CONTROL_TLS_CERT / CONTROL_TLS_KEY；有效证书启用远程控制台和 Agent TLS。"
             ;;
         all-in-one)
-            echo "  控制台入口 : ${GREEN}${base_url}${NC}   （浏览器打开，账号密码登录）"
+            echo "  控制台入口 : ${GREEN}${base_url}${NC}   （仅本机；远程请用 SSH 隧道或配置 HTTPS）"
             echo "  初始账号   : admin（密码见 /etc/cloud/control.env 的 ADMIN_PASSWORD）"
             [[ -n "$ui_path" ]] && echo "  入口找回   : cat /var/lib/kvmcloud/control-ui-path（隐身路径，/ 不再直接出面板）"
             echo "  健康检查   : curl http://127.0.0.1:${port}/healthz"
@@ -694,8 +795,8 @@ print_summary() {
             echo "             2) 节点就绪检查：curl -s http://127.0.0.1:${port}/api/v1/nodes"
             echo "  服务管理   : systemctl status cloud-control cloud-agent"
             echo
-            echo "  ${YELLOW}启用 HTTPS：${NC}控制台「系统设置」上传证书（热生效），"
-            echo "    或 /etc/cloud/control.env 配置 CONTROL_TLS_CERT/CONTROL_TLS_KEY 后重启。"
+            echo "  ${YELLOW}远程访问：${NC}HTTP 与 gRPC 明文仅限本机；经 SSH 隧道上传有效 TLS 证书，"
+            echo "    或配置 CONTROL_TLS_CERT/CONTROL_TLS_KEY。远端 Agent 使用证书域名和 HTTPS。"
             ;;
         agent)
             echo "  节点名     : ${NODE_NAME}"
@@ -742,7 +843,7 @@ case "${ROLE}" in
         print_summary
         ;;
     agent)
-        [[ -n "${CONTROL_ADDR}" && -n "${JOIN_TOKEN}" ]] || die "agent 模式需 --control-addr 和 --token（主控上 cat /etc/cloud/join-token 获取）"
+        [[ -n "${CONTROL_ADDR}" && -n "${JOIN_TOKEN}" ]] || die "agent 模式需 --control-addr 和 --token-stdin"
         swap_mirrors
         install_agent_remote
         print_summary

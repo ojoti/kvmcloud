@@ -2,10 +2,7 @@ package coreapi
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,17 +10,11 @@ import (
 	"regexp"
 	"time"
 
-	sq "github.com/Masterminds/squirrel"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
 
 const joinTTL = 10 * time.Minute
-
-type InstallTokenRequest struct {
-	ClusterID          uuid.UUID `json:"cluster_id"`
-	ExpectedSPKISHA256 string    `json:"expected_spki_sha256"`
-}
 
 type JoinClaims struct {
 	IssuanceID         uuid.UUID `json:"issuance_id"`
@@ -42,103 +33,16 @@ func tokenKey(token string) string {
 	return "kvmcloud:join:v1:" + hex.EncodeToString(sum[:])
 }
 
-// GenerateInstallToken never accepts host passwords, SSH keys or remote commands.
-// It returns a command string for a human to run; no process is started here.
+// GenerateInstallToken stays disabled until the generated credential is accepted
+// by both gRPC registration and HTTP enrollment with the same node binding.
 func (a *API) GenerateInstallToken(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.Header("Pragma", "no-cache")
 	c.Header("Referrer-Policy", "no-referrer")
-	if a.InstallerURL == "" || a.InstallerSHA256 == "" {
-		fail(c, http.StatusServiceUnavailable, "installer_not_configured")
+	if _, ok := principal(c, "nodes:enroll", false); !ok {
 		return
 	}
-	p, ok := principal(c, "nodes:enroll", false)
-	if !ok {
-		return
-	}
-	// 忽略 Idempotency-Key（不拒绝）：签发路径不参与幂等缓存，安装令牌每次
-	// 现生成，不存在"缓存后重放密钥"的可能。同 Login 的历史 400 已移除。
-	var request InstallTokenRequest
-	if !strictJSON(c, &request) {
-		return
-	}
-	if request.ClusterID == uuid.Nil ||
-		request.ExpectedSPKISHA256 != "" && !fingerprint.MatchString(request.ExpectedSPKISHA256) {
-		fail(c, http.StatusUnprocessableEntity, "invalid_enrollment")
-		return
-	}
-	secret := make([]byte, 32)
-	if _, err := rand.Read(secret); err != nil {
-		fail(c, http.StatusServiceUnavailable, "entropy_unavailable")
-		return
-	}
-	token := base64.RawURLEncoding.EncodeToString(secret)
-	claims := JoinClaims{
-		IssuanceID: uuid.New(), NodeID: uuid.New(), ClusterID: request.ClusterID,
-		ExpectedSPKISHA256: request.ExpectedSPKISHA256, ExpiresAt: a.Now().UTC().Add(joinTTL),
-	}
-	encoded, err := json.Marshal(claims)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "serialization_failed")
-		return
-	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
-	defer cancel()
-	tx, err := a.AdminDB.BeginTx(ctx, &sql.TxOptions{})
-	if err != nil {
-		databaseError(c, err)
-		return
-	}
-	defer tx.Rollback()
-	var clusterID string
-	err = row(ctx, tx, query.Select("id").From("kvmcloud_core.clusters").
-		Where(sq.Eq{"id": request.ClusterID.String()}), &clusterID)
-	if errors.Is(err, sql.ErrNoRows) {
-		fail(c, http.StatusNotFound, "cluster_not_found")
-		return
-	}
-	if err != nil {
-		databaseError(c, err)
-		return
-	}
-	sum := sha256.Sum256([]byte(token))
-	var expected any
-	if request.ExpectedSPKISHA256 != "" {
-		expected = request.ExpectedSPKISHA256
-	}
-	_, err = exec(ctx, tx, query.Insert("kvmcloud_core.node_join_issuances").
-		Columns("id", "cluster_id", "node_id", "issued_by", "token_sha256", "expected_spki_sha256", "expires_at").
-		Values(claims.IssuanceID.String(), clusterID, claims.NodeID.String(),
-			p.ID.String(), sum[:], expected, claims.ExpiresAt))
-	if err == nil {
-		err = audit(ctx, tx, c, p, nil, "nodes.install-token", "node", claims.NodeID)
-	}
-	if err != nil {
-		databaseError(c, err)
-		return
-	}
-	if err = tx.Commit(); err != nil {
-		databaseError(c, err)
-		return
-	}
-	// Persist issuance/audit before exposing a usable token. A crash/cache
-	// failure can leave an unusable issuance, never an unaudited credential.
-	stored, err := a.Redis.SetNX(ctx, tokenKey(token), string(encoded), joinTTL)
-	if err != nil || !stored {
-		fail(c, http.StatusServiceUnavailable, "enrollment_unavailable")
-		return
-	}
-	// Config URL/digest and base64url token are all restricted alphabets.
-	// Verify the installer BEFORE executing it, in a fresh private directory.
-	command := `d="$(mktemp -d)" && curl --fail --silent --show-error --proto '=https' --tlsv1.2 '` +
-		a.InstallerURL + `' -o "$d/install.sh" && printf '%s  %s\n' '` + a.InstallerSHA256 +
-		`' "$d/install.sh" | sha256sum --check --status && sudo bash "$d/install.sh" --token '` + token +
-		`' --node-id '` + claims.NodeID.String() + `' --cluster-id '` + claims.ClusterID.String() + `'`
-	c.JSON(http.StatusCreated, gin.H{
-		"issuance_id": claims.IssuanceID, "node_id": claims.NodeID,
-		"cluster_id": claims.ClusterID, "expires_at": claims.ExpiresAt,
-		"install_command": command,
-	})
+	fail(c, http.StatusServiceUnavailable, "install_token_enrollment_unavailable")
 }
 
 // Do not implement consume as GET then DEL: two control-plane replicas race.
@@ -153,10 +57,9 @@ redis.call('DEL', KEYS[1])
 return raw
 `
 
-// ConsumeJoinToken is called ONLY by the gRPC bootstrap service after TLS
-// server authentication, CSR signature validation and key proof-of-possession.
-// The service must ALSO atomically claim node_join_issuances.consumed_at and
-// persist the node/SPKI before certificate issuance (see the design document).
+// ConsumeJoinToken is not wired to registration yet. Keep issuance disabled
+// until registration can supply and persist the matching node identity and TLS
+// proof before consuming the token.
 func (a *API) ConsumeJoinToken(ctx context.Context, token string, nodeID, clusterID uuid.UUID, spkiSHA256 string) (*JoinClaims, error) {
 	if !joinTokenFormat.MatchString(token) || nodeID == uuid.Nil || clusterID == uuid.Nil ||
 		!fingerprint.MatchString(spkiSHA256) {

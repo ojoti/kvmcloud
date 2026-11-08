@@ -1,6 +1,8 @@
 package agentlib
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,8 +24,21 @@ func (s *scriptRunner) Run(name string, args ...string) (string, error) {
 	if err, ok := s.errs[joined]; ok {
 		return "", err
 	}
+	// curl --output <dst>：写出固定内容（配合 fixture 的 SHA256 断言）。
+	if name == "curl" {
+		for i, a := range args {
+			if a == "--output" && i+1 < len(args) {
+				if werr := os.WriteFile(args[i+1], []byte(fakeImageBytes), 0o644); werr != nil {
+					return "", werr
+				}
+			}
+		}
+	}
 	return s.outs[joined], nil
 }
+
+// fakeImageBytes 假镜像内容（下载桩写出；fixture 的 SHA256 与之对应）。
+var fakeImageBytes = []byte("fake-image-bytes-for-tests")
 
 func (s *scriptRunner) count(prefix string) int {
 	n := 0
@@ -57,12 +72,14 @@ func reinstallFixture(t *testing.T) (Provisioner, *ImagePipeline, *scriptRunner,
 	}
 	fake := &scriptRunner{outs: map[string]string{"virsh domstate kvmcloud-aaaa-bbbb": "shut off"}}
 	p := &Provisioner{R: fake, DataDir: dir}
-	img := &ImagePipeline{R: fake, DataDir: filepath.Join(dir, "images")}
+	// DNS 桩：下载主机校验（M-09）会真实解析 allowlist 域名，测试注入公网结果。
+	img := &ImagePipeline{R: fake, DataDir: filepath.Join(dir, "images"), LookupIPAddr: publicDNS}
 	spec := ReinstallSpec{
 		VMID: "aaaa-bbbb",
 		Image: ReinstallImageSource{
 			URL: "https://mirror.example/images/ubuntu.qcow2", Format: "qcow2", OSType: "linux",
 			AllowDomains: []string{"mirror.example"}, Ready: true,
+			SHA256: fmt.Sprintf("%x", sha256.Sum256(fakeImageBytes)),
 		},
 		RootDiskGIB: 20,
 	}

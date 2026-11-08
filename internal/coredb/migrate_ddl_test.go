@@ -20,7 +20,8 @@ func TestAllDDLFilesReadableEveryFileMustExist(t *testing.T) {
 		"001_schema.sql", "002_roles.sql", "003_images.sql",
 		"004_worker_grants.sql", "005_console_settings.sql", "006_identity.sql",
 		"007_api_keys.sql", "008_node_network.sql", "009_network_align.sql",
-		"010_platform_read.sql",
+		"010_platform_read.sql", "011_node_credentials.sql",
+		"012_topup_integrity.sql", "013_recycle_purge.sql",
 	}
 	for _, f := range files {
 		b, err := ddl.ReadFile(f)
@@ -92,5 +93,29 @@ func TestEmbedCoversAllDiskMigrations(t *testing.T) {
 		if !want[name] {
 			t.Errorf("embed FS 里的 %s 不在磁盘上（陈旧产物？）", name)
 		}
+	}
+}
+
+func TestRecyclePurgeMigrationIsOneTimeAndNodeScoped(t *testing.T) {
+	sqlText, err := ddl.ReadFile("013_recycle_purge.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(sqlText)
+	for _, required := range []string{
+		"migration.013_recycle_purge",
+		"CREATE POLICY command_worker_node_scope",
+		"AS RESTRICTIVE FOR ALL TO kvmcloud_core_command_worker",
+		"node_id = nullif(current_setting('app.node_id', true), '')::uuid",
+		"command_worker_node_public_ips",
+		"command_worker_node_vm_nics",
+		"command_worker_node_port_forwardings",
+	} {
+		if !strings.Contains(script, required) {
+			t.Errorf("recycle purge migration missing %q", required)
+		}
+	}
+	if strings.Contains(script, "OR tenant_id = nullif(current_setting('app.tenant_id'") {
+		t.Fatal("worker VM scope must not permit tenant-only access")
 	}
 }

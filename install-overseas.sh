@@ -14,6 +14,7 @@
 # 安全约束: 仅 https 白名单主机；校验失败即拒绝执行（fail closed）。
 # ============================================================================
 set -euo pipefail
+umask 077
 
 RED=$'\e[31m'; GREEN=$'\e[32m'; NC=$'\e[0m'
 die()  { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
@@ -22,8 +23,11 @@ info() { echo "${GREEN}[INFO]${NC} $*"; }
 BASE="${KC_CDN_BASE:-https://cdn.kvm.mianyun.cloud}"
 VERSION="${KC_VERSION:-v0.9.5}"
 [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "版本号非法: $VERSION"
+[[ "$BASE" =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[^?#]*)?$ ]] \
+    || die "KC_CDN_BASE 必须是 https:// 主机地址"
+BASE="${BASE%/}"
 
-command -v curl >/dev/null || command -v wget >/dev/null || die "需要 curl 或 wget"
+command -v curl >/dev/null || die "需要 curl（必须支持 HTTPS-only 重定向校验）"
 command -v sha256sum >/dev/null || die "需要 sha256sum"
 
 TMP="$(mktemp /tmp/kvmcloud-install.XXXXXX.sh)"
@@ -31,11 +35,7 @@ SUMS="$(mktemp /tmp/kvmcloud-sums.XXXXXX.txt)"
 trap 'rm -f "$TMP" "$SUMS"' EXIT
 
 fetch() { # $1=url $2=dest（仅 https 白名单主机，本文件固定 BASE）
-    if command -v curl >/dev/null; then
-        curl -fsSL --proto '=https' --retry 3 --connect-timeout 10 -o "$2" "$1"
-    else
-        wget -q -T 20 -t 3 -O "$2" "$1"
-    fi
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 -o "$2" "$1"
 }
 
 info "下载安装器 ${BASE}/install.sh（${VERSION}）"

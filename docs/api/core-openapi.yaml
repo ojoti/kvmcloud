@@ -801,42 +801,15 @@ paths:
     post:
       tags: [Nodes]
       operationId: generateInstallToken
-      summary: 生成节点接入 Join Token（一次性、10 分钟、Redis 原子消费）
+      summary: 节点安装令牌签发（当前禁用）
       description: |
-        返回标准安装命令（固定 https 安装器 + SHA-256 钉死校验 + 一次性 token），
-        到目标机 root 执行即可完成注册。API 绝不接收 SSH 凭证 / 密码 / 命令。
-        主控未配置 INSTALLER_URL/INSTALLER_SHA256 时返回 503 installer_not_configured。
+        当前短期令牌尚未接入 gRPC 注册与 Agent 凭据签发，因此此端点对有权限主体也返回
+        503 install_token_enrollment_unavailable，不会创建或返回令牌。完成端到端注册绑定前不得启用。
       parameters:
         - $ref: '#/components/parameters/Idempotency'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [cluster_id]
-              properties:
-                cluster_id: { $ref: '#/components/schemas/UUID' }
-                expected_spki_sha256:
-                  type: string
-                  pattern: '^[0-9a-f]{64}$'
-                  description: 可选；绑定 Agent 证书 SPKI 指纹
       responses:
-        '201':
-          description: 已签发（DB 留痕 + Redis SETNX 成功后才返回）
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [issuance_id, node_id, cluster_id, expires_at, install_command]
-                properties:
-                  issuance_id: { $ref: '#/components/schemas/UUID' }
-                  node_id: { $ref: '#/components/schemas/UUID' }
-                  cluster_id: { $ref: '#/components/schemas/UUID' }
-                  expires_at: { type: string, format: date-time }
-                  install_command:
-                    type: string
-                    description: 两步式安装命令（下载 → 校验 → 执行；仅展示一次）
+        '503':
+          description: 注册和令牌消费链路尚未接通；未签发凭据
         default: { $ref: '#/components/responses/Error' }
   /nodes/{id}/metrics:
     get:

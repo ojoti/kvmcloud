@@ -25,6 +25,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -41,6 +42,51 @@ const commandLease = 30 * time.Minute
 
 // commandClaimLimit 单次领取上限（Agent 侧串行执行，批小轮询勤）。
 const commandClaimLimit = 8
+
+const enqueueExpiredVMPurgesSQL = `
+WITH candidates AS MATERIALIZED (
+    SELECT v.id, v.tenant_id, v.node_id
+    FROM kvmcloud_core.vms v
+    WHERE v.node_id = $1 AND v.state = 'deleted' AND v.purge_after <= now()
+      AND NOT EXISTS (
+          SELECT 1 FROM kvmcloud_core.tasks t
+          WHERE t.vm_id = v.id AND t.state IN ('pending','running','unknown')
+      )
+    ORDER BY v.purge_after, v.id
+    LIMIT $2
+    FOR UPDATE OF v SKIP LOCKED
+), transitioned AS (
+    UPDATE kvmcloud_core.vms v
+    SET state = 'purging', desired_version = desired_version + 1, updated_at = now()
+    FROM candidates c
+    WHERE v.id = c.id AND v.state = 'deleted' AND v.purge_after <= now()
+    RETURNING v.id, v.tenant_id, v.node_id
+), created_tasks AS (
+    INSERT INTO kvmcloud_core.tasks (id, tenant_id, vm_id, node_id, kind)
+    SELECT gen_random_uuid(), tenant_id, id, node_id, 'vm.purge'
+    FROM transitioned
+    RETURNING id, tenant_id, vm_id, node_id
+)
+INSERT INTO kvmcloud_core.outbox_events (id, tenant_id, task_id, node_id, subject, payload)
+SELECT gen_random_uuid(), tenant_id, id, node_id,
+       'kvmcloud.commands.' || node_id::text, jsonb_build_object('vm_id', vm_id)
+FROM created_tasks
+RETURNING id`
+
+func enqueueExpiredVMPurges(ctx context.Context, tx *sql.Tx, nodeID uuid.UUID) error {
+	rows, err := tx.QueryContext(ctx, enqueueExpiredVMPurgesSQL, nodeID.String(), commandClaimLimit)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var eventID uuid.UUID
+		if err := rows.Scan(&eventID); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
 
 // AgentCommandError 带期望 HTTP 状态的命令通道错误（legacy 层 handler 透传）。
 type AgentCommandError struct {
@@ -119,6 +165,12 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 		return nil, err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "SELECT set_config('app.node_id', $1, true)", nodeID.String()); err != nil {
+		return nil, err
+	}
+	if err := enqueueExpiredVMPurges(ctx, tx, nodeID); err != nil {
+		return nil, err
+	}
 
 	// 领取：行级 SKIP LOCKED 防多控制面副本重复投递；租约列 004 已授权 UPDATE。
 	claimSQL, args, err := query.Update("kvmcloud_core.outbox_events").
@@ -159,6 +211,9 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 
 	out := make([]AgentCommand, 0, len(claimedEvents))
 	for _, ev := range claimedEvents {
+		if _, err = tx.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", ev.tenantID.String()); err != nil {
+			return nil, err
+		}
 		var kind, vmID string
 		var rootDiskGib sql.NullInt64
 		// kind/vm_id 在 tasks 行上；worker 角色对 tasks 有 SELECT（004）。
@@ -182,6 +237,16 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 		if vmID != "" {
 			vmUUID, _ = uuid.Parse(vmID)
 		}
+		if kind == "vm.purge" && vmUUID != uuid.Nil {
+			if _, err = exec(ctx, tx, query.Update("kvmcloud_core.port_forwardings pf").
+				Set("state", "deleting").
+				Set("desired_version", sq.Expr("desired_version + 1")).
+				Where("pf.nic_id IN (SELECT id FROM kvmcloud_core.vm_nics WHERE vm_id = ? AND tenant_id = ?)",
+					vmUUID.String(), ev.tenantID.String()).
+				Where("pf.tenant_id = ? AND pf.state NOT IN ('deleted','deleting')", ev.tenantID.String())); err != nil {
+				return nil, err
+			}
+		}
 		if kind == "vm.reinstall" && vmUUID != uuid.Nil {
 			if err = row(ctx, tx, query.Select("root_disk_gib").From("kvmcloud_core.vms").
 				Where(sq.Eq{"id": vmUUID.String()}), &rootDiskGib); err != nil &&
@@ -191,6 +256,12 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 		}
 
 		payload := ev.payload
+		if kind == "vm.reset_password" {
+			payload, err = decryptSensitiveValue(a.sensitiveDataKey, payload)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if kind == "vm.reinstall" {
 			payload, err = a.enrichReinstallPayload(ctx, tx, ev.payload, rootDiskGib,
 				ev.tenantID.String())
@@ -198,14 +269,28 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 				return nil, err
 			}
 		}
-		// vm.nat：单条事件替换为节点级全量快照（nft 表声明式重建，必须全量）。
-		if kind == "vm.nat" {
+		// NAT 任务和 purge 都携带节点级全量快照，避免清理 VM 时留下 DNAT 规则。
+		if kind == "vm.nat" || kind == "vm.purge" {
 			snapshot, nerr := a.enrichNATPayload(ctx, tx, nodeID)
 			if nerr != nil {
 				return nil, nerr
 			}
 			if snapshot != nil {
-				payload = snapshot
+				if kind == "vm.nat" {
+					payload = snapshot
+				} else {
+					payload = snapshot
+					for field, value := range map[string]string{
+						"event_id": ev.id.String(),
+						"task_id":  ev.taskID.String(),
+						"vm_id":    vmUUID.String(),
+					} {
+						payload, err = mergePayloadField(payload, field, value)
+						if err != nil {
+							return nil, err
+						}
+					}
+				}
 			}
 		}
 		// v0.9.1：为其余 kind 补齐 Agent 执行所需的派生字段（MAC / 目标地址 /
@@ -405,7 +490,10 @@ func (a *API) enrichNATPayload(ctx context.Context, tx *sql.Tx, nodeID uuid.UUID
 // AgentCommandReport Agent 执行结果回报：事件置 published + 任务推进终态。
 // 幂等：事件已发布（ack 丢失重试）或任务已终态时仍返回成功。
 func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uuid.UUID,
-	ok bool, errText, vmState string) error {
+	ok, unknown bool, errText, vmState string) error {
+	if unknown && ok {
+		return &AgentCommandError{Status: http.StatusBadRequest, Code: "invalid_command_outcome"}
+	}
 	tx, err := a.commandDB().BeginTx(ctx, &sql.TxOptions{})
 	if err != nil {
 		return err
@@ -418,6 +506,9 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 		Set("published_at", sq.Expr("now()")).
 		Where(sq.Eq{"id": eventID.String(), "node_id": nodeID.String(), "task_id": taskID.String()})))
 	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "SELECT set_config('app.node_id', $1, true)", nodeID.String()); err != nil {
 		return err
 	}
 	if !published {
@@ -436,9 +527,25 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 	if err != nil {
 		return err
 	}
+	if _, err = tx.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", taskTenant.String()); err != nil {
+		return err
+	}
+	var commandPayload []byte
+	if kind == "vm.resize" || kind == "vm.migrate" {
+		if err = row(ctx, tx, query.Select("payload").From("kvmcloud_core.outbox_events").
+			Where(sq.Eq{"id": eventID.String(), "task_id": taskID.String(), "node_id": nodeID.String()}),
+			&commandPayload); err != nil {
+			return err
+		}
+	}
 
 	newState, progress := "succeeded", 100
-	if !ok {
+	if unknown {
+		if kind != "vm.migrate" {
+			return &AgentCommandError{Status: http.StatusBadRequest, Code: "invalid_command_outcome"}
+		}
+		newState, progress = "unknown", 0
+	} else if !ok {
 		newState, progress = "failed", 0
 	}
 	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.tasks").
@@ -461,7 +568,7 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 	}
 	// NAT 映射状态收敛：Agent 应用的是节点级全量快照，成功即表示
 	// 该节点下所有 pending→active、deleting→deleted；失败则 pending→error。
-	if kind == "vm.nat" {
+	if kind == "vm.nat" || (kind == "vm.purge" && ok) {
 		if err = a.convergeNATStates(ctx, tx, nodeID, ok); err != nil {
 			return err
 		}
@@ -474,63 +581,159 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 			return err
 		}
 	}
-	// 变配 / 迁移失败回退（v0.9.0）：这两类 API 在受理时就改了状态/位置，
-	// Agent 失败后必须回退，否则 VM 永久卡在 resizing / 与实际宿主机不符。
-	if !ok && vmID != "" {
-		switch kind {
-		case "vm.resize":
-			if _, err = exec(ctx, tx, query.Update("kvmcloud_core.vms").
-				Set("state", "running").Set("updated_at", sq.Expr("now()")).
-				Where(sq.Eq{"id": vmID}).Where(sq.Eq{"state": "resizing"})); err != nil {
-				return err
-			}
-		case "vm.migrate":
-			if _, err = exec(ctx, tx, query.Update("kvmcloud_core.vms").
-				Set("state", "running").Set("updated_at", sq.Expr("now()")).
-				Where(sq.Eq{"id": vmID}).Where(sq.Eq{"state": "migrating"})); err != nil {
-				return err
-			}
-		}
-	}
 	// —— v0.9.1：其余任务类型的成功/失败收敛 ——
 	// 没有这里，Agent 执行成功后业务数据仍停在中间态（resizing 永不结束、
 	// 快照永远 creating、镜像永远 pending、回收站永不置 deleted）。
-	if vmID != "" || kind == "volume.snapshot" {
-		if err = a.convergeKindStates(ctx, tx, taskTenant, kind, vmID, ok); err != nil {
+	if !unknown && (vmID != "" || kind == "volume.snapshot") {
+		if err = a.convergeKindStates(ctx, tx, taskTenant, kind, vmID, nodeID, commandPayload, ok); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-// convergeKindStates 统一收敛各任务类型对业务表的状态影响（幂等）。
-func (a *API) convergeKindStates(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID,
-	kind, vmID string, ok bool) error {
-	switch kind {
-	case "vm.resize":
-		if !ok {
-			return nil // 失败回退在上方处理
+func priorVMState(payload []byte, key string) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(payload, &fields) != nil {
+		return "running"
+	}
+	var state string
+	if json.Unmarshal(fields[key], &state) != nil {
+		return "running"
+	}
+	switch state {
+	case "running", "stopped", "error":
+		return state
+	default:
+		return "running"
+	}
+}
+
+func (a *API) convergeMigration(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID,
+	vmID string, reportingNode uuid.UUID, payload []byte, ok bool) error {
+	var command struct {
+		SourceNodeID string `json:"source_node_id"`
+		TargetNodeID string `json:"target_node_id"`
+		SourceState  string `json:"source_state"`
+	}
+	if err := json.Unmarshal(payload, &command); err != nil {
+		return fmt.Errorf("invalid migration command payload: %w", err)
+	}
+	sourceNode, sourceErr := uuid.Parse(command.SourceNodeID)
+	targetNode, targetErr := uuid.Parse(command.TargetNodeID)
+	if sourceErr != nil || targetErr != nil || sourceNode != reportingNode || sourceNode == targetNode {
+		return errors.New("migration command node mismatch")
+	}
+	sourceState := command.SourceState
+	if sourceState != "running" && sourceState != "stopped" {
+		return errors.New("invalid migration source state")
+	}
+
+	var currentNode string
+	var vcpus, memoryMiB, diskGiB int64
+	if err := row(ctx, tx, query.Select("node_id", "vcpus", "memory_mib", "root_disk_gib").
+		From("kvmcloud_core.vms").
+		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String(), "state": "migrating"}).
+		Suffix("FOR UPDATE"), &currentNode, &vcpus, &memoryMiB, &diskGiB); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
 		}
-		// 成功：结束 resizing，规格已在受理事务里写入，只需追平版本。
-		_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
-			Set("state", "running").
+		return err
+	}
+	if currentNode != sourceNode.String() {
+		return errors.New("migration VM is not on its source node")
+	}
+	var minKbps int64
+	if err := row(ctx, tx, query.Select("COALESCE(bp.min_kbps, 0)").
+		From("kvmcloud_core.vm_nics n").
+		LeftJoin("kvmcloud_core.bandwidth_policies bp ON bp.nic_id = n.id AND bp.tenant_id = n.tenant_id").
+		Where(sq.Eq{"n.vm_id": vmID, "n.tenant_id": tenantID.String(), "n.primary_nic": true}).
+		Limit(1), &minKbps); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	accountingNode := sourceNode.String()
+	if !ok {
+		accountingNode = targetNode.String()
+	}
+	result, err := exec(ctx, tx, query.Update("kvmcloud_core.nodes").
+		Set("used_vcpus", sq.Expr("used_vcpus - ?", vcpus)).
+		Set("used_memory_mib", sq.Expr("used_memory_mib - ?", memoryMiB)).
+		Set("used_disk_gib", sq.Expr("used_disk_gib - ?", diskGiB)).
+		Set("used_min_kbps", sq.Expr("used_min_kbps - ?", minKbps)).
+		Where(sq.Eq{"id": accountingNode}).
+		Where(sq.Expr("used_vcpus >= ?", vcpus)).
+		Where(sq.Expr("used_memory_mib >= ?", memoryMiB)).
+		Where(sq.Expr("used_disk_gib >= ?", diskGiB)).
+		Where(sq.Expr("used_min_kbps >= ?", minKbps)))
+	if updated, changeErr := changed(result, err); changeErr != nil {
+		return changeErr
+	} else if !updated {
+		return errors.New("migration node ledger invariant violated")
+	}
+
+	if !ok {
+		result, err = exec(ctx, tx, query.Update("kvmcloud_core.vms").
+			Set("state", sourceState).
 			Set("observed_version", sq.Expr("desired_version")).
 			Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String(),
+				"node_id": sourceNode.String(), "state": "migrating"}))
+		if updated, changeErr := changed(result, err); changeErr != nil {
+			return changeErr
+		} else if !updated {
+			return errors.New("migration VM state changed before rollback")
+		}
+		return nil
+	}
+
+	if _, err = tx.ExecContext(ctx, "SELECT set_config('app.migration_target_node', $1, true)",
+		targetNode.String()); err != nil {
+		return err
+	}
+	result, err = exec(ctx, tx, query.Update("kvmcloud_core.vms").
+		Set("node_id", targetNode.String()).
+		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String(),
+			"node_id": sourceNode.String(), "state": "migrating"}))
+	if updated, changeErr := changed(result, err); changeErr != nil {
+		return changeErr
+	} else if !updated {
+		return errors.New("migration VM node changed before commit")
+	}
+	if _, err = tx.ExecContext(ctx, "SELECT set_config('app.node_id', $1, true)", targetNode.String()); err != nil {
+		return err
+	}
+	result, err = exec(ctx, tx, query.Update("kvmcloud_core.vms").
+		Set("state", sourceState).
+		Set("observed_version", sq.Expr("desired_version")).
+		Set("updated_at", sq.Expr("now()")).
+		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String(),
+			"node_id": targetNode.String(), "state": "migrating"}))
+	if updated, changeErr := changed(result, err); changeErr != nil {
+		return changeErr
+	} else if !updated {
+		return errors.New("migration VM state changed before commit")
+	}
+	return nil
+}
+
+// convergeKindStates 统一收敛各任务类型对业务表的状态影响（幂等）。
+func (a *API) convergeKindStates(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID,
+	kind, vmID string, nodeID uuid.UUID, payload []byte, ok bool) error {
+	switch kind {
+	case "vm.resize":
+		update := query.Update("kvmcloud_core.vms").
+			Set("state", priorVMState(payload, "previous_state")).
+			Set("updated_at", sq.Expr("now()")).
 			Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
-			Where(sq.Eq{"state": "resizing"}))
+			Where(sq.Eq{"state": "resizing"})
+		if ok {
+			update = update.Set("observed_version", sq.Expr("desired_version"))
+		}
+		_, err := exec(ctx, tx, update)
 		return err
 
 	case "vm.migrate":
-		if !ok {
-			return nil
-		}
-		_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
-			Set("state", "running").
-			Set("observed_version", sq.Expr("desired_version")).
-			Set("updated_at", sq.Expr("now()")).
-			Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
-			Where(sq.Eq{"state": "migrating"}))
-		return err
+		return a.convergeMigration(ctx, tx, tenantID, vmID, nodeID, payload, ok)
 
 	case "vm.recycle":
 		// 回收成功：VM 置 deleted（回收站），磁盘保留；失败置 error 提示。
@@ -555,11 +758,26 @@ func (a *API) convergeKindStates(ctx context.Context, tx *sql.Tx, tenantID uuid.
 		}
 		_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
 			Set("state", "running").
-			Set("deleted_at", nil).Set("purge_after", nil).
+			Set("pre_delete_state", "").Set("deleted_at", nil).Set("purge_after", nil).
+			Set("observed_version", sq.Expr("desired_version")).
 			Set("updated_at", sq.Expr("now()")).
 			Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
 			Where(sq.Eq{"state": "restoring"}))
 		return err
+
+	case "vm.purge":
+		if !ok {
+			// Retain the VM and its reservation; retry after a delay so a failing
+			// disk cleanup cannot spin on every agent poll.
+			_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+				Set("state", "deleted").
+				Set("purge_after", sq.Expr("now() + interval '5 minutes'")).
+				Set("updated_at", sq.Expr("now()")).
+				Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
+				Where(sq.Eq{"state": "purging"}))
+			return err
+		}
+		return a.finalizeVMPurge(ctx, tx, tenantID, vmID)
 
 	case "volume.snapshot":
 		// 快照：成功 creating→available / deleting→deleted；失败→error。
@@ -605,6 +823,181 @@ func (a *API) convergeKindStates(ctx context.Context, tx *sql.Tx, tenantID uuid.
 	return nil
 }
 
+func (a *API) finalizeVMPurge(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, vmID string) error {
+	var nodeID string
+	var vcpus, memoryMiB, diskGiB int64
+	if err := row(ctx, tx, query.Select("node_id", "vcpus", "memory_mib", "root_disk_gib").
+		From("kvmcloud_core.vms").
+		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String(), "state": "purging"}).
+		Suffix("FOR UPDATE"), &nodeID, &vcpus, &memoryMiB, &diskGiB); err != nil {
+		return err
+	}
+	var resourcesAccounted bool
+	if err := row(ctx, tx, query.Select("count(*) > 0").
+		From("kvmcloud_core.resource_reservations").
+		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String()}).
+		Where(sq.NotEq{"state": "released"}),
+		&resourcesAccounted); err != nil {
+		return err
+	}
+
+	poolGuarantees := make(map[string]int64)
+	if resourcesAccounted {
+		poolRows, err := tx.QueryContext(ctx, `SELECT bp.shared_pool_id::text, COALESCE(sum(bp.min_kbps), 0)
+FROM kvmcloud_core.vm_nics n
+JOIN kvmcloud_core.bandwidth_policies bp ON bp.nic_id = n.id AND bp.tenant_id = n.tenant_id
+WHERE n.vm_id = $1 AND n.tenant_id = $2 AND bp.shared_pool_id IS NOT NULL
+	GROUP BY bp.shared_pool_id`, vmID, tenantID.String())
+		if err != nil {
+			return err
+		}
+		for poolRows.Next() {
+			var poolID string
+			var amount int64
+			if err = poolRows.Scan(&poolID, &amount); err != nil {
+				poolRows.Close()
+				return err
+			}
+			poolGuarantees[poolID] = amount
+		}
+		if err = poolRows.Err(); err != nil {
+			poolRows.Close()
+			return err
+		}
+		poolRows.Close()
+	}
+	var minKbps int64
+	if resourcesAccounted {
+		if err := row(ctx, tx, query.Select("COALESCE(sum(bp.min_kbps), 0)").
+			From("kvmcloud_core.vm_nics n").
+			Join("kvmcloud_core.bandwidth_policies bp ON bp.nic_id = n.id AND bp.tenant_id = n.tenant_id").
+			Where(sq.Eq{"n.vm_id": vmID, "n.tenant_id": tenantID.String()}), &minKbps); err != nil {
+			return err
+		}
+	}
+
+	poolLeases := make(map[string]int64)
+	leaseRows, err := tx.QueryContext(ctx, `SELECT bl.pool_id::text, COALESCE(sum(bl.borrowed_kbps), 0)
+FROM kvmcloud_core.vm_nics n
+JOIN kvmcloud_core.bandwidth_policies bp ON bp.nic_id = n.id AND bp.tenant_id = n.tenant_id
+JOIN kvmcloud_core.bandwidth_leases bl ON bl.policy_id = bp.id AND bl.tenant_id = bp.tenant_id
+WHERE n.vm_id = $1 AND n.tenant_id = $2 AND bl.state <> 'expired'
+GROUP BY bl.pool_id`, vmID, tenantID.String())
+	if err != nil {
+		return err
+	}
+	for leaseRows.Next() {
+		var poolID string
+		var amount int64
+		if err = leaseRows.Scan(&poolID, &amount); err != nil {
+			leaseRows.Close()
+			return err
+		}
+		poolLeases[poolID] = amount
+	}
+	if err = leaseRows.Err(); err != nil {
+		leaseRows.Close()
+		return err
+	}
+	leaseRows.Close()
+
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.bandwidth_leases bl").
+		Set("state", "expired").
+		Where("bl.policy_id IN (SELECT bp.id FROM kvmcloud_core.bandwidth_policies bp "+
+			"JOIN kvmcloud_core.vm_nics n ON n.id = bp.nic_id "+
+			"WHERE n.vm_id = ? AND n.tenant_id = ?)", vmID, tenantID.String()).
+		Where("bl.state <> 'expired'")); err != nil {
+		return err
+	}
+	for poolID, guaranteed := range poolGuarantees {
+		result, updateErr := exec(ctx, tx, query.Update("kvmcloud_core.shared_bandwidth_pools").
+			Set("guaranteed_kbps", sq.Expr("GREATEST(guaranteed_kbps - ?, 0)", guaranteed)).
+			Set("leased_kbps", sq.Expr("GREATEST(leased_kbps - ?, 0)", poolLeases[poolID])).
+			Set("version", sq.Expr("version + 1")).
+			Where(sq.Eq{"id": poolID, "tenant_id": tenantID.String()}))
+		if updated, changeErr := changed(result, updateErr); changeErr != nil {
+			return changeErr
+		} else if !updated {
+			return fmt.Errorf("purge bandwidth pool disappeared")
+		}
+	}
+	for poolID, leased := range poolLeases {
+		if _, exists := poolGuarantees[poolID]; exists {
+			continue
+		}
+		result, updateErr := exec(ctx, tx, query.Update("kvmcloud_core.shared_bandwidth_pools").
+			Set("leased_kbps", sq.Expr("GREATEST(leased_kbps - ?, 0)", leased)).
+			Set("version", sq.Expr("version + 1")).
+			Where(sq.Eq{"id": poolID, "tenant_id": tenantID.String()}))
+		if updated, changeErr := changed(result, updateErr); changeErr != nil {
+			return changeErr
+		} else if !updated {
+			return fmt.Errorf("purge bandwidth pool disappeared")
+		}
+	}
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.bandwidth_policies").
+		Set("min_kbps", int64(0)).Set("shared_pool_id", nil).
+		Set("desired_version", sq.Expr("desired_version + 1")).
+		Where("nic_id IN (SELECT id FROM kvmcloud_core.vm_nics WHERE vm_id = ? AND tenant_id = ?)",
+			vmID, tenantID.String())); err != nil {
+		return err
+	}
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.volumes").
+		Set("state", "deleted").
+		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String()}).
+		Where(sq.NotEq{"state": "deleted"})); err != nil {
+		return err
+	}
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.resource_reservations").
+		Set("state", "released").Set("released_at", sq.Expr("now()")).
+		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String()}).
+		Where(sq.NotEq{"state": "released"})); err != nil {
+		return err
+	}
+	if resourcesAccounted {
+		result, err := exec(ctx, tx, query.Update("kvmcloud_core.nodes").
+			Set("used_vcpus", sq.Expr("GREATEST(used_vcpus - ?, 0)", vcpus)).
+			Set("used_memory_mib", sq.Expr("GREATEST(used_memory_mib - ?, 0)", memoryMiB)).
+			Set("used_disk_gib", sq.Expr("GREATEST(used_disk_gib - ?, 0)", diskGiB)).
+			Set("used_min_kbps", sq.Expr("GREATEST(used_min_kbps - ?, 0)", minKbps)).
+			Where(sq.Eq{"id": nodeID}))
+		if updated, changeErr := changed(result, err); changeErr != nil {
+			return changeErr
+		} else if !updated {
+			return fmt.Errorf("purge node disappeared")
+		}
+		result, err = exec(ctx, tx, query.Update("kvmcloud_core.tenant_quotas").
+			Set("used_vms", sq.Expr("GREATEST(used_vms - 1, 0)")).
+			Set("used_vcpus", sq.Expr("GREATEST(used_vcpus - ?, 0)", vcpus)).
+			Set("used_memory_mib", sq.Expr("GREATEST(used_memory_mib - ?, 0)", memoryMiB)).
+			Set("used_disk_gib", sq.Expr("GREATEST(used_disk_gib - ?, 0)", diskGiB)).
+			Set("used_min_kbps", sq.Expr("GREATEST(used_min_kbps - ?, 0)", minKbps)).
+			Set("version", sq.Expr("version + 1")).
+			Where(sq.Eq{"tenant_id": tenantID.String()}))
+		if updated, changeErr := changed(result, err); changeErr != nil {
+			return changeErr
+		} else if !updated {
+			return fmt.Errorf("purge tenant quota disappeared")
+		}
+	}
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.vm_nics").
+		Set("private_ipv4", nil).Set("private_ipv6", nil).
+		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String()})); err != nil {
+		return err
+	}
+	result, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+		Set("state", "recycled").Set("pre_delete_state", "").
+		Set("observed_version", sq.Expr("desired_version")).
+		Set("updated_at", sq.Expr("now()")).
+		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String(), "state": "purging"}))
+	if updated, changeErr := changed(result, err); changeErr != nil {
+		return changeErr
+	} else if !updated {
+		return fmt.Errorf("purging VM state changed")
+	}
+	return nil
+}
+
 // convergeCreateState 建机结果收敛。
 //
 // 成功：vms creating→running、根卷 creating→available、observed_version 追平
@@ -629,44 +1022,103 @@ func (a *API) convergeCreateState(ctx context.Context, tx *sql.Tx, tenantID uuid
 		return err
 	}
 
-	// 失败：先取规格（用于释放配额），再置 error 并释放预留。
+	// 失败：先取规格与节点账本（用于对称释放受理时的资源扣减）。
+	var nodeID string
 	var vcpus, memMiB, diskGiB, minKbps int64
-	err := row(ctx, tx, query.Select("vcpus", "memory_mib", "root_disk_gib").
+	err := row(ctx, tx, query.Select("node_id", "vcpus", "memory_mib", "root_disk_gib").
 		From("kvmcloud_core.vms").
-		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}),
-		&vcpus, &memMiB, &diskGiB)
+		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
+		Suffix("FOR UPDATE"), &nodeID, &vcpus, &memMiB, &diskGiB)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // VM 已被删除：无需收敛
 	}
 	if err != nil {
 		return err
 	}
-	// 带宽保障量（释放配额时同扣同还）。
-	var minNull sql.NullInt64
-	_ = row(ctx, tx, query.Select("min_kbps").From("kvmcloud_core.bandwidth_policies").
-		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String()}), &minNull)
-	if minNull.Valid {
-		minKbps = minNull.Int64
-	}
-	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.vms").
-		Set("state", "error").Set("updated_at", sq.Expr("now()")).
-		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
-		Where(sq.Eq{"state": "creating"})); err != nil {
+	// 带宽策略通过 VM NIC 关联；失败建机时租户/节点以及共享池账本都要回滚。
+	if err := row(ctx, tx, query.Select("COALESCE(sum(bp.min_kbps), 0)").
+		From("kvmcloud_core.vm_nics n").
+		Join("kvmcloud_core.bandwidth_policies bp ON bp.nic_id = n.id AND bp.tenant_id = n.tenant_id").
+		Where(sq.Eq{"n.vm_id": vmID, "n.tenant_id": tenantID.String()}), &minKbps); err != nil {
 		return err
 	}
-	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.tenant_quotas").
+	poolGuarantees := make(map[string]int64)
+	poolRows, err := tx.QueryContext(ctx, `SELECT bp.shared_pool_id::text, COALESCE(sum(bp.min_kbps), 0)
+FROM kvmcloud_core.vm_nics n
+JOIN kvmcloud_core.bandwidth_policies bp ON bp.nic_id = n.id AND bp.tenant_id = n.tenant_id
+WHERE n.vm_id = $1 AND n.tenant_id = $2 AND bp.shared_pool_id IS NOT NULL
+GROUP BY bp.shared_pool_id`, vmID, tenantID.String())
+	if err != nil {
+		return err
+	}
+	for poolRows.Next() {
+		var poolID string
+		var amount int64
+		if err = poolRows.Scan(&poolID, &amount); err != nil {
+			poolRows.Close()
+			return err
+		}
+		poolGuarantees[poolID] = amount
+	}
+	if err = poolRows.Err(); err != nil {
+		poolRows.Close()
+		return err
+	}
+	poolRows.Close()
+	result, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
+		Set("state", "error").Set("updated_at", sq.Expr("now()")).
+		Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
+		Where(sq.Eq{"state": "creating"}))
+	if updated, changeErr := changed(result, err); changeErr != nil {
+		return changeErr
+	} else if !updated {
+		return nil
+	}
+	result, err = exec(ctx, tx, query.Update("kvmcloud_core.nodes").
+		Set("used_vcpus", sq.Expr("GREATEST(used_vcpus - ?, 0)", vcpus)).
+		Set("used_memory_mib", sq.Expr("GREATEST(used_memory_mib - ?, 0)", memMiB)).
+		Set("used_disk_gib", sq.Expr("GREATEST(used_disk_gib - ?, 0)", diskGiB)).
+		Set("used_min_kbps", sq.Expr("GREATEST(used_min_kbps - ?, 0)", minKbps)).
+		Where(sq.Eq{"id": nodeID}))
+	if updated, changeErr := changed(result, err); changeErr != nil {
+		return changeErr
+	} else if !updated {
+		return fmt.Errorf("failed-create node disappeared")
+	}
+	result, err = exec(ctx, tx, query.Update("kvmcloud_core.tenant_quotas").
 		Set("used_vms", sq.Expr("GREATEST(used_vms - 1, 0)")).
 		Set("used_vcpus", sq.Expr("GREATEST(used_vcpus - ?, 0)", vcpus)).
 		Set("used_memory_mib", sq.Expr("GREATEST(used_memory_mib - ?, 0)", memMiB)).
 		Set("used_disk_gib", sq.Expr("GREATEST(used_disk_gib - ?, 0)", diskGiB)).
 		Set("used_min_kbps", sq.Expr("GREATEST(used_min_kbps - ?, 0)", minKbps)).
 		Set("version", sq.Expr("version + 1")).
-		Where(sq.Eq{"tenant_id": tenantID.String()})); err != nil {
+		Where(sq.Eq{"tenant_id": tenantID.String()}))
+	if updated, changeErr := changed(result, err); changeErr != nil {
+		return changeErr
+	} else if !updated {
+		return fmt.Errorf("failed-create tenant quota disappeared")
+	}
+	for poolID, amount := range poolGuarantees {
+		if _, err = exec(ctx, tx, query.Update("kvmcloud_core.shared_bandwidth_pools").
+			Set("guaranteed_kbps", sq.Expr("GREATEST(guaranteed_kbps - ?, 0)", amount)).
+			Set("version", sq.Expr("version + 1")).
+			Where(sq.Eq{"id": poolID, "tenant_id": tenantID.String()})); err != nil {
+			return err
+		}
+	}
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.bandwidth_policies").
+		Set("min_kbps", int64(0)).Set("shared_pool_id", nil).
+		Set("desired_version", sq.Expr("desired_version + 1")).
+		Where(sq.Eq{"tenant_id": tenantID.String()}).
+		Where("nic_id IN (SELECT id FROM kvmcloud_core.vm_nics WHERE vm_id = ? AND tenant_id = ?)",
+			vmID, tenantID.String())); err != nil {
 		return err
 	}
-	// 节点预留同步释放（purpose=create 的那条）。
-	_, err = exec(ctx, tx, query.Delete("kvmcloud_core.resource_reservations").
-		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String(), "purpose": "create"}))
+	// 节点预留同步释放（purpose=create 的那条），保留释放记录供 purge 判断。
+	_, err = exec(ctx, tx, query.Update("kvmcloud_core.resource_reservations").
+		Set("state", "released").Set("released_at", sq.Expr("now()")).
+		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String(), "purpose": "create"}).
+		Where(sq.NotEq{"state": "released"}))
 	return err
 }
 
@@ -940,6 +1392,7 @@ func (a *API) agentCommandsReport(c *gin.Context) {
 		EventID string `json:"event_id"`
 		TaskID  string `json:"task_id"`
 		OK      bool   `json:"ok"`
+		Unknown bool   `json:"unknown"`
 		Error   string `json:"error"`
 		VMState string `json:"vm_state"`
 	}
@@ -969,7 +1422,7 @@ func (a *API) agentCommandsReport(c *gin.Context) {
 	}
 	// AgentCommandReport 内部以 WHERE node_id=coreID 校验事件归属（防伪造回报）。
 	if err = a.AgentCommandReport(ctx, coreNodeID, eventID, taskID,
-		request.OK, request.Error, request.VMState); err != nil {
+		request.OK, request.Unknown, request.Error, request.VMState); err != nil {
 		var ace *AgentCommandError
 		if errors.As(err, &ace) {
 			fail(c, ace.Status, ace.Code)

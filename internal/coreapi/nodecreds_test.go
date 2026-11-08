@@ -3,9 +3,10 @@ package coreapi
 // nodecreds_test.go — 节点凭据（v0.9.6，C-02）回归。
 //
 // enroll：JOIN_TOKEN 换 per-node secret（明文仅签发时返回，库中只存哈希）。
-// 校验：未 enroll 放行（滚动升级兼容）；已 enroll 强制 X-Node-Secret 匹配。
+// 校验：未 enroll 与无效凭据均拒绝；enroll 令牌沿用注册侧策略。
 
 import (
+	"database/sql/driver"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,7 +18,12 @@ import (
 // TestEnrollRequiresJoinToken 无 token / 错 token 必须 401（token 校验在 SQL 之前）。
 func TestEnrollRequiresJoinToken(t *testing.T) {
 	api, _, _ := testAPI(t, nil)
-	api.JoinToken = "correct-token"
+	api.JoinTokenValidator = enrollmentValidatorFunc(func(token, hostname string) error {
+		if token != "correct-token" || hostname != "node-01" {
+			t.Fatalf("unexpected enrollment validation args: %q %q", token, hostname)
+		}
+		return nil
+	})
 
 	// 无 Authorization 头 → 401，且不触发任何 SQL（steps 为空即全部消费）。
 	w := requestAPI(api, http.MethodPost, "/api/v1/agent/enroll",
@@ -33,11 +39,39 @@ func TestEnrollRequiresJoinToken(t *testing.T) {
 // TestEnrollRejectsUnconfiguredToken 控制面未配置 join token 时 enroll 禁用。
 func TestEnrollRejectsUnconfiguredToken(t *testing.T) {
 	api, _, _ := testAPI(t, nil)
-	api.JoinToken = ""
 	w := requestAPI(api, http.MethodPost, "/api/v1/agent/enroll",
 		`{"hostname":"node-01"}`, "")
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("未配置 join token 应 503，得到 %d", w.Code)
+	}
+}
+
+type enrollmentValidatorFunc func(token, hostname string) error
+
+func (enrollmentValidatorFunc) Configured() bool { return true }
+
+func (f enrollmentValidatorFunc) ValidateEnrollment(token, hostname string) error {
+	return f(token, hostname)
+}
+
+func TestEnrollUsesSharedValidatorAndRejectsReenrollment(t *testing.T) {
+	api, _, _ := testAPI(t, []sqlStep{
+		{query: true, contains: "kvmcloud_core.nodes", rows: [][]driver.Value{{testCoreNode.String()}}},
+		{contains: "node_secret_hash", affected: 0},
+	})
+	api.JoinTokenValidator = enrollmentValidatorFunc(func(token, hostname string) error {
+		if token != "enroll-token" || hostname != "node-01" {
+			t.Fatalf("unexpected args token=%q hostname=%q", token, hostname)
+		}
+		return nil
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agent/enroll", strings.NewReader(`{"hostname":"node-01"}`))
+	req.Header.Set("Authorization", "Bearer enroll-token")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	api.Router().ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("already-enrolled node must not rotate its credential: status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 
@@ -55,7 +89,7 @@ func TestVerifyNodeSecretMatrix(t *testing.T) {
 		t.Fatal("空凭据应拒绝")
 	}
 	if verifyNodeSecret("", secret) {
-		t.Fatal("空哈希应拒绝（未 enroll 由调用方单独放行）")
+		t.Fatal("空哈希应拒绝")
 	}
 }
 

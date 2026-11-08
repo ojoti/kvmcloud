@@ -162,6 +162,14 @@ func TestFromEnvRelativeRejected(t *testing.T) {
 	}
 }
 
+func TestFromEnvRejectsPartialKeypair(t *testing.T) {
+	t.Setenv("CONTROL_TLS_CERT", "/etc/cloud/tls/cert.pem")
+	t.Setenv("CONTROL_TLS_KEY", "")
+	if _, err := FromEnv(slog.New(slog.NewTextHandler(os.Stderr, nil)), t.TempDir(), ":443"); err == nil {
+		t.Fatal("partial TLS keypair was silently ignored")
+	}
+}
+
 func sameKey(a, b *tls.Certificate) bool {
 	if a == nil || b == nil || len(a.Certificate) == 0 || len(b.Certificate) == 0 {
 		return false

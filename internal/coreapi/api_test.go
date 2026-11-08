@@ -1,6 +1,8 @@
 package coreapi
 
 import (
+	"os"
+	"runtime/debug"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -28,6 +30,50 @@ var (
 	testVM      = uuid.MustParse("11111111-1111-4111-8111-111111111111")
 	testNow     = time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
 )
+
+func TestIdentityFailsClosedWhenPrincipalStatusIsUnknown(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	a := &API{
+		Authenticate: func(context.Context, *http.Request) (Principal, error) {
+			return Principal{ID: testActor, TenantID: testTenant}, nil
+		},
+		PrincipalStatusFn: func(context.Context, uuid.UUID) (bool, bool) { return false, false },
+	}
+	r := gin.New()
+	r.GET("/", a.identity(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unknown principal status must fail closed: got %d", w.Code)
+	}
+}
+
+func TestAuthorizeRejectsUnavailablePrincipalStatus(t *testing.T) {
+	a := &API{
+		Authenticate: func(context.Context, *http.Request) (Principal, error) {
+			return Principal{ID: testActor, TenantID: testTenant}, nil
+		},
+		PrincipalStatusFn: func(context.Context, uuid.UUID) (bool, bool) { return false, false },
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	if a.Authorize(c) {
+		t.Fatal("legacy authorization must reject unknown principal status")
+	}
+}
+
+func TestHasScopeRequiresAuthenticatedPrincipal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	a := &API{}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	if a.HasScope(c, "legacy:admin") {
+		t.Fatal("missing principal must not have a scope")
+	}
+	c.Set(principalKey, Principal{ID: testActor, Scopes: map[string]bool{"legacy:admin": true}})
+	if !a.HasScope(c, "legacy:admin") || a.HasScope(c, "nodes:enroll") {
+		t.Fatal("scope check did not reflect authenticated principal")
+	}
+}
 
 type sqlStep struct {
 	query    bool
@@ -82,6 +128,12 @@ func (t scriptTx) Rollback() error {
 }
 func (s *sqlScript) next(sqlText string, args []driver.NamedValue, isQuery bool) (sqlStep, error) {
 	s.t.Helper()
+	if os.Getenv("KC_TRACE_SQL") != "" {
+		s.t.Logf("SQL[%d] q=%v: %.90s", s.begins, isQuery, sqlText)
+		if os.Getenv("KC_TRACE_STACK") != "" {
+			debug.PrintStack()
+		}
+	}
 	if len(s.steps) == 0 {
 		s.t.Errorf("no expected SQL step for: %s", sqlText)
 		return sqlStep{}, errors.New("unexpected SQL")
@@ -240,6 +292,9 @@ func testAPI(t *testing.T, steps []sqlStep, scopes ...string) (*API, *sqlScript,
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := api.SetEnrollmentTransport("control.example.com:9443", "https://control.example.com"); err != nil {
+		t.Fatal(err)
+	}
 	api.Now = func() time.Time { return testNow }
 	// 测试桩不做主体禁用状态查询（identity 的 M-12 检查依赖真实 DB，
 	// 这里置 nil 保持既有 SQL 序列断言不变；状态检查自身的单测独立覆盖）。
@@ -392,41 +447,40 @@ func TestHighPriorityRequiresEntitlement(t *testing.T) {
 	}
 }
 
-func TestInstallTokenHasNoPlaintextPersistence(t *testing.T) {
-	steps := []sqlStep{
-		{query: true, contains: "kvmcloud_core.clusters", rows: [][]driver.Value{{testCluster.String()}}},
-		{contains: "INSERT INTO kvmcloud_core.node_join_issuances", affected: 1, check: func(args []driver.NamedValue) {
-			if digest, ok := args[4].Value.([]byte); !ok || len(digest) != 32 {
-				t.Fatal("token must be persisted only as a SHA-256 digest")
-			}
-		}},
-		{contains: "INSERT INTO kvmcloud_core.audit_logs", affected: 1},
-	}
-	a, script, cache := testAPI(t, steps, "nodes:enroll")
+func TestInstallTokenDisabledUntilRegistrationIsConnected(t *testing.T) {
+	a, script, cache := testAPI(t, nil, "nodes:enroll")
 	response := requestAPI(a, http.MethodPost, "/api/v1/nodes/install-token",
 		`{"cluster_id":"`+testCluster.String()+`"}`, "")
-	if response.Code != http.StatusCreated || response.Header().Get("Cache-Control") != "no-store" ||
-		script.commits != 1 || cache.sets != 1 || len(cache.items) != 1 {
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Cache-Control") != "no-store" ||
+		script.begins != 0 || cache.sets != 0 || len(cache.items) != 0 ||
+		!strings.Contains(response.Body.String(), "install_token_enrollment_unavailable") {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
-	var result struct {
-		InstallCommand string `json:"install_command"`
+}
+
+func TestInstallTokenDisabledRegardlessOfPublicEndpoints(t *testing.T) {
+	tests := []struct {
+		name, grpcAddr, httpURL string
+	}{
+		{name: "missing gRPC address", httpURL: "https://control.example.com"},
+		{name: "missing HTTPS URL", grpcAddr: "control.example.com:9443"},
+		{name: "invalid gRPC address", grpcAddr: "control.example.com", httpURL: "https://control.example.com"},
+		{name: "HTTP URL rejected", grpcAddr: "control.example.com:9443", httpURL: "http://control.example.com"},
 	}
-	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
-	pieces := strings.Split(result.InstallCommand, "--token '")
-	if len(pieces) != 2 {
-		t.Fatal("installer token missing")
-	}
-	token := strings.SplitN(pieces[1], "'", 2)[0]
-	if !joinTokenFormat.MatchString(token) || !strings.Contains(result.InstallCommand, "sha256sum --check") {
-		t.Fatal("weak token or unverified installer")
-	}
-	for key, value := range cache.items {
-		if key != tokenKey(token) || strings.Contains(value, token) {
-			t.Fatal("Redis persisted plaintext token")
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, script, cache := testAPI(t, nil, "nodes:enroll")
+			if err := a.SetEnrollmentTransport(tt.grpcAddr, tt.httpURL); err == nil {
+				t.Fatal("invalid or incomplete enrollment transport accepted")
+			}
+			response := requestAPI(a, http.MethodPost, "/api/v1/nodes/install-token",
+				`{"cluster_id":"`+testCluster.String()+`"}`, "")
+			if response.Code != http.StatusServiceUnavailable || script.begins != 0 || cache.sets != 0 ||
+				!strings.Contains(response.Body.String(), "install_token_enrollment_unavailable") {
+				t.Fatalf("status=%d body=%s sql_begins=%d redis_sets=%d", response.Code,
+					response.Body.String(), script.begins, cache.sets)
+			}
+		})
 	}
 }
 

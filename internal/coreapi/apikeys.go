@@ -81,32 +81,27 @@ func IsAPIKey(token string) bool {
 }
 
 // ResolveAPIKey 按密钥解析 Principal（authenticate 钩子调用）。
-// 命中且有效返回主体；无效/过期/撤销/主体禁用一律 false（fail-closed）。
+// 命中且有效返回主体；无效/过期/撤销/主体禁用或成员关系已撤销一律 false。
 func ResolveAPIKey(ctx context.Context, db *sql.DB, plain string) (Principal, bool) {
 	if !IsAPIKey(plain) {
 		return Principal{}, false
 	}
 	var (
-		keyID, tenantID, principalID, role string
-		username                           sql.NullString
-		scopes                             pq.StringArray
-		disabled                           sql.NullTime
+		tenantID, principalID string
+		username              sql.NullString
+		scopes                pq.StringArray
+		disabled              sql.NullTime
 	)
-	// 单条查询：api_keys（007 策略允许未绑定租户读有效行）→ 主体（无 RLS）
-	// → 成员关系（FORCE RLS，用子查询按 principal 精确取，避免绑定会话变量）。
-	// v0.9.6：子查询必须 COALESCE —— 本查询不绑 app.principal_id，RLS 下
-	// membership 子查询恒空 → NULL 扫进 string 直接报错 → 对接密钥自
-	// v0.7.0 起恒 401（审计 M-13，测试机探针实锤）。role 仅元数据，空可接受。
+	// api_keys 的 auth policy 允许未绑定租户查询有效密钥；membership 则必须
+	// 在单独事务绑定 app.principal_id 后验证，避免撤销成员关系后旧密钥继续可用。
 	err := db.QueryRowContext(ctx,
-		"SELECT k.id::text, k.tenant_id::text, k.principal_id::text, k.scopes, "+
-			"COALESCE(p.username, ''), p.disabled_at, "+
-			"COALESCE((SELECT tm.role FROM kvmcloud_core.tenant_memberships tm "+
-			" WHERE tm.tenant_id = k.tenant_id AND tm.principal_id = k.principal_id LIMIT 1), '') "+
+		"SELECT k.tenant_id::text, k.principal_id::text, k.scopes, "+
+			"COALESCE(p.username, ''), p.disabled_at "+
 			"FROM kvmcloud_core.api_keys k "+
 			"LEFT JOIN kvmcloud_core.principals p ON p.id = k.principal_id "+
 			"WHERE k.key_sha256 = $1 AND k.revoked_at IS NULL AND k.expires_at > now()",
 		apiKeyDigest(plain)).
-		Scan(&keyID, &tenantID, &principalID, &scopes, &username, &disabled, &role)
+		Scan(&tenantID, &principalID, &scopes, &username, &disabled)
 	if err != nil {
 		return Principal{}, false
 	}
@@ -121,6 +116,25 @@ func ResolveAPIKey(ctx context.Context, db *sql.DB, plain string) (Principal, bo
 	if err != nil || pid == uuid.Nil {
 		return Principal{}, false
 	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Principal{}, false
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx,
+		"SELECT set_config('app.principal_id', $1, true)", pid.String()); err != nil {
+		return Principal{}, false
+	}
+	var membership int
+	err = tx.QueryRowContext(ctx,
+		"SELECT 1 FROM kvmcloud_core.tenant_memberships WHERE tenant_id = $1 AND principal_id = $2 LIMIT 1",
+		tid.String(), pid.String()).Scan(&membership)
+	if err != nil {
+		return Principal{}, false
+	}
+	if err = tx.Commit(); err != nil {
+		return Principal{}, false
+	}
 	// last_used_at best-effort（失败忽略：鉴权不因遥测写失败而阻断）。
 	_, _ = db.ExecContext(context.WithoutCancel(ctx),
 		"UPDATE kvmcloud_core.api_keys SET last_used_at = now() WHERE key_sha256 = $1",
@@ -132,7 +146,7 @@ func ResolveAPIKey(ctx context.Context, db *sql.DB, plain string) (Principal, bo
 	}
 	return Principal{
 		ID: pid, TenantID: tid, Scopes: scopeSet,
-		Username: username.String, Role: role,
+		Username: username.String,
 	}, true
 }
 

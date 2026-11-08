@@ -50,7 +50,7 @@ sudo ./install.sh control          # 令牌生成到 /etc/cloud/join-token（060
 cat /etc/cloud/join-token
 
 # 每台计算节点（零控制面依赖）
-sudo ./install.sh agent --control-addr 10.0.0.10:9443 --token <JOIN_TOKEN> --node-name node-01
+sudo ./install.sh agent --control-addr 10.0.0.10:9443 --token-stdin --node-name node-01
 ```
 
 可选令牌策略（`/etc/cloud/control.env`）：`CONTROL_JOIN_TOKEN_TTL_HOURS=24`、`CONTROL_JOIN_TOKEN_SINGLE_USE=true`。
@@ -128,7 +128,7 @@ sudo ./install.sh uninstall all    # 或 control / agent；数据库保留，需
 | 模块 | 已实现 |
 | --- | --- |
 | 四维调度 | `POST /vms`：幂等键（24h 重放）、active 租户校验、镜像可见性/大小、配额五维守卫扣减、共享池保障余量、节点 SKIP LOCKED 预留、VM/NIC/QoS/预留/根卷/任务/outbox/审计 **单事务 17 步** |
-| 节点安全接入 | `POST /nodes/install-token`：一次性 10min Join Token（Redis），gRPC 消费时绑定 node_id/cluster_id/SPKI 指纹；返回 sha256 校验式安装命令 |
+| 节点安全接入 | 安装令牌向导暂禁用（固定返回 503）；gRPC 注册仍使用共享 `CONTROL_JOIN_TOKEN`。一次性 node/cluster/SPKI 绑定尚未接通 |
 | 带宽监控 | `GET /vms/{id}/bandwidth-metrics`：鉴权先行、Redis 时间序列、stale 标记、防伪造零流量 |
 | 镜像模块 | 镜像源 CRUD（HTTPS + 域名 allowlist + egress 限额）、远端镜像同步任务、本地镜像按需拉取（状态机 pending→downloading→verifying→converting→injecting→available）、`vms.image_source_name` 追溯 |
 

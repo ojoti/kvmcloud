@@ -3,8 +3,8 @@ package coreapi
 // 控制台用户名密码登录体系（v0.6.0）。
 //
 // 会话模型（纯 Redis，零新表）：
-//   - 会话键 kvmcloud:session:v1:<sha256(token)> → JSON 快照
-//     {principal_id, tenant_id, username, role, scopes, epoch}，TTL 24h；
+//   - 会话键 kvmcloud:session:v1:<sha256(token)> → HMAC 签名 JSON 快照
+//     {claims, signature}，TTL 24h；签名同时绑定原始 token，防止记录互换；
 //   - 滑动续期 / 删除 / 纪元读取全部经 Cache.Eval Lua（不改 Cache 接口）；
 //   - 纪元 kvmcloud:epoch:v1:<principal_id>：改密码 / 禁用即 INCR，
 //     会话内 epoch 落后即失效——改密自动踢全部旧会话，无索引、零 DB 查询；
@@ -18,12 +18,14 @@ package coreapi
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -77,6 +79,11 @@ type sessionClaims struct {
 	ScopesVersion int `json:"scopes_version"`
 }
 
+type signedSessionClaims struct {
+	Claims    sessionClaims `json:"claims"`
+	Signature string        `json:"signature"`
+}
+
 func sessionKey(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return "kvmcloud:session:v1:" + hex.EncodeToString(sum[:])
@@ -86,9 +93,12 @@ func epochKey(principalID string) string {
 	return "kvmcloud:epoch:v1:" + principalID
 }
 
-func loginFailKey(username string) string {
-	sum := sha256.Sum256([]byte(strings.ToLower(username)))
-	return "kvmcloud:login-fail:v1:" + hex.EncodeToString(sum[:])
+// loginFailAccountKey 按“用户名 + 来源 IP”计数。
+// 不能只按用户名计数，否则攻击者只要知道账号名，就能从多个 IP
+// 触发失败次数，把合法用户锁在门外。
+func loginFailAccountKey(username, ip string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(username) + "\x00" + ip))
+	return "kvmcloud:login-fail-account:v1:" + hex.EncodeToString(sum[:])
 }
 
 // loginFailIPKey 按来源 IP 计数的失败键（与用户名键分离，双维度限速）。
@@ -96,9 +106,9 @@ func loginFailIPKey(ip string) string {
 	return "kvmcloud:login-fail-ip:v1:" + ip
 }
 
-// clientIP 取请求来源地址（gin 已按可信代理设置解析）。
+// clientIP 取 TCP 对端地址，不信任未显式配置的 X-Forwarded-For 等请求头。
 func clientIP(c *gin.Context) string {
-	ip := c.ClientIP()
+	ip := c.RemoteIP()
 	if ip == "" {
 		return "unknown"
 	}
@@ -106,53 +116,64 @@ func clientIP(c *gin.Context) string {
 }
 
 // loginBlocked 判断是否处于锁定期（只读检查，不写计数）。
-// 用户名维度与 IP 维度任一超阈值即拒绝。
-func (a *API) loginBlocked(ctx context.Context, username, ip string) bool {
-	read := func(key string, max int64) bool {
+// 账号-IP 维度与 IP 维度任一超阈值即拒绝；Redis 故障或损坏状态返回错误。
+func (a *API) loginBlocked(ctx context.Context, username, ip string) (bool, error) {
+	read := func(key string, max int64) (bool, error) {
 		raw, err := a.Redis.Get(ctx, key)
+		if errors.Is(err, ErrCacheMiss) {
+			return false, nil
+		}
 		if err != nil {
-			return false // Redis 不可用时不阻断登录（可用性优先，鉴权仍靠 bcrypt）
+			return false, err
 		}
-		var n int64
-		for _, ch := range raw {
-			if ch < '0' || ch > '9' {
-				return false
-			}
-			n = n*10 + int64(ch-'0')
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			return false, errors.New("invalid login limiter state")
 		}
-		return n >= max
+		return n >= max, nil
 	}
-	return read(loginFailKey(username), loginFailMax) || read(loginFailIPKey(ip), loginIPFailMax)
+	blocked, err := read(loginFailAccountKey(username, ip), loginFailMax)
+	if err != nil || blocked {
+		return blocked, err
+	}
+	return read(loginFailIPKey(ip), loginIPFailMax)
 }
 
-// noteLoginFailure 记一次失败（两个维度都记）。
+// noteLoginFailure 记一次失败（账号-IP 与 IP 两个维度都记）。
 // 只在"密码确实错误"时调用——历史上每次请求（含成功）都先自增，
 // 导致匿名 6 次请求就能把 admin 锁死 15 分钟（M-02）。
-func (a *API) noteLoginFailure(ctx context.Context, username, ip string) {
+func (a *API) noteLoginFailure(ctx context.Context, username, ip string) error {
 	win := int(loginLockWindow.Seconds())
-	_, _ = a.Redis.Eval(ctx, luaLoginFail, []string{loginFailKey(username)}, win)
-	_, _ = a.Redis.Eval(ctx, luaLoginFail, []string{loginFailIPKey(ip)}, win)
+	if _, err := a.Redis.Eval(ctx, luaLoginFail, []string{loginFailAccountKey(username, ip)}, win); err != nil {
+		return err
+	}
+	_, err := a.Redis.Eval(ctx, luaLoginFail, []string{loginFailIPKey(ip)}, win)
+	return err
 }
 
 // clearLoginFailures 登录成功后清两个维度的计数。
-func (a *API) clearLoginFailures(ctx context.Context, username, ip string) {
-	_, _ = a.Redis.Eval(ctx, luaSessionDel, []string{loginFailKey(username)})
-	_, _ = a.Redis.Eval(ctx, luaSessionDel, []string{loginFailIPKey(ip)})
+func (a *API) clearLoginFailures(ctx context.Context, username, ip string) error {
+	if _, err := a.Redis.Eval(ctx, luaSessionDel, []string{loginFailAccountKey(username, ip)}); err != nil {
+		return err
+	}
+	_, err := a.Redis.Eval(ctx, luaSessionDel, []string{loginFailIPKey(ip)})
+	return err
 }
 
 // roleScopesVersion scope 集合的版本号。角色 scope 有增删时递增：
 // 旧会话（版本落后）在下次请求即被判失效，强制重新登录拿到新 scope——
 // 避免"升级后老会话缺新权限，页面莫名 403"。
-// v3：owner 拆分平台级 scope（H-09），旧 owner 会话登录重取。
-const roleScopesVersion = 3
+// v3：owner 拆分平台级 scope（H-09）；v4：充值改为平台专用 scope（H-07）。
+const roleScopesVersion = 4
 
 // platformOnlyScopes 仅平台租户（平台管理员）可持有的 scope：
 //   - platform:read   跨租户对账/平台数据
 //   - settings:*      全局 TLS/系统设置（影响整面）
 //   - nodes:enroll    签发节点接入令牌（可注册任意节点）
+//   - billing:topup   平台代充值入账
 //
 // 租户 owner 持有它们 = 租户管理员能替换全平台证书/读全部租户账务（H-09）。
-var platformOnlyScopes = []string{"platform:read", "settings:read", "settings:write", "nodes:enroll"}
+var platformOnlyScopes = []string{"platform:read", "settings:read", "settings:write", "nodes:enroll", "legacy:admin", "billing:topup"}
 
 // roleScopes membership 角色 → scope 全集（tenantID 用于平台管理员附加）。
 // 注意：新增/使用的 scope 必须在对应角色里出现，否则 handler 的
@@ -220,7 +241,12 @@ func (a *API) Login(c *gin.Context) {
 
 	// 限速：锁定期内直接 429（只读检查，不自增——自增即会被匿名请求滥用）。
 	// 用户名维度挡定向爆破，IP 维度挡"换用户名刷爆"（M-02）。
-	if a.loginBlocked(ctx, req.Username, ip) {
+	blocked, err := a.loginBlocked(ctx, req.Username, ip)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, "login_limiter_unavailable")
+		return
+	}
+	if blocked {
 		fail(c, http.StatusTooManyRequests, "login_locked")
 		return
 	}
@@ -238,19 +264,24 @@ func (a *API) Login(c *gin.Context) {
 		// 后端故障与审计异常不计（否则运维一故障就把管理员锁在门外）。
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errBadCredentials) ||
 			errors.Is(err, errPrincipalDisabled) || errors.Is(err, errNoPasswordSet) {
-			a.noteLoginFailure(ctx, req.Username, ip)
+			if err := a.noteLoginFailure(ctx, req.Username, ip); err != nil {
+				fail(c, http.StatusServiceUnavailable, "login_limiter_unavailable")
+				return
+			}
 		}
 		fail(c, http.StatusUnauthorized, "invalid_credentials")
 		return
 	}
 
+	if err := a.clearLoginFailures(ctx, req.Username, ip); err != nil {
+		fail(c, http.StatusServiceUnavailable, "login_limiter_unavailable")
+		return
+	}
 	token, exp, err := a.issueSession(ctx, p)
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, "session_unavailable")
 		return
 	}
-	// 成功登录清两个维度的失败计数。
-	a.clearLoginFailures(ctx, req.Username, ip)
 	// 审计（append-only）：actor = 登录主体。
 	if err := a.auditNoTx(ctx, p, "logins", "principal", p.ID); err != nil {
 		// 审计失败不阻断登录（append-only 表不可用属部署级异常，已记日志层）。
@@ -349,6 +380,9 @@ func (a *API) verifyPassword(ctx context.Context, username, password string) (Pr
 
 // issueSession 签发会话（SetNX + epoch 快照）。
 func (a *API) issueSession(ctx context.Context, p Principal) (token string, expires time.Time, err error) {
+	if len(a.sessionHMACKey) < 32 {
+		return "", time.Time{}, errors.New("session signing key unavailable")
+	}
 	raw := make([]byte, 32)
 	if _, err = rand.Read(raw); err != nil {
 		return "", time.Time{}, err
@@ -361,7 +395,11 @@ func (a *API) issueSession(ctx context.Context, p Principal) (token string, expi
 		Scopes: sortedScopes(p.Scopes), Epoch: epoch,
 		ScopesVersion: roleScopesVersion,
 	}
-	value, err := json.Marshal(claims)
+	signature, err := signSessionClaims(a.sessionHMACKey, token, claims)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	value, err := json.Marshal(signedSessionClaims{Claims: claims, Signature: signature})
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -374,30 +412,39 @@ func (a *API) issueSession(ctx context.Context, p Principal) (token string, expi
 
 // resolveSession 会话还原 + 纪元校验 + 滑动续期；失效返回 false。
 func (a *API) resolveSession(ctx context.Context, token string) (Principal, bool) {
-	return ResolveSession(ctx, a.Redis, token)
+	return ResolveSession(ctx, a.Redis, token, a.sessionHMACKey)
 }
 
 // ResolveSession 包级会话还原（authenticate 钩子在 API 实例创建前声明，
-// 故不依赖实例；纪元不匹配即失效并清理）。
-func ResolveSession(ctx context.Context, cache Cache, token string) (Principal, bool) {
+// 故不依赖实例；调用方必须传入持久化的 32 字节签名密钥。
+// 纪元或签名不匹配时会话失效。
+func ResolveSession(ctx context.Context, cache Cache, token string, signingKey ...[]byte) (Principal, bool) {
+	if cache == nil || len(signingKey) != 1 || len(signingKey[0]) < 32 {
+		return Principal{}, false
+	}
 	raw, err := cache.Get(ctx, sessionKey(token))
 	if err != nil {
 		return Principal{}, false
 	}
-	var claims sessionClaims
-	if json.Unmarshal([]byte(raw), &claims) != nil {
+	var record signedSessionClaims
+	if json.Unmarshal([]byte(raw), &record) != nil || !verifySessionClaims(signingKey[0], token, record.Claims, record.Signature) {
 		return Principal{}, false
 	}
+	claims := record.Claims
 	// 角色 scope 定义变更后旧会话失效（例如 v0.6.1 给 owner 补 volumes:read）。
 	if claims.ScopesVersion != roleScopesVersion {
 		_, _ = cache.Eval(ctx, luaSessionDel, []string{sessionKey(token)})
 		return Principal{}, false
 	}
 	var want int64
-	if v, err := cache.Get(ctx, epochKey(claims.PrincipalID)); err == nil {
-		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
-			want = n
+	v, err := cache.Get(ctx, epochKey(claims.PrincipalID))
+	if err == nil {
+		want, err = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return Principal{}, false
 		}
+	} else if !errors.Is(err, ErrCacheMiss) {
+		return Principal{}, false
 	}
 	if want != claims.Epoch {
 		// 改密 / 禁用后旧会话一律失效（并清理）。
@@ -420,6 +467,35 @@ func ResolveSession(ctx context.Context, cache Cache, token string) (Principal, 
 	}
 	return Principal{ID: pid, TenantID: tid, Username: claims.Username,
 		Role: claims.Role, Scopes: scopes}, true
+}
+
+func signSessionClaims(key []byte, token string, claims sessionClaims) (string, error) {
+	if len(key) < 32 {
+		return "", errors.New("session signing key must be at least 32 bytes")
+	}
+	payload, err := json.Marshal(struct {
+		Token  string        `json:"token"`
+		Claims sessionClaims `json:"claims"`
+	}{Token: token, Claims: claims})
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(payload)
+	return hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+func verifySessionClaims(key []byte, token string, claims sessionClaims, signature string) bool {
+	provided, err := hex.DecodeString(signature)
+	if err != nil || len(provided) != sha256.Size {
+		return false
+	}
+	wantHex, err := signSessionClaims(key, token, claims)
+	if err != nil {
+		return false
+	}
+	want, err := hex.DecodeString(wantHex)
+	return err == nil && hmac.Equal(provided, want)
 }
 
 // currentEpoch 读纪元（键缺失 = 0）。
@@ -497,6 +573,9 @@ func (a *API) auditNoTx(ctx context.Context, p Principal, action, resourceType s
 // SetPassword 重置密码（CLI/管理路径）：写哈希 + bump epoch（旧会话全体失效）。
 // 调用方保证 username 已存在；包级函数供 cmd/control passwd 子命令复用。
 func SetPassword(ctx context.Context, db *sql.DB, cache Cache, username, plain string) error {
+	if cache == nil {
+		return errors.New("session revocation cache unavailable")
+	}
 	hash, err := hashPassword(plain)
 	if err != nil {
 		return err
@@ -515,7 +594,9 @@ func SetPassword(ctx context.Context, db *sql.DB, cache Cache, username, plain s
 		"SELECT id::text FROM kvmcloud_core.principals WHERE username = $1", username).Scan(&id); err != nil {
 		return err
 	}
-	_, _ = cache.Eval(ctx, bumpEpochLua, []string{epochKey(id)})
+	if _, err := cache.Eval(ctx, bumpEpochLua, []string{epochKey(id)}); err != nil {
+		return fmt.Errorf("password changed but session revocation failed: %w", err)
+	}
 	return nil
 }
 

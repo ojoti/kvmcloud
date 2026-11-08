@@ -12,6 +12,7 @@ package agentlib
 //   - 失败返回可读原因，由调用方回报控制面置 error 并回滚状态。
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -22,6 +23,8 @@ import (
 
 	"github.com/google/uuid"
 )
+
+var ErrMigrationOutcomeUnknown = errors.New("migration outcome unknown")
 
 // macRe 规范 MAC（52:54:00:xx:xx:xx 或任意 6 段十六进制）。
 var macRe = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
@@ -136,33 +139,150 @@ func (p *Provisioner) ResetPassword(vmID, username, password string) error {
 // 复制本地盘属独立工程（需 blockcopy/rsync 通道），不在本次范围。
 // targetURI 形如 qemu+ssh://root@host/system；由控制面按目标节点生成。
 func (p *Provisioner) Migrate(vmID, targetURI string) error {
+	if p.R == nil {
+		return fmt.Errorf("migration is not configured")
+	}
 	if !strings.HasPrefix(targetURI, "qemu+ssh://") && !strings.HasPrefix(targetURI, "qemu+tcp://") &&
 		!strings.HasPrefix(targetURI, "qemu+tls://") {
 		return fmt.Errorf("迁移目标地址非法: %q", targetURI)
 	}
 	dom := DomainName(vmID)
-	if _, err := p.R.Run("virsh", "migrate", "--live", "--persistent", "--undefinesource",
-		"--verbose", dom, targetURI); err != nil {
-		return fmt.Errorf("迁移失败（本地盘不支持热迁移，需共享存储）: %w", err)
+	sourceExists, err := libvirtDomainListed(p.R, dom)
+	if err != nil {
+		return fmt.Errorf("%w: cannot verify source domain: %v", ErrMigrationOutcomeUnknown, err)
 	}
-	return nil
+	targetExists, err := remoteLibvirtDomainListed(p.R, targetURI, dom)
+	if err != nil {
+		return fmt.Errorf("%w: cannot verify target domain: %v", ErrMigrationOutcomeUnknown, err)
+	}
+	if !sourceExists {
+		if targetExists {
+			return nil
+		}
+		return fmt.Errorf("%w: domain is absent from source and target", ErrMigrationOutcomeUnknown)
+	}
+	if targetExists {
+		return fmt.Errorf("%w: domain is defined on both source and target", ErrMigrationOutcomeUnknown)
+	}
+	state, err := p.R.Run("virsh", "domstate", dom)
+	if err != nil {
+		return fmt.Errorf("cannot verify libvirt domain state: %w", err)
+	}
+	mode := "--live"
+	if libvirtDomainStopped(state) {
+		mode = "--offline"
+	} else if !libvirtDomainActive(state) {
+		return fmt.Errorf("unrecognized libvirt domain state")
+	}
+	_, migrateErr := p.R.Run("virsh", "migrate", mode, "--persistent", "--undefinesource",
+		"--verbose", dom, targetURI)
+	sourceExists, sourceErr := libvirtDomainListed(p.R, dom)
+	targetExists, targetErr := remoteLibvirtDomainListed(p.R, targetURI, dom)
+	if sourceErr != nil || targetErr != nil {
+		return fmt.Errorf("%w: cannot verify source/target after migration", ErrMigrationOutcomeUnknown)
+	}
+	if !sourceExists && targetExists {
+		return nil
+	}
+	if sourceExists && !targetExists && migrateErr != nil {
+		return fmt.Errorf("迁移失败（本地盘不支持热迁移，需共享存储）: %w", migrateErr)
+	}
+	if migrateErr != nil {
+		return fmt.Errorf("%w: %v", ErrMigrationOutcomeUnknown, migrateErr)
+	}
+	return fmt.Errorf("%w: source/target domain state is inconsistent", ErrMigrationOutcomeUnknown)
+}
+
+func remoteLibvirtDomainListed(r Runner, targetURI, domain string) (bool, error) {
+	listed, err := r.Run("virsh", "-c", targetURI, "list", "--all", "--name")
+	if err != nil {
+		return false, fmt.Errorf("cannot verify target domain list: %w", err)
+	}
+	return domainInList(listed, domain), nil
 }
 
 // Recycle 回收虚拟机：停止并取消定义（保留磁盘文件，便于恢复）。
 func (p *Provisioner) Recycle(vmID string) error {
+	if p.R == nil {
+		return fmt.Errorf("recycle is not configured")
+	}
 	dom := DomainName(vmID)
-	// 幂等：域不存在视为已回收。
-	if _, err := p.R.Run("virsh", "dominfo", dom); err != nil {
+	listed, err := libvirtDomainListed(p.R, dom)
+	if err != nil {
+		return err
+	}
+	if !listed {
+		// Only an authoritative --all listing can establish that the domain is absent.
 		return nil
 	}
-	_, _ = p.R.Run("virsh", "destroy", dom) // 已停止时 destroy 会报错，忽略
+	state, err := p.R.Run("virsh", "domstate", dom)
+	if err != nil {
+		return fmt.Errorf("cannot verify libvirt domain state: %w", err)
+	}
+	if !libvirtDomainStopped(state) {
+		if !libvirtDomainActive(state) {
+			return fmt.Errorf("unrecognized libvirt domain state")
+		}
+		if _, err = p.R.Run("virsh", "destroy", dom); err != nil {
+			return fmt.Errorf("cannot stop libvirt domain: %w", err)
+		}
+		state, err = p.R.Run("virsh", "domstate", dom)
+		if err != nil {
+			return fmt.Errorf("cannot verify stopped libvirt domain: %w", err)
+		}
+		if !libvirtDomainStopped(state) {
+			return fmt.Errorf("libvirt domain did not stop")
+		}
+	}
 	if _, err := p.R.Run("virsh", "undefine", dom, "--keep-all-storage",
 		"--managed-save", "--nvram"); err != nil {
 		if _, err2 := p.R.Run("virsh", "undefine", dom); err2 != nil {
 			return fmt.Errorf("取消域定义失败: %w", err2)
 		}
 	}
+	listed, err = libvirtDomainListed(p.R, dom)
+	if err != nil {
+		return err
+	}
+	if listed {
+		return fmt.Errorf("libvirt domain remains defined after recycle")
+	}
 	return nil
+}
+
+func libvirtDomainListed(r Runner, domain string) (bool, error) {
+	listed, err := r.Run("virsh", "list", "--all", "--name")
+	if err != nil {
+		return false, fmt.Errorf("cannot verify libvirt domain list: %w", err)
+	}
+	return domainInList(listed, domain), nil
+}
+
+func domainInList(listed, domain string) bool {
+	for _, name := range strings.Split(listed, "\n") {
+		if strings.TrimSpace(name) == domain {
+			return true
+		}
+	}
+	return false
+}
+
+func libvirtDomainStopped(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "shut off", "crashed":
+		return true
+	default:
+		return false
+	}
+}
+
+func libvirtDomainActive(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "running", "blocked", "paused", "shutdown", "in shutdown", "pmsuspended", "suspended":
+		return true
+	default:
+		return false
+	}
 }
 
 // Restore 从落盘的 domain.xml 重新定义并启动（回收站恢复）。
@@ -179,6 +299,104 @@ func (p *Provisioner) Restore(vmID string) error {
 		return fmt.Errorf("重新定义域失败: %w", err)
 	}
 	return p.ensureRunning(dom)
+}
+
+// Purge 删除已取消定义的 VM 及仅位于 Agent 数据根目录中的文件。
+// VM ID 必须是规范 UUID；无法确认域已停机/取消定义或路径安全时拒绝删除。
+func (p *Provisioner) Purge(vmID string) error {
+	if !uuidRE.MatchString(vmID) || vmID != strings.ToLower(vmID) {
+		return fmt.Errorf("vm id must be a canonical UUID")
+	}
+	if p.R == nil || p.DataDir == "" {
+		return fmt.Errorf("purge is not configured")
+	}
+	vmDir, exists, err := p.vmDataDir(vmID)
+	if err != nil {
+		return err
+	}
+	dom := DomainName(vmID)
+	found, err := libvirtDomainListed(p.R, dom)
+	if err != nil {
+		return err
+	}
+	if found {
+		state, err := p.R.Run("virsh", "domstate", dom)
+		if err != nil {
+			return fmt.Errorf("cannot verify libvirt domain state: %w", err)
+		}
+		if !libvirtDomainStopped(state) {
+			if !libvirtDomainActive(state) {
+				return fmt.Errorf("unrecognized libvirt domain state")
+			}
+			if _, err = p.R.Run("virsh", "destroy", dom); err != nil {
+				return fmt.Errorf("cannot stop libvirt domain: %w", err)
+			}
+			state, err = p.R.Run("virsh", "domstate", dom)
+			if err != nil {
+				return fmt.Errorf("cannot verify stopped libvirt domain: %w", err)
+			}
+			if !libvirtDomainStopped(state) {
+				return fmt.Errorf("libvirt domain did not stop")
+			}
+		}
+		if _, err = p.R.Run("virsh", "undefine", dom, "--keep-all-storage", "--keep-nvram"); err != nil {
+			return fmt.Errorf("cannot undefine libvirt domain: %w", err)
+		}
+		found, err = libvirtDomainListed(p.R, dom)
+		if err != nil {
+			return err
+		}
+		if found {
+			return fmt.Errorf("libvirt domain remains defined after purge")
+		}
+	}
+
+	if exists {
+		if err := os.RemoveAll(vmDir); err != nil {
+			return fmt.Errorf("cannot remove managed VM data: %w", err)
+		}
+	}
+	return nil
+}
+
+func (p *Provisioner) vmDataDir(vmID string) (string, bool, error) {
+	dataRoot, err := filepath.Abs(filepath.Clean(p.DataDir))
+	if err != nil {
+		return "", false, err
+	}
+	dataRoot, err = filepath.EvalSymlinks(dataRoot)
+	if err != nil {
+		return "", false, fmt.Errorf("cannot resolve Agent data root")
+	}
+	vmRoot := filepath.Join(dataRoot, "vms")
+	rootInfo, err := os.Lstat(vmRoot)
+	if os.IsNotExist(err) {
+		return filepath.Join(vmRoot, vmID), false, nil
+	}
+	if err != nil || rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return "", false, fmt.Errorf("VM data root is not a managed directory")
+	}
+	vmDir := filepath.Join(vmRoot, vmID)
+	if filepath.Dir(vmDir) != vmRoot {
+		return "", false, fmt.Errorf("VM data path escapes Agent data root")
+	}
+	info, err := os.Lstat(vmDir)
+	if os.IsNotExist(err) {
+		return vmDir, false, nil
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", false, fmt.Errorf("VM data path is not a managed directory")
+	}
+	resolved, err := filepath.EvalSymlinks(vmDir)
+	if err != nil {
+		return "", false, fmt.Errorf("cannot resolve VM data path")
+	}
+	rel, err := filepath.Rel(vmRoot, resolved)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false, fmt.Errorf("VM data path escapes Agent data root")
+	}
+	return vmDir, true, nil
 }
 
 // SetBandwidth 按 MAC 定位 tap 并应用/更新 HTB（min=保障，max=上限）。

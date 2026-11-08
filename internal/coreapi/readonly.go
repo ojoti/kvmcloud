@@ -33,7 +33,7 @@ func vmCapabilities(state string) gin.H {
 		"migrate":        state == "running" || state == "stopped",
 		"bandwidth":      vmStateMutable(state),
 		"delete":         vmStateMutable(state),
-		"restore":        state == "recycling",
+		"restore":        state == "deleted",
 	}
 }
 

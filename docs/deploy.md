@@ -3,7 +3,7 @@
 四种使用路径：**单机全栈**（开发/体验/小规模生产）、**主控+多节点**（生产集群）、
 **单节点接入已有主控**（扩容）、**源码部署**。
 
-> 通用端口规划：HTTP 8080 / gRPC 9443 / PostgreSQL 5432 / Redis 6379 / NATS 4222。
+> 通用端口规划：HTTP 8080（仅 loopback）/ HTTPS 443 / gRPC TLS 9443 / PostgreSQL 5432 / Redis 6379 / NATS 4222。
 > Agent 不监听端口（主动连主控）。
 
 ---
@@ -41,6 +41,9 @@ sudo -E ./install.sh all-in-one
 3. 装 KVM/libvirt，Agent 以 `CONTROL_ADDR=127.0.0.1:9443` 接入（不经外部网络）；
 4. systemd 顺序：`cloud-agent.service` `After=cloud-control.service`。
 
+本机 all-in-one 的 HTTP 与 gRPC 明文仅绑定/接受 loopback。远程管理与远程 Agent
+必须在控制面配置可被 Agent 信任的 TLS 证书后使用 HTTPS 和 gRPC TLS。
+
 验证：
 
 ```bash
@@ -60,26 +63,56 @@ export DATABASE_URL="postgres://kvmcloud:<密码>@<db-host>:5432/kvmcloud"
 export CONTROL_JOIN_TOKEN="<随机 40+ 位令牌>"   # 或让安装器生成
 sudo -E ./install.sh control
 # 安装器会打印/保存令牌：cat /etc/cloud/join-token
+# 远程启用前，配置 CONTROL_TLS_CERT/CONTROL_TLS_KEY 并重启；或经 SSH 隧道打开
+# 本机 HTTP 控制台上传证书。未配置有效证书时，远端 gRPC TLS 握手会失败。
 ```
+
+节点安装令牌向导目前保持禁用。`POST /api/v1/nodes/install-token` 返回
+`503 install_token_enrollment_unavailable`。当前 bootstrap 仍使用共享 JOIN_TOKEN：
+新节点注册使用该令牌，已有节点重注册必须使用本节点 secret；`/agent/enroll` 仍允许
+共享令牌为尚未签发 secret 的已登记节点首次签发，因此首次接入/迁移仍有抢先认领窗口。
+不要把共享令牌长期发给不可信节点；该窗口需由未来按节点绑定的一次性迁移令牌彻底关闭。
+
+后续实现时，公开接入地址需要在 `/etc/cloud/control.env` 中配置：
+
+```ini
+CONTROL_PUBLIC_GRPC_ADDR=control.example.com:9443
+CONTROL_PUBLIC_HTTP_URL=https://control.example.com
+```
+
+gRPC 地址必须是有效的 `host:port`；HTTPS 地址必须是无路径、查询或片段的
+`https://` origin。两者的主机名都必须能通过 Agent 的 TLS 证书校验（SAN 与
+系统信任链匹配）。当前这些设置仅供后续接通注册协议使用。
 
 可选令牌策略（`/etc/cloud/control.env`）：
 
 ```ini
 CONTROL_JOIN_TOKEN_TTL_HOURS=24       # 有效期
-CONTROL_JOIN_TOKEN_SINGLE_USE=false   # 一次性使用
+CONTROL_JOIN_TOKEN_SINGLE_USE=false   # 进程内按节点限制；重启/多副本不构成持久单次令牌
 ```
 
 ### 2.2 每台计算节点
 
 ```bash
 sudo ./install.sh agent \
-  --control-addr 10.0.0.10:9443 \
-  --token <JOIN_TOKEN> \
+  --control-addr control.example.com:9443 \
+  --control-http-url https://control.example.com \
+  --token-stdin \
   --node-name node-01 \
   --cpu-ratio 4 --mem-ratio 1.5 --disk-ratio 2 --bw-ratio 1
 ```
 
+运行后在隐藏提示中输入 JOIN_TOKEN。也可从受控 stdin 管道传入；不要将令牌放进命令参数、
+shell 历史或环境变量。安装器会先把令牌写入权限为 `0600` 的 Agent 环境文件；Agent 成功
+签发并持久化节点 secret 后会从该文件移除 JOIN_TOKEN，后续注册和心跳只用逐节点 secret。
+升级未 enroll 的存量节点时，需确保该节点已同步到 core 节点表，并重启新版 Agent 完成签发；
+若签发未完成，已有节点的共享令牌注册会被拒绝，需检查控制面日志和 core 节点映射。
+
 - agent 模式 **不安装 PG/Redis/NATS**，只装 KVM/libvirt/TC；
+- 远程 `CONTROL_ADDR` 必须使用 TLS 证书 SAN 匹配的主机名/IP；默认使用系统 CA。
+  私有 CA 可预先放到 Agent 主机并传入 `--control-ca-cert /etc/cloud/control-ca.pem`；
+  仅当 gRPC 地址是 IP/别名而证书 SAN 使用另一个 DNS 名时，额外传
+  `--control-tls-server-name control.example.com`。HTTP API 始终必须是 HTTPS；
 - 注册幂等：同 `--node-name` 重装返回同一节点 ID；
 - 验收：主控上 `GET /api/v1/nodes` 可见全部节点且 `status=online`。
 
@@ -90,13 +123,21 @@ sudo ./install.sh agent \
 与 2.2 完全一致（节点零控制面依赖）：
 
 ```bash
-sudo ./install.sh agent --control-addr 10.0.0.10:9443 --token <JOIN_TOKEN>
+sudo ./install.sh agent --control-addr control.example.com:9443 \
+  --control-http-url https://control.example.com --token-stdin
 ```
+
+安装器会通过隐藏提示读取 JOIN_TOKEN；不要把令牌作为命令行参数传递。
+
+远程节点命令请使用控制面 TLS 证书域名，并配置 `--control-http-url https://域名`；
+仅在该域名不是公有 CA 信任链时添加 `--control-ca-cert`。旧的远程明文 `http://`
+与 gRPC insecure 连接会被拒绝，不再有回退路径。
 
 已装环境跳过系统依赖：
 
 ```bash
-sudo ./install.sh agent --control-addr 10.0.0.10:9443 --token <JOIN_TOKEN> --no-deps
+sudo ./install.sh agent --control-addr control.example.com:9443 \
+  --control-http-url https://control.example.com --token-stdin --no-deps
 ```
 
 ---
@@ -164,9 +205,9 @@ curl -X PUT http://127.0.0.1:8080/api/v1/nodes/<node-id>/ratios \
 | 前置 | 环境变量 | 说明 |
 | --- | --- | --- |
 | kvmcloud_core 基线 | `KVMCLOUD_CORE_MIGRATE=true`（默认）、`KVMCLOUD_CORE_DSN`（默认 DATABASE_URL） | 首次启动幂等应用 001→002→003（+004/005 增量补建）并种子平台租户/默认网络；迁移账号需 CREATEROLE（安装器已保证） |
-| Redis | `REDIS_URL`（默认 `redis://127.0.0.1:6379`，`none` 显式关闭） | Join Token 一次性消费、带宽指标缓存 |
+| Redis | `REDIS_URL`（默认 `redis://127.0.0.1:6379`，`none` 显式关闭） | 登录限速、会话与带宽指标缓存 |
 | 控制台鉴权 | `KVMCLOUD_CONSOLE_TOKEN`（安装器随机生成） | 新架构 API 的静态 Bearer；浏览器首次访问控制台时粘贴一次（存 localStorage） |
-| 节点接入向导 | `INSTALLER_URL` + `INSTALLER_SHA256`（可选） | 未配置时仅 `POST /nodes/install-token` 返回 503，其余功能正常 |
+| 节点接入向导 | 暂不可用 | 短期安装令牌尚未接入注册/凭据签发；端点固定 fail-closed 返回 503，不会签发不可用凭据 |
 
 ### 控制台前端内嵌（v0.5.0 起）
 
@@ -182,22 +223,25 @@ curl -X PUT http://127.0.0.1:8080/api/v1/nodes/<node-id>/ratios \
 ### 控制台隐身入口（随机路径 + 随机端口）
 
 控制台默认**不可扫描发现**：安装器生成随机 HTTP 端口（20000-29000），
-主控自动生成随机入口路径并持久化。入口形如 `http://IP:24371/kc-9f8e2d1a/`。
+HTTP 仅绑定 `127.0.0.1`；主控自动生成随机入口路径并持久化。入口形如
+`http://127.0.0.1:24371/kc-9f8e2d1a/`。远程访问使用 HTTPS，或通过 SSH 本地端口转发。
 
 | 项 | 行为 |
 | --- | --- |
-| 随机端口 | 安装器写入 `CONTROL_HTTP_ADDR=:<随机>`（重装保留旧值；`KC_HTTP_PORT=8080` 固定；env 显式设 `CONTROL_HTTP_ADDR` 则完全尊重） |
+| 随机端口 | 安装器写入 `CONTROL_HTTP_ADDR=127.0.0.1:<随机>`（重装保留旧值；`KC_HTTP_PORT=8080` 固定；旧 `:<port>` 自动迁移到 loopback；非 loopback 值拒绝） |
 | 随机路径 | `CONTROL_UI_PREFIX` 未配置时自动生成 `/kc-<8hex>`，持久化 `/var/lib/kvmcloud/control-ui-path`（0600，`cat` 找回；升级/重启不变） |
 | 生效范围 | 仅前端 SPA：`/` 与任意 SPA 路由返回**通用 404**（与不存在路径无法区分）；正确前缀返回控制台 |
 | 不受影响 | `/api/*`（Agent/控制台 API 照常）、`/healthz`、带 hash 的静态资源 `/assets/*`（前端零改动） |
 | 关闭/自定义 | env 配 `CONTROL_UI_PREFIX=/my-segment`（单段字母数字-_，8-63 字符）或 `=off`（回到 `/` 直出）；非法值 fail-open 忽略 |
 | 找回入口 | `cat /var/lib/kvmcloud/control-ui-path`；安装摘要打印完整入口 URL |
 
-Agent 对接与 API 调用不受影响（gRPC 仍 :9443；API 经 `/api/` 前缀，与 UI 前缀无关）。
+隐身路径仅是 UI 路由，不是安全边界。Agent/API 经 `/api/` 前缀，与 UI 前缀无关；
+HTTP listener loopback 限制与该路径独立生效。
 
 ### 内置 HTTPS（TLS 证书）
 
-主控内置 HTTPS 监听（`internal/tlsmgr`），证书两种来源，**互斥、部署配置优先**：
+主控内置 HTTPS 监听（`internal/tlsmgr`），同一证书也供远程 gRPC TLS 使用；
+远端 Agent 校验证书链和主机名。证书两种来源，**互斥、部署配置优先**：
 
 | 方式 | 配置 | 热生效 | 适用 |
 | --- | --- | --- | --- |
@@ -211,7 +255,12 @@ Agent 对接与 API 调用不受影响（gRPC 仍 :9443；API 经 `/api/` 前缀
   `/var/lib/kvmcloud/tls/`），重启自动恢复；私钥不入数据库、API 永不回显；
 - 证书状态（模式/域名/签发者/有效期/剩余天数）：`GET /api/v1/settings/tls`
   （scope `settings:read`）；上传：`PUT /api/v1/settings/tls`（scope `settings:write`）；
-- 未配置任何证书时 HTTPS 监听跳过，:8080 HTTP 照常服务（两种入口并存）。
+- HTTP 始终只监听 loopback；`:443` 与远程 gRPC listener 在证书未就绪时拒绝 TLS 握手，
+  不回退明文。gRPC 只在 loopback 接受明文，以兼容同机 all-in-one Agent。
+- 初次上传证书可通过 SSH tunnel 转发 `127.0.0.1:<CONTROL_HTTP_ADDR端口>`，再访问控制台
+  设置页；不要通过公网 HTTP 上传私钥。
+- 远程 Agent 的公有 CA 证书无需额外配置；私有 CA 以只包含 CA 证书的 PEM 文件通过
+  `--control-ca-cert` 提供。不要设置跳过证书验证的选项，客户端不提供此类回退。
 
 **acme.sh 示例（DNS 验证签发 + 自动续期，续期后热生效）**：
 
@@ -285,7 +334,7 @@ curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh \
 4. 虚拟机页创建（远端镜像模式）→ 202 + `image_pull_required` → 任务进度 → 实例列表出现；
 5. 行内「删除」→ 状态 recycling（回收站）→ 任务中心可见 `vm.recycle`；
 6. 审计页出现对应 `vms.create` / `image.pull` 等记录；
-7. 节点页接入向导生成安装命令（需 INSTALLER_URL/SHA256 已配置）。
+7. `POST /api/v1/nodes/install-token` 返回 `503 install_token_enrollment_unavailable`，确认未签发未接通的节点凭据。
 
 ### 预置第三方镜像源
 

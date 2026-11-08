@@ -8,8 +8,7 @@ package coreapi
 // node secret（明文仅签发时返回一次，库里只存 SHA-256），之后所有 Agent→
 // 控制面 HTTP 请求必须带 X-Node-ID + X-Node-Secret。
 //
-// 兼容滚动升级：节点尚未 enroll（node_secret_hash 为空）时放行并打 WARN；
-// 新版 Agent 启动即自动 enroll，签发后强制校验。重新 enroll 即轮换凭据。
+// 未 enroll 的节点也拒绝访问。部署升级时必须先让 Agent 完成凭据签发。
 
 import (
 	"context"
@@ -21,6 +20,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -49,13 +50,8 @@ func nodeSecretHash(secret string) string {
 // 响应：{"node_id": "<core uuid>", "secret": "<64 hex>"}（secret 明文仅此一次）
 func (a *API) EnrollNode(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
-	// 注册通道未配置 join token = 节点注册本就被禁用（main.go 的 joinAuth 同语义）。
-	if a.JoinToken == "" {
+	if a.JoinTokenValidator == nil || !a.JoinTokenValidator.Configured() {
 		fail(c, http.StatusServiceUnavailable, "join_token_not_configured")
-		return
-	}
-	if !constantTimeBearer(c, a.JoinToken) {
-		fail(c, http.StatusUnauthorized, "invalid_join_token")
 		return
 	}
 	var req struct {
@@ -67,6 +63,11 @@ func (a *API) EnrollNode(c *gin.Context) {
 	hostname := trimAndLower(req.Hostname)
 	if hostname == "" || len(hostname) > 255 {
 		fail(c, http.StatusUnprocessableEntity, "invalid_hostname")
+		return
+	}
+	token, ok := bearerToken(c)
+	if !ok || a.JoinTokenValidator.ValidateEnrollment(token, hostname) != nil {
+		fail(c, http.StatusUnauthorized, "invalid_join_token")
 		return
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
@@ -90,7 +91,7 @@ func (a *API) EnrollNode(c *gin.Context) {
 	// query.Update（Dollar 占位符）：裸 sq.Update 生成 `?`，pgx 直接报错。
 	sqlText, args, err := query.Update("kvmcloud_core.nodes").
 		Set("node_secret_hash", nodeSecretHash(secret)).
-		Where(sq.Eq{"id": nodeID.String()}).ToSql()
+		Where(sq.Eq{"id": nodeID.String(), "node_secret_hash": ""}).ToSql()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "internal_error")
 		return
@@ -101,7 +102,7 @@ func (a *API) EnrollNode(c *gin.Context) {
 		return
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		fail(c, http.StatusNotFound, "unknown_node")
+		fail(c, http.StatusConflict, "node_already_enrolled")
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"node_id": nodeID.String(), "secret": secret})
@@ -109,15 +110,20 @@ func (a *API) EnrollNode(c *gin.Context) {
 
 // constantTimeBearer 校验 Authorization: Bearer <token>（常数时间）。
 func constantTimeBearer(c *gin.Context, want string) bool {
+	token, ok := bearerToken(c)
+	return ok && subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1
+}
+
+func bearerToken(c *gin.Context) (string, bool) {
 	const prefix = "Bearer "
 	h := c.Request.Header.Get("Authorization")
 	if len(h) <= len(prefix) || h[:len(prefix)] != prefix {
-		return false
+		return "", false
 	}
-	return subtle.ConstantTimeCompare([]byte(h[len(prefix):]), []byte(want)) == 1
+	return h[len(prefix):], true
 }
 
-// errNoCredentialYet 节点尚未 enroll（兼容窗口信号）。
+// errNoCredentialYet 节点尚未 enroll。
 var errNoCredentialYet = errors.New("node credential not enrolled")
 
 // loadNodeCredential 读取节点的凭据哈希。未纳管 → sql.ErrNoRows 透传。
@@ -144,14 +150,14 @@ func verifyNodeSecret(hash, secret string) bool {
 }
 
 // ValidateNodeCredential 校验"解析出的 core 节点"的凭据。
-//   - 节点未 enroll → 返回 nil（兼容窗口；调用方决定是否告警）
+//   - 节点未 enroll → 返回错误
 //   - 已 enroll 且匹配 → nil
 //   - 其余 → 非 nil 错误（含原因码）
 func (a *API) ValidateNodeCredential(ctx context.Context, nodeID uuid.UUID,
 	idHeader, secret string) error {
 	hash, err := a.loadNodeCredential(ctx, nodeID)
 	if errors.Is(err, errNoCredentialYet) {
-		return nil // 兼容窗口：老 Agent 尚未升级
+		return errors.New("node credential not enrolled")
 	}
 	if err != nil {
 		return err
@@ -183,6 +189,9 @@ func (a *API) ValidateNodeCredentialByHostname(ctx context.Context, hostname,
 // nodeAuth 每请求都会走：不能像 AgentResolveNodeIDByHostname 那样
 // 为一次 SELECT 开短事务（多一次 begin/commit 往返）。
 func (a *API) resolveNodeIDLight(ctx context.Context, hostname string) (uuid.UUID, error) {
+	if os.Getenv("KC_TRACE_STACK") != "" {
+		debug.PrintStack()
+	}
 	var id string
 	err := a.DB.QueryRowContext(ctx,
 		"SELECT id FROM kvmcloud_core.nodes WHERE hostname = $1 ORDER BY created_at LIMIT 1",
@@ -202,7 +211,8 @@ func (a *API) nodeAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		hostname := trimAndLower(c.Query("hostname"))
 		if hostname == "" {
-			fail(c, http.StatusBadRequest, "hostname_required")
+			c.AbortWithStatusJSON(http.StatusBadRequest,
+				gin.H{"error": gin.H{"code": "hostname_required"}})
 			return
 		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
@@ -210,17 +220,22 @@ func (a *API) nodeAuth() gin.HandlerFunc {
 		nodeID, err := a.resolveNodeIDLight(ctx, hostname)
 		if err != nil {
 			databaseError(c, err)
+			// databaseError 只写响应不 Abort —— 中间件必须显式中止，
+			// 否则链上 handler 照常执行（鉴权形同虚设）。
+			c.Abort()
 			return
 		}
-		if nodeID != uuid.Nil {
-			// 未纳管（uuid.Nil）放行：handler 按"空队列"处理（存量语义——
-			// 尚未同步进 core 表的节点轮询不应收到 4xx 噪音）。
-			if err := a.ValidateNodeCredential(ctx, nodeID,
-				c.GetHeader("X-Node-ID"), c.GetHeader("X-Node-Secret")); err != nil {
-				a.logNodeAuthFailure(hostname, err)
-				fail(c, http.StatusUnauthorized, "node_credential_required")
-				return
-			}
+		if nodeID == uuid.Nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized,
+				gin.H{"error": gin.H{"code": "node_credential_required"}})
+			return
+		}
+		if err := a.ValidateNodeCredential(ctx, nodeID,
+			c.GetHeader("X-Node-ID"), c.GetHeader("X-Node-Secret")); err != nil {
+			a.logNodeAuthFailure(hostname, err)
+			c.AbortWithStatusJSON(http.StatusUnauthorized,
+				gin.H{"error": gin.H{"code": "node_credential_required"}})
+			return
 		}
 		c.Next()
 	}
@@ -246,6 +261,12 @@ func (a *API) Authorize(c *gin.Context) bool {
 	p, err := a.Authenticate(c.Request.Context(), c.Request)
 	if err != nil || p.ID == uuid.Nil {
 		return false
+	}
+	if a.PrincipalStatusFn != nil {
+		disabled, known := a.PrincipalStatusFn(c.Request.Context(), p.ID)
+		if !known || disabled {
+			return false
+		}
 	}
 	c.Set(principalKey, p)
 	return true

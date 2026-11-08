@@ -152,9 +152,9 @@ CREATE TABLE vms (
     vcpus bigint NOT NULL CHECK (vcpus BETWEEN 1 AND 4096),
     memory_mib bigint NOT NULL CHECK (memory_mib BETWEEN 128 AND 16777216),
     root_disk_gib bigint NOT NULL CHECK (root_disk_gib BETWEEN 1 AND 1048576),
-    state text NOT NULL DEFAULT 'creating' CHECK (state IN
+    state text NOT NULL DEFAULT 'creating' CONSTRAINT vms_state_check CHECK (state IN
         ('creating','running','stopped','resizing','adopting','migrating',
-         'recycling','recycled','deleting','deleted','error')),
+         'recycling','restoring','purging','recycled','deleting','deleted','error')),
     desired_version bigint NOT NULL DEFAULT 1,
     observed_version bigint NOT NULL DEFAULT 0,
     pre_delete_state text NOT NULL DEFAULT '',   -- 回收站恢复目标态（DELETE 时快照）
@@ -166,9 +166,9 @@ CREATE TABLE vms (
     CHECK (observed_version BETWEEN 0 AND desired_version),
     CHECK (purge_after IS NULL OR (deleted_at IS NOT NULL AND purge_after >= deleted_at))
 );
-CREATE UNIQUE INDEX vms_live_name ON vms(tenant_id, name) WHERE state <> 'deleted';
-CREATE INDEX vms_node ON vms(node_id) WHERE state <> 'deleted';
-CREATE INDEX vms_recycle ON vms(purge_after) WHERE state IN ('recycling','recycled');
+CREATE UNIQUE INDEX vms_live_name ON vms(tenant_id, name) WHERE state NOT IN ('deleted','recycled');
+CREATE INDEX vms_node ON vms(node_id) WHERE state NOT IN ('deleted','recycled');
+CREATE INDEX vms_recycle ON vms(node_id, purge_after) WHERE state = 'deleted';
 
 CREATE TABLE vm_nics (
     id uuid PRIMARY KEY,

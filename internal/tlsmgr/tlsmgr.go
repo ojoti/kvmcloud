@@ -96,8 +96,11 @@ func FromEnv(log *slog.Logger, dataDir, httpsAddr string) (*Manager, error) {
 	m := New(log, dataDir, httpsAddr)
 	certPath := os.Getenv("CONTROL_TLS_CERT")
 	keyPath := os.Getenv("CONTROL_TLS_KEY")
-	if certPath == "" || keyPath == "" {
+	if certPath == "" && keyPath == "" {
 		return m, nil
+	}
+	if certPath == "" || keyPath == "" {
+		return nil, errors.New("CONTROL_TLS_CERT and CONTROL_TLS_KEY must be configured together")
 	}
 	if !filepath.IsAbs(certPath) || !filepath.IsAbs(keyPath) {
 		return nil, errors.New("CONTROL_TLS_CERT/CONTROL_TLS_KEY 必须是绝对路径")

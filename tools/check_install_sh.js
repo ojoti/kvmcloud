@@ -1,8 +1,7 @@
-// install.sh 静态平衡检查：引号配对、case/esac、if/fi、大括号计数。
-// 只读分析，不执行脚本。路径安全：目标文件名固定为仓库根的安装脚本，
-// 校验文件存在后仅读内存分析，无任何文件写入。
+// install.sh Bash syntax check. This invokes Bash's parser only; the installer is not executed.
 const fs = require('fs');
 const path = require('path');
+const { execFileSync, spawnSync } = require('child_process');
 
 const repoRoot = path.resolve(__dirname, path.join('..'));
 const target = path.join(repoRoot, 'install.sh');
@@ -11,43 +10,36 @@ if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
   process.exit(2);
 }
 const src = fs.readFileSync(target, 'utf8');
-const lines = src.split('\n');
-const errs = [];
-
-// 1) 引号逐行平衡（忽略注释内与反斜杠转义）
-lines.forEach((ln, idx) => {
-  let inDQ = false, inSQ = false, prev = '';
-  for (let i = 0; i < ln.length; i++) {
-    const c = ln[i];
-    if (prev !== '\\') {
-      if (!inSQ && c === '"') inDQ = !inDQ;
-      else if (!inDQ && c === "'") inSQ = !inSQ;
-      else if (!inDQ && !inSQ && c === '#') break; // 注释
-    }
-    prev = c;
-  }
-  if (inDQ || inSQ) errs.push(`line ${idx + 1}: unclosed quote`);
-});
-
-// 2) 块结构配对（词法层）
-const tokens = src
-  .replace(/#[^\n]*/g, '')
-  .replace(/(["'])(?:\\.|(?!\1)[^\\])*\1/g, "''")
-  .split(/\s+/);
-let ifDepth = 0, caseDepth = 0;
-for (const t of tokens) {
-  if (t === 'if') ifDepth++;
-  else if (t === 'fi') ifDepth--;
-  else if (t === 'case') caseDepth++;
-  else if (t === 'esac') caseDepth--;
+if (!src.startsWith('#!')) {
+  console.error('install.sh must start with a shebang');
+  process.exit(1);
 }
-if (ifDepth !== 0) errs.push(`unbalanced if/fi (delta ${ifDepth})`);
-if (caseDepth !== 0) errs.push(`unbalanced case/esac (delta ${caseDepth})`);
 
-// 3) 大括号计数（排除参数展开语法）
-const stripped = src.replace(/\$\{[^}]*\}/g, '');
-const open = (stripped.match(/{/g) || []).length;
-const close = (stripped.match(/}/g) || []).length;
-if (open !== close) errs.push(`brace count {=${open} }=${close}`);
+const candidates = [];
+if (process.env.GIT_BASH) candidates.push(process.env.GIT_BASH);
+if (process.platform === 'win32') {
+  try {
+    const git = execFileSync('where.exe', ['git'], { encoding: 'utf8' })
+      .split(/\r?\n/).map(value => value.trim()).find(Boolean);
+    if (git) candidates.push(path.resolve(path.dirname(git), '..', 'bin', 'bash.exe'));
+  } catch (_) {}
+  candidates.push(
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin', 'bash.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Git', 'bin', 'bash.exe')
+  );
+}
+candidates.push('bash');
 
-console.log(errs.length ? 'CHECK_ERRORS: ' + errs.join('; ') : 'STATIC_CHECK_OK');
+let lastError = '';
+for (const bash of [...new Set(candidates)]) {
+  const result = spawnSync(bash, ['-n', target], { encoding: 'utf8' });
+  if (result.error && result.error.code === 'ENOENT') continue;
+  if (result.status === 0) {
+    console.log('SHELL_SYNTAX_OK');
+    process.exit(0);
+  }
+  lastError = result.stderr || result.error?.message || `bash exited with ${result.status}`;
+}
+
+console.error(lastError || 'bash not found; install Bash or set GIT_BASH to its executable');
+process.exit(1);

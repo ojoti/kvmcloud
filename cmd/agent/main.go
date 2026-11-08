@@ -11,7 +11,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -19,7 +18,6 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 
 	cloudv1 "github.com/kvm-cloud/platform/internal/pb/cloudv1"
 	"github.com/kvm-cloud/platform/internal/agentlib"
@@ -78,15 +76,35 @@ func main() {
 	controlAddr := os.Getenv("CONTROL_ADDR")
 	joinToken := os.Getenv("JOIN_TOKEN")
 	nodeName := envOr("NODE_NAME", hostname())
-	if controlAddr == "" || joinToken == "" {
-		log.Error("CONTROL_ADDR and JOIN_TOKEN are required")
+	dataDir := envOr("AGENT_DATA_DIR", "/var/lib/kvmcloud")
+	nodeCreds := loadNodeCredentials(dataDir)
+	if controlAddr == "" || (joinToken == "" && nodeCreds == nil) {
+		log.Error("CONTROL_ADDR and either JOIN_TOKEN or persisted node credentials are required")
+		os.Exit(1)
+	}
+	caFile := os.Getenv("AGENT_TLS_CA_CERT")
+	serverName := os.Getenv("AGENT_TLS_SERVER_NAME")
+	controlHTTP, err := resolveControlHTTP(os.Getenv("CONTROL_HTTP_ADDR"),
+		controlAddr, envOr("CONTROL_HTTP_PORT", "8080"))
+	if err != nil {
+		log.Error("invalid control API address", "err", err)
+		os.Exit(1)
+	}
+	grpcCreds, err := grpcTransportCredentials(controlAddr, caFile, serverName)
+	if err != nil {
+		log.Error("control gRPC TLS configuration invalid", "err", err)
+		os.Exit(1)
+	}
+	httpTransport, err := newControlHTTPTransport(caFile, serverName)
+	if err != nil {
+		log.Error("control HTTP TLS configuration invalid", "err", err)
 		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	conn, err := grpc.NewClient(controlAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(controlAddr, grpc.WithTransportCredentials(grpcCreds))
 	if err != nil {
 		log.Error("dial control plane", "addr", controlAddr, "err", err)
 		os.Exit(1)
@@ -100,6 +118,15 @@ func main() {
 	// 物理带宽：env 覆盖 > 网卡协商速率 > 1Gbps 缺省（启动时定，注册与心跳一致）
 	nicKbps := agentlib.ResolveNICBandwidthKbps(envOr("AGENT_NIC", ""), envInt64("AGENT_NIC_BANDWIDTH_KBPS", 0))
 	log.Info("nic bandwidth resolved", "kbps", nicKbps)
+	if nodeCreds == nil {
+		// Existing nodes need their credential migrated before Register because
+		// the control plane no longer accepts the shared token for updates.
+		nodeCreds = enrollNodeCredentials(ctx, log, newControlHTTPClient(30*time.Second, httpTransport),
+			controlHTTP, joinToken, nodeName, dataDir)
+	}
+	if retireJoinToken(log, nodeCreds) {
+		joinToken = ""
+	}
 
 	// --- 注册（幂等，重试到成功） ---
 	nodeID := ""
@@ -111,7 +138,7 @@ func main() {
 			continue
 		}
 		resp, err := nodeClient.Register(ctx, &cloudv1.RegisterRequest{
-			Token:                    joinToken,
+			Token:                    heartbeatToken(nodeCreds, joinToken),
 			NodeName:                 nodeName,
 			Hostname:                 hostname(),
 			PhysicalVcpus:            snap.PhysicalVCPUs,
@@ -137,8 +164,6 @@ func main() {
 	//     当前版本 Agent 轮询控制面 HTTP 获取 pending 变更，保持简单可靠） ---
 
 	// --- 建机任务循环：拉取本节点 pending → qemu-img/virsh 建机 → 回报结果 ---
-	controlHTTP := resolveControlHTTP(os.Getenv("CONTROL_HTTP_ADDR"),
-		controlAddr, envOr("CONTROL_HTTP_PORT", "8080"))
 	prov := &agentlib.Provisioner{
 		R:         runner,
 		DataDir:   envOr("AGENT_DATA_DIR", "/var/lib/kvmcloud"),
@@ -159,17 +184,21 @@ func main() {
 			provInterval = d
 		}
 	}
-	// --- 节点凭据（v0.9.6，C-02）：JOIN_TOKEN 换 per-node secret，
-	//     之后命令/建机/用量三个 HTTP 通道全部携带 X-Node-Secret。 ---
-	dataDir := envOr("AGENT_DATA_DIR", "/var/lib/kvmcloud")
-	nodeCreds := enrollNodeCredentials(ctx, log, &http.Client{Timeout: 30 * time.Second},
-		controlHTTP, joinToken, nodeName, dataDir)
+	// --- 节点凭据（v0.9.6，C-02）：JOIN_TOKEN 仅用于首次注册/签发；
+	//     后续注册、心跳和 HTTP 通道使用 per-node secret。 ---
+	if nodeCreds == nil {
+		nodeCreds = enrollNodeCredentials(ctx, log, newControlHTTPClient(30*time.Second, httpTransport),
+			controlHTTP, joinToken, nodeName, dataDir)
+	}
+	if retireJoinToken(log, nodeCreds) {
+		joinToken = ""
+	}
 
-	pc := &provisionClient{http: &http.Client{Timeout: 120 * time.Second}, baseURL: controlHTTP, nodeID: nodeID, creds: nodeCreds}
+	pc := &provisionClient{http: newControlHTTPClient(120*time.Second, httpTransport), baseURL: controlHTTP, nodeID: nodeID, creds: nodeCreds}
 	go runProvisionLoop(ctx, log, pc, prov, provInterval)
 
 	// --- 命令任务循环：outbox 投递通道（重装/电源等），与建机共享 virsh 串行锁 ---
-	cc := &commandClient{http: &http.Client{Timeout: 150 * time.Second}, baseURL: controlHTTP, hostname: nodeName, creds: nodeCreds}
+	cc := &commandClient{http: newControlHTTPClient(150*time.Second, httpTransport), baseURL: controlHTTP, hostname: nodeName, creds: nodeCreds}
 	go runCommandLoop(ctx, log, cc, prov, provInterval)
 
 	// 用量采集上报（v0.9.1）：周期读取各 VM 出向累计字节 → 控制面入账并
@@ -262,4 +291,16 @@ func hostname() string {
 		return "unknown"
 	}
 	return h
+}
+
+func retireJoinToken(log *slog.Logger, nodeCreds *nodeCredentials) bool {
+	if nodeCreds == nil || !nodeCreds.persisted {
+		return false
+	}
+	if err := removeJoinTokenFromEnvFile("/etc/cloud/agent.env"); err != nil {
+		log.Warn("could not remove shared join token from Agent environment file", "err", err)
+		return false
+	}
+	_ = os.Unsetenv("JOIN_TOKEN")
+	return true
 }

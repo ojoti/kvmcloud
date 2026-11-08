@@ -238,6 +238,11 @@ func (a *API) ResetVMPassword(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "serialization_failed")
 		return
 	}
+	encryptedBody, err := encryptSensitiveValue(a.sensitiveDataKey, body)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, "credential_encryption_unavailable")
+		return
+	}
 	writes := []sq.Sqlizer{
 		query.Update("kvmcloud_core.vms").Set("desired_version", sq.Expr("desired_version + 1")).
 			Where(sq.Eq{"id": vmID.String()}),
@@ -246,7 +251,7 @@ func (a *API) ResetVMPassword(c *gin.Context) {
 		query.Insert("kvmcloud_core.outbox_events").Columns(
 			"id", "tenant_id", "task_id", "node_id", "subject", "payload").
 			Values(eventID.String(), p.TenantID.String(), taskID.String(), nodeID,
-				"kvmcloud.commands."+nodeID, string(body)),
+				"kvmcloud.commands."+nodeID, string(encryptedBody)),
 	}
 	for _, write := range writes {
 		if _, err = exec(ctx, tx, write); err != nil {

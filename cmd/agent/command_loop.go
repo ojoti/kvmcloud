@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -129,6 +130,7 @@ type powerPayload struct {
 
 // natPayload 节点级全量 NAT 快照（控制面 enrichNATPayload 富化后下发）。
 type natPayload struct {
+	VMID     string `json:"vm_id"`
 	Mode     string `json:"mode"`
 	WANIFace string `json:"wan_iface"`
 	PublicIP string `json:"public_ip"`
@@ -357,36 +359,16 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
 			return false, "nat_payload_invalid", ""
 		}
-		applier := &agentlib.NftApplier{
-			R:       agentlib.ExecRunner{},
-			ConfDir: filepath.Join(prov.DataDir, "nft"),
-		}
-		// 未配置公网出口（或桥接模式）：清空 NAT 表即可（声明式收敛）。
-		if p.PublicIP == "" || p.Mode == "bridge" || p.WANIFace == "" {
-			if err := applier.RemoveNAT(); err != nil {
-				log.Warn("nat clear failed", "task_id", cmd.TaskID, "err", err)
-				return false, err.Error(), ""
-			}
-			log.Info("nat table cleared (no public egress configured)", "task_id", cmd.TaskID)
-			return true, "", ""
-		}
-		mappings := make([]agentlib.PortForwarding, 0, len(p.Mappings))
-		for _, m := range p.Mappings {
-			mappings = append(mappings, agentlib.PortForwarding{
-				Protocol: m.Protocol, ExternalPort: m.ExternalPort,
-				InternalPort: m.InternalPort, InternalIPv4: m.InternalIPv4,
-			})
-		}
 		agentMu.Lock()
-		err := applier.ApplyNAT(p.WANIFace, mappings)
+		err := applyNATSnapshot(prov.DataDir, p)
 		agentMu.Unlock()
 		if err != nil {
-			log.Warn("nat apply failed", "task_id", cmd.TaskID,
-				"wan_iface", p.WANIFace, "mappings", len(mappings), "err", err)
+			log.Warn("nat apply failed", "task_id", cmd.TaskID, "wan_iface", p.WANIFace,
+				"mappings", len(p.Mappings), "err", err)
 			return false, err.Error(), ""
 		}
 		log.Info("nat applied", "task_id", cmd.TaskID, "wan_iface", p.WANIFace,
-			"public_ip", p.PublicIP, "mappings", len(mappings), "deleting", len(p.Deleting))
+			"public_ip", p.PublicIP, "mappings", len(p.Mappings), "deleting", len(p.Deleting))
 		return true, "", ""
 
 	// —— v0.9.1：补齐此前 Control Plane 已下发、Agent 未实现的全部任务类型 ——
@@ -453,6 +435,10 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		err := prov.Migrate(vmID, p.TargetURI)
 		agentMu.Unlock()
 		if err != nil {
+			if errors.Is(err, agentlib.ErrMigrationOutcomeUnknown) {
+				log.Warn("migration outcome unknown", "vm_id", vmID, "task_id", cmd.TaskID)
+				return false, "migration_outcome_unknown", ""
+			}
 			log.Warn("migrate failed", "vm_id", vmID, "target", p.TargetURI, "err", err)
 			return false, err.Error(), ""
 		}
@@ -496,6 +482,29 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		}
 		log.Info("vm restored", "vm_id", vmID, "task_id", cmd.TaskID)
 		return true, "", "running"
+
+	case "vm.purge":
+		var p natPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return false, "purge_payload_invalid", ""
+		}
+		vmID := p.VMID
+		if vmID == "" {
+			vmID = cmd.VMID
+		}
+		agentMu.Lock()
+		err := applyNATSnapshot(prov.DataDir, p)
+		if err == nil {
+			err = prov.Purge(vmID)
+		}
+		agentMu.Unlock()
+		if err != nil {
+			log.Warn("vm purge failed", "vm_id", vmID, "task_id", cmd.TaskID,
+				"err_type", errType(err))
+			return false, "vm_purge_failed", ""
+		}
+		log.Info("vm purged", "vm_id", vmID, "task_id", cmd.TaskID)
+		return true, "", "stopped"
 
 	case "vm.bandwidth":
 		var p bandwidthPayload
@@ -599,6 +608,24 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 	}
 }
 
+func applyNATSnapshot(dataDir string, p natPayload) error {
+	applier := &agentlib.NftApplier{
+		R:       agentlib.ExecRunner{},
+		ConfDir: filepath.Join(dataDir, "nft"),
+	}
+	if p.PublicIP == "" || p.Mode == "bridge" || p.WANIFace == "" {
+		return applier.RemoveNAT()
+	}
+	mappings := make([]agentlib.PortForwarding, 0, len(p.Mappings))
+	for _, m := range p.Mappings {
+		mappings = append(mappings, agentlib.PortForwarding{
+			Protocol: m.Protocol, ExternalPort: m.ExternalPort,
+			InternalPort: m.InternalPort, InternalIPv4: m.InternalIPv4,
+		})
+	}
+	return applier.ApplyNAT(p.WANIFace, mappings)
+}
+
 // report 回报执行结果；网络失败仅记日志（事件租约过期后控制面重投，执行器幂等）。
 func (cc *commandClient) report(ctx context.Context, log *slog.Logger,
 	cmd agentCommand, ok bool, errMsg, vmState string) {
@@ -606,6 +633,7 @@ func (cc *commandClient) report(ctx context.Context, log *slog.Logger,
 		"event_id": cmd.EventID,
 		"task_id":  cmd.TaskID,
 		"ok":       ok,
+		"unknown":  errMsg == "migration_outcome_unknown",
 		"error":    errMsg,
 		"vm_state": vmState,
 	})

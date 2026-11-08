@@ -1,60 +1,118 @@
 package agentlib
 
-// 镜像管道安全测试：URL 白名单、规范名穿越防护、命令行组装（FakeRunner 断言）。
-
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestImagePipelineRejectsBadURL(t *testing.T) {
-	ip := &ImagePipeline{R: &FakeRunner{}}
-	spec := ImagePullSpec{
-		Name: "ubuntu-24.04", Format: "qcow2",
-		DownloadURL:  "http://127.0.0.1/evil.qcow2", // 非 https
-		AllowDomains: []string{"mirrors.example.com"},
+type imagePipelineTestRunner struct {
+	calls []string
+	image []byte
+}
+
+func (r *imagePipelineTestRunner) Run(name string, args ...string) (string, error) {
+	r.calls = append(r.calls, name+" "+strings.Join(args, " "))
+	if name == "curl" {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "--output" {
+				return "", os.WriteFile(args[i+1], r.image, 0o600)
+			}
+		}
 	}
+	if name == "timeout" && len(args) >= 4 && args[2] == "qemu-img" && args[3] == "convert" {
+		return "", os.WriteFile(args[len(args)-1], []byte("converted"), 0o600)
+	}
+	return "", nil
+}
+
+func publicDNS(_ context.Context, _ string) ([]net.IPAddr, error) {
+	return []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}}, nil
+}
+
+func testImageSpec() ImagePullSpec {
+	return ImagePullSpec{
+		Name: "ubuntu-24.04-lts", Version: "1", Format: "qcow2",
+		DownloadURL: "https://mirrors.example.com/ubuntu.qcow2",
+		SizeLimit: 1073741824, AllowDomains: []string{"mirrors.example.com"},
+	}
+}
+
+func TestImagePipelineRejectsBadURL(t *testing.T) {
+	ip := &ImagePipeline{R: &imagePipelineTestRunner{}, LookupIPAddr: publicDNS}
+	spec := testImageSpec()
+	spec.DownloadURL = "http://127.0.0.1/evil.qcow2"
 	if _, err := ip.Prepare(spec); err == nil || !strings.Contains(err.Error(), "https") {
 		t.Fatalf("expected scheme rejection, got %v", err)
 	}
-	spec.DownloadURL = "https://evil.example.com/x.qcow2" // 主机不在 allowlist
+	spec.DownloadURL = "https://evil.example.com/x.qcow2"
 	if _, err := ip.Prepare(spec); err == nil || !strings.Contains(err.Error(), "allowlist") {
 		t.Fatalf("expected allowlist rejection, got %v", err)
 	}
 }
 
-func TestImagePipelineRejectsPathTraversal(t *testing.T) {
-	ip := &ImagePipeline{R: &FakeRunner{}}
-	spec := ImagePullSpec{
-		Name: "../etc/shadow", Format: "qcow2",
-		DownloadURL:  "https://mirrors.example.com/a.qcow2",
-		AllowDomains: []string{"mirrors.example.com"},
+func TestImagePipelineRejectsPrivateDNSResult(t *testing.T) {
+	ip := &ImagePipeline{
+		R: &imagePipelineTestRunner{},
+		LookupIPAddr: func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+		},
 	}
+	if _, err := ip.Prepare(testImageSpec()); err == nil || !strings.Contains(err.Error(), "非公网") {
+		t.Fatalf("expected private DNS result rejection, got %v", err)
+	}
+}
+
+func TestImagePipelineRejectsPathTraversal(t *testing.T) {
+	ip := &ImagePipeline{R: &imagePipelineTestRunner{}, LookupIPAddr: publicDNS}
+	spec := testImageSpec()
+	spec.Name = "../etc/shadow"
 	if _, err := ip.Prepare(spec); err == nil || !strings.Contains(err.Error(), "规范名") {
 		t.Fatalf("expected name rejection, got %v", err)
 	}
 }
 
-func TestImagePipelineWhitelistedCommandSequence(t *testing.T) {
-	fake := &FakeRunner{Out: ""}
-	ip := &ImagePipeline{R: fake, DataDir: "/var/lib/kvmcloud/images"}
-	spec := ImagePullSpec{
-		Name: "ubuntu-24.04-lts", Version: "1", Format: "qcow2",
-		DownloadURL:  "https://mirrors.example.com/ubuntu.qcow2",
-		SizeLimit:    1073741824,
-		AllowDomains: []string{"mirrors.example.com"},
+func TestImagePipelineRequiresChecksum(t *testing.T) {
+	runner := &imagePipelineTestRunner{image: []byte("image")}
+	ip := &ImagePipeline{R: runner, DataDir: t.TempDir(), LookupIPAddr: publicDNS}
+	if _, err := ip.Prepare(testImageSpec()); err == nil || !strings.Contains(err.Error(), "缺少可信 SHA256") {
+		t.Fatalf("expected missing checksum rejection, got %v", err)
 	}
+	for _, call := range runner.calls {
+		if strings.Contains(call, "qemu-img convert") {
+			t.Fatal("image without a trusted checksum must not be converted")
+		}
+	}
+}
+
+func TestImagePipelineWhitelistedCommandSequence(t *testing.T) {
+	image := []byte("image")
+	digest := sha256.Sum256(image)
+	spec := testImageSpec()
+	spec.SHA256 = hex.EncodeToString(digest[:])
+	runner := &imagePipelineTestRunner{image: image}
+	dir := t.TempDir()
+	ip := &ImagePipeline{R: runner, DataDir: dir, LookupIPAddr: publicDNS}
 	if _, err := ip.Prepare(spec); err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	joined := strings.Join(fake.Calls, "\n")
+	joined := strings.Join(runner.calls, "\n")
 	for _, want := range []string{
-		"curl --fail --silent --show-error --proto =https --max-filesize 1073741824",
+		"curl --fail --silent --show-error --proto =https --proto-redir =https --resolve mirrors.example.com:443:1.1.1.1",
+		"--max-filesize 1073741824",
 		"qemu-img convert -f qcow2 -O qcow2",
 		"qemu-img check",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing command %q in:\n%s", want, joined)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, spec.Name+".qcow2")); err != nil {
+		t.Fatalf("converted image missing: %v", err)
 	}
 }

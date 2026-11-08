@@ -10,28 +10,44 @@ package coreapi
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 )
 
-// TestLoginFailKeysAreNamespaced 用户名维度与 IP 维度必须是不同的键空间。
+// TestLoginFailKeysAreNamespaced 账号-IP 维度与 IP 维度必须是不同的键空间。
 func TestLoginFailKeysAreNamespaced(t *testing.T) {
-	u := loginFailKey("admin")
+	u := loginFailAccountKey("admin", "203.0.113.9")
 	i := loginFailIPKey("203.0.113.9")
 	if u == i {
 		t.Fatal("用户名键与 IP 键不能相同")
 	}
-	if !strings.HasPrefix(u, "kvmcloud:login-fail:v1:") {
-		t.Fatalf("用户名键前缀错误: %s", u)
+	if !strings.HasPrefix(u, "kvmcloud:login-fail-account:v1:") {
+		t.Fatalf("账号-IP 键前缀错误: %s", u)
 	}
 	if !strings.HasPrefix(i, "kvmcloud:login-fail-ip:v1:") {
 		t.Fatalf("IP 键前缀错误: %s", i)
 	}
-	// 用户名键大小写不敏感（登录侧已统一小写）
-	if loginFailKey("Admin") != loginFailKey("admin") {
-		t.Fatal("用户名键应大小写不敏感")
+	// 用户名键大小写不敏感（登录侧已统一小写）；来源 IP 必须参与键计算。
+	if loginFailAccountKey("Admin", "203.0.113.9") != loginFailAccountKey("admin", "203.0.113.9") {
+		t.Fatal("账号-IP 键应对用户名大小写不敏感")
+	}
+	if loginFailAccountKey("admin", "203.0.113.10") == u {
+		t.Fatal("不同来源 IP 必须使用不同账号-IP 键")
+	}
+}
+
+func TestClientIPIgnoresUntrustedForwardedHeaders(t *testing.T) {
+	request := httptest.NewRequest("POST", "/api/v1/auth/login", nil)
+	request.RemoteAddr = "192.0.2.10:45678"
+	request.Header.Set("X-Forwarded-For", "198.51.100.99")
+	if got := clientIP(&gin.Context{Request: request}); got != "192.0.2.10" {
+		t.Fatalf("clientIP = %q, want TCP peer address", got)
 	}
 }
 
@@ -50,11 +66,11 @@ func TestDummyBcryptHashIsValid(t *testing.T) {
 	}
 }
 
-// TestLoginIPThresholdLooserThanUser IP 维度阈值应比用户名维度宽松，
+// TestLoginIPThresholdLooserThanAccount IP 维度阈值应比账号-IP 维度宽松，
 // 避免同一 NAT 出口的多个合法用户互相误伤。
-func TestLoginIPThresholdLooserThanUser(t *testing.T) {
+func TestLoginIPThresholdLooserThanAccount(t *testing.T) {
 	if loginIPFailMax <= loginFailMax {
-		t.Fatalf("IP 阈值(%d)应大于用户名阈值(%d)", loginIPFailMax, loginFailMax)
+		t.Fatalf("IP 阈值(%d)应大于账号-IP 阈值(%d)", loginIPFailMax, loginFailMax)
 	}
 }
 
@@ -62,18 +78,22 @@ func TestLoginIPThresholdLooserThanUser(t *testing.T) {
 func TestLoginBlockedReadsBothDimensions(t *testing.T) {
 	api, _, cache := testAPI(t, nil)
 
-	// 用户名维度达阈值 → 拦截
-	cache.items[loginFailKey("admin")] = "5"
-	if !api.loginBlocked(context.Background(), "admin", "203.0.113.9") {
-		t.Fatal("用户名维度达阈值应判定为锁定")
+	// 同一账号与来源 IP 的失败达阈值 → 拦截
+	cache.items[loginFailAccountKey("admin", "203.0.113.9")] = "5"
+	if blocked, err := api.loginBlocked(context.Background(), "admin", "203.0.113.9"); err != nil || !blocked {
+		t.Fatal("账号-IP 维度达阈值应判定为锁定")
 	}
-	// 换用户名后不拦截（IP 维度未达阈值）
-	if api.loginBlocked(context.Background(), "other", "203.0.113.9") {
-		t.Fatal("仅用户名维度达阈值时，其他账号不应被锁")
+	// 同一 IP 换用户名仍可用，直至 IP 总阈值达标
+	if blocked, err := api.loginBlocked(context.Background(), "other", "203.0.113.9"); err != nil || blocked {
+		t.Fatal("仅账号-IP 维度达阈值时，其他账号不应被锁")
+	}
+	// 攻击者换 IP 后，不能仅凭用户名让账号全局锁定。
+	if blocked, err := api.loginBlocked(context.Background(), "admin", "203.0.113.10"); err != nil || blocked {
+		t.Fatal("账号失败计数不应跨 IP 锁定")
 	}
 	// IP 维度达阈值 → 拦截任意用户名
 	cache.items[loginFailIPKey("203.0.113.9")] = "30"
-	if !api.loginBlocked(context.Background(), "anyone", "203.0.113.9") {
+	if blocked, err := api.loginBlocked(context.Background(), "anyone", "203.0.113.9"); err != nil || !blocked {
 		t.Fatal("IP 维度达阈值应拦截任意用户名")
 	}
 }
@@ -84,7 +104,7 @@ func TestLoginBlockedIsReadOnly(t *testing.T) {
 	api, _, cache := testAPI(t, nil)
 	cache.evals = 0
 	for i := 0; i < 10; i++ {
-		_ = api.loginBlocked(context.Background(), "admin", "203.0.113.9")
+		_, _ = api.loginBlocked(context.Background(), "admin", "203.0.113.9")
 	}
 	if cache.evals != 0 {
 		t.Fatalf("loginBlocked 不应触发任何写操作，实际 evals=%d", cache.evals)
@@ -94,13 +114,38 @@ func TestLoginBlockedIsReadOnly(t *testing.T) {
 // TestNoteLoginFailureIncrementsBoth 记失败必须两个维度都自增。
 func TestNoteLoginFailureIncrementsBoth(t *testing.T) {
 	api, _, cache := testAPI(t, nil)
-	api.noteLoginFailure(context.Background(), "admin", "203.0.113.9")
+	if err := api.noteLoginFailure(context.Background(), "admin", "203.0.113.9"); err != nil {
+		t.Fatal(err)
+	}
 	if cache.evals < 2 {
 		t.Fatalf("应有两个维度的计数写入，实际 evals=%d", cache.evals)
 	}
-	// 记一次失败后，读数应至少为 1（用户名维度）
-	raw, err := cache.Get(context.Background(), loginFailKey("admin"))
+	// 记一次失败后，账号-IP 维度应至少为 1。
+	raw, err := cache.Get(context.Background(), loginFailAccountKey("admin", "203.0.113.9"))
 	if err != nil || raw == "" || raw == "0" {
-		t.Fatalf("用户名维度未计数: raw=%q err=%v", raw, err)
+		t.Fatalf("账号-IP 维度未计数: raw=%q err=%v", raw, err)
+	}
+}
+
+func TestLoginLimiterFailsClosedOnBackendOrStateErrors(t *testing.T) {
+	api, script, cache := testAPI(t, nil)
+	cache.err = errors.New("redis unavailable")
+	blocked, err := api.loginBlocked(context.Background(), "admin", "203.0.113.9")
+	if err == nil || blocked {
+		t.Fatal("Redis failure must be returned, not treated as an unblocked login")
+	}
+	if err := api.noteLoginFailure(context.Background(), "admin", "203.0.113.9"); err == nil {
+		t.Fatal("failure counter write error must be returned")
+	}
+	response := requestAPI(api, http.MethodPost, "/api/v1/auth/login", `{"username":"admin","password":"guess"}`, "")
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "login_limiter_unavailable") || script.begins != 0 {
+		t.Fatalf("Redis outage should stop login before credential lookup: status=%d body=%s sql_begins=%d",
+			response.Code, response.Body.String(), script.begins)
+	}
+
+	cache.err = nil
+	cache.items[loginFailAccountKey("admin", "203.0.113.9")] = "not-a-counter"
+	if _, err := api.loginBlocked(context.Background(), "admin", "203.0.113.9"); err == nil {
+		t.Fatal("malformed limiter state must fail closed")
 	}
 }

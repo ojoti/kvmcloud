@@ -21,6 +21,8 @@ web/src/
 
 ## 1. 节点添加（NodeEnrollDialog）
 
+当前节点安装令牌端点固定返回 503；此 UI 仅作未来设计，不应作为可用流程呈现。
+
 - 表单：选择集群 + 可选期望 Agent 证书 SPKI 指纹 → `POST /nodes/install-token`。
 - 展示 `install_command`，**一键复制**（`navigator.clipboard.writeText` +
   复制成功 toast）；命令区用等宽字体 + 折叠。

@@ -6,7 +6,9 @@ package coreapi
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -111,22 +113,30 @@ func TestHashPassword(t *testing.T) {
 func TestResolveSessionLifecycle(t *testing.T) {
 	cache := newFakeCache()
 	ctx := context.Background()
+	key := []byte(strings.Repeat("k", 32))
 	p := Principal{ID: uuid.New(), TenantID: uuid.MustParse(coredb.PlatformTenantID),
 		Username: "admin", Role: "owner", Scopes: map[string]bool{"vms:read": true, "settings:write": true}}
 
 	// 签发（复用 issueSession 的存储形状；直接构造以绕开 DB）。
 	token := strings.Repeat("a", 64)
-	if ok, err := cache.SetNX(ctx, sessionKey(token), mustJSON(sessionClaims{
+	claims := sessionClaims{
 		PrincipalID: p.ID.String(), TenantID: p.TenantID.String(),
 		Username: p.Username, Role: p.Role,
 		Scopes: sortedScopes(p.Scopes), Epoch: 0,
 		ScopesVersion: roleScopesVersion,
+	}
+	signature, err := signSessionClaims(key, token, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := cache.SetNX(ctx, sessionKey(token), mustJSON(signedSessionClaims{
+		Claims: claims, Signature: signature,
 	}), sessionTTL); !ok || err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 
 	// 还原 + scope 保持。
-	got, ok := ResolveSession(ctx, cache, token)
+	got, ok := ResolveSession(ctx, cache, token, key)
 	if !ok || got.Username != "admin" || got.Role != "owner" || !got.Scopes["settings:write"] {
 		t.Fatalf("resolve failed: %+v ok=%v", got, ok)
 	}
@@ -137,11 +147,46 @@ func TestResolveSessionLifecycle(t *testing.T) {
 
 	// 纪元推进（模拟改密）→ 会话失效并被清理。
 	cache.epochs[epochKey(p.ID.String())] = 1
-	if _, ok := ResolveSession(ctx, cache, token); ok {
+	if _, ok := ResolveSession(ctx, cache, token, key); ok {
 		t.Fatal("session survived epoch bump")
 	}
 	if _, exists := cache.items[sessionKey(token)]; exists {
 		t.Fatal("stale session not cleaned")
+	}
+}
+
+func TestIssueSessionPersistsSignedClaims(t *testing.T) {
+	cache := newFakeCache()
+	key := []byte(strings.Repeat("s", 32))
+	api := &API{Redis: cache, sessionHMACKey: key, Now: time.Now}
+	p := Principal{ID: uuid.New(), TenantID: uuid.MustParse(coredb.PlatformTenantID),
+		Username: "admin", Role: "owner", Scopes: map[string]bool{"vms:read": true}}
+	token, _, err := api.issueSession(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ResolveSession(context.Background(), cache, token, key); !ok {
+		t.Fatal("newly issued session did not validate")
+	}
+	var record signedSessionClaims
+	if err := json.Unmarshal([]byte(cache.items[sessionKey(token)]), &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.Signature == "" || record.Claims.Username != p.Username {
+		t.Fatalf("unexpected stored session record: %+v", record)
+	}
+}
+
+func TestSetPasswordReturnsSessionRevocationFailure(t *testing.T) {
+	steps := []sqlStep{
+		{contains: "UPDATE kvmcloud_core.principals SET password_hash", affected: 1},
+		{query: true, contains: "SELECT id::text FROM kvmcloud_core.principals", rows: [][]driver.Value{{testActor.String()}}},
+	}
+	api, _, cache := testAPI(t, steps)
+	cache.err = errors.New("redis unavailable")
+	err := SetPassword(context.Background(), api.DB, cache, "admin", "replacement-password")
+	if err == nil || !strings.Contains(err.Error(), "password changed but session revocation failed") {
+		t.Fatalf("SetPassword error = %v, want explicit session revocation failure", err)
 	}
 }
 
@@ -150,8 +195,63 @@ func TestResolveSessionGarbage(t *testing.T) {
 	cache := newFakeCache()
 	token := strings.Repeat("b", 64)
 	cache.items[sessionKey(token)] = "{not-json"
-	if _, ok := ResolveSession(context.Background(), cache, token); ok {
+	if _, ok := ResolveSession(context.Background(), cache, token, []byte(strings.Repeat("k", 32))); ok {
 		t.Fatal("garbage session accepted")
+	}
+}
+
+func TestResolveSessionRejectsTamperingAndLegacyClaims(t *testing.T) {
+	cache := newFakeCache()
+	ctx := context.Background()
+	key := []byte(strings.Repeat("k", 32))
+	token := strings.Repeat("c", 64)
+	claims := sessionClaims{
+		PrincipalID: uuid.New().String(), TenantID: coredb.PlatformTenantID,
+		Username: "admin", Role: "owner", Scopes: []string{"vms:read"},
+		ScopesVersion: roleScopesVersion,
+	}
+	signature, err := signSessionClaims(key, token, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.items[sessionKey(token)] = mustJSON(signedSessionClaims{Claims: claims, Signature: signature})
+	if _, ok := ResolveSession(ctx, cache, token, []byte(strings.Repeat("x", 32))); ok {
+		t.Fatal("session accepted with a different signing key")
+	}
+	otherToken := strings.Repeat("d", 64)
+	cache.items[sessionKey(otherToken)] = cache.items[sessionKey(token)]
+	if _, ok := ResolveSession(ctx, cache, otherToken, key); ok {
+		t.Fatal("session record accepted under a different bearer token")
+	}
+
+	claims.Username = "attacker"
+	cache.items[sessionKey(token)] = mustJSON(signedSessionClaims{Claims: claims, Signature: signature})
+	if _, ok := ResolveSession(ctx, cache, token, key); ok {
+		t.Fatal("tampered session claims accepted")
+	}
+
+	cache.items[sessionKey(token)] = mustJSON(sessionClaims{
+		PrincipalID: claims.PrincipalID, TenantID: claims.TenantID,
+		Username: "admin", Role: "owner", Scopes: []string{"vms:read"},
+		ScopesVersion: roleScopesVersion,
+	})
+	if _, ok := ResolveSession(ctx, cache, token, key); ok {
+		t.Fatal("unsigned legacy session claims accepted")
+	}
+
+	claims = sessionClaims{
+		PrincipalID: uuid.New().String(), TenantID: coredb.PlatformTenantID,
+		Username: "admin", Role: "owner", Scopes: []string{"vms:read"},
+		ScopesVersion: roleScopesVersion,
+	}
+	signature, err = signSessionClaims(key, token, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.items[sessionKey(token)] = mustJSON(signedSessionClaims{Claims: claims, Signature: signature})
+	cache.items[epochKey(claims.PrincipalID)] = "invalid"
+	if _, ok := ResolveSession(ctx, cache, token, key); ok {
+		t.Fatal("session accepted with a malformed epoch")
 	}
 }
 
@@ -160,7 +260,8 @@ func TestResolveSessionGarbage(t *testing.T) {
 func TestRoleScopes(t *testing.T) {
 	platformTenant := coredb.PlatformTenantID
 	owner := roleScopes("owner", platformTenant)
-	if !containsStr(owner, "settings:write") || !containsStr(owner, "vms:write") {
+	if !containsStr(owner, "settings:write") || !containsStr(owner, "vms:write") ||
+		!containsStr(owner, "legacy:admin") {
 		t.Fatalf("owner missing write scopes: %v", owner)
 	}
 	// 平台租户 owner：附加平台级 scope
@@ -182,6 +283,9 @@ func TestRoleScopes(t *testing.T) {
 			t.Fatalf("viewer must be read-only, got %v", viewer)
 		}
 	}
+	if containsStr(roleScopes("billing", platformTenant), "billing:topup") {
+		t.Fatal("platform billing role must not receive the topup scope")
+	}
 	if roleScopes("unknown", platformTenant) != nil {
 		t.Fatal("unknown role must map to no scopes")
 	}
@@ -201,13 +305,13 @@ func TestSortedScopes(t *testing.T) {
 	}
 }
 
-// TestLoginFailKeyShape 失败键与用户名大小写无关（登录侧已统一小写，此处锁形状）。
+// TestLoginFailKeyShape 账号-IP 失败键与用户名大小写无关。
 func TestLoginFailKeyShape(t *testing.T) {
-	k1, k2 := loginFailKey("Admin"), loginFailKey("admin")
+	k1, k2 := loginFailAccountKey("Admin", "203.0.113.9"), loginFailAccountKey("admin", "203.0.113.9")
 	if k1 != k2 {
 		t.Fatal("fail key must be case-insensitive")
 	}
-	if !strings.HasPrefix(k1, "kvmcloud:login-fail:v1:") {
+	if !strings.HasPrefix(k1, "kvmcloud:login-fail-account:v1:") {
 		t.Fatalf("unexpected key shape: %s", k1)
 	}
 }
@@ -242,9 +346,8 @@ func TestGenerateInstallTokenAcceptsIdempotencyKeyHeader(t *testing.T) {
 	if w.Code == http.StatusBadRequest && strings.Contains(w.Body.String(), "secret_replay_not_supported") {
 		t.Fatalf("签发安装令牌仍拒绝 Idempotency-Key: %s", w.Body.String())
 	}
-	// ClusterID 为 Nil → 422 invalid_enrollment（证明已越过幂等键检查）。
-	if w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("空 cluster_id 应返回 422 invalid_enrollment，得到 %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "install_token_enrollment_unavailable") {
+		t.Fatalf("未接通注册链路时应 fail closed，得到 %d: %s", w.Code, w.Body.String())
 	}
 }
 

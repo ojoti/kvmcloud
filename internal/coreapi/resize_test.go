@@ -75,6 +75,21 @@ func TestResizeRejectsWhenQuotaExceeded(t *testing.T) {
 	script.steps = nil
 }
 
+func TestResizeRejectsWhenVMStateUpdateMisses(t *testing.T) {
+	steps := resizeSteps(1, 1)
+	steps[5].affected = 0
+	api, script, _ := testAPI(t, steps, "vms:write")
+	w := requestAPI(api, http.MethodPost, "/api/v1/vms/"+testVM.String()+"/resize",
+		resizeBody(), resizeKey)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "vm_state_conflict") {
+		t.Fatalf("VM 状态更新未命中应返回冲突，得到 %d: %s", w.Code, w.Body.String())
+	}
+	if len(script.steps) < 4 {
+		t.Fatalf("VM 状态更新失败后仍执行任务/事件写入（剩余 %d 条）", len(script.steps))
+	}
+	script.steps = nil
+}
+
 // TestResizeSucceedsWithinGuard 守卫与配额都命中时正常受理，且语句全部消费。
 func TestResizeSucceedsWithinGuard(t *testing.T) {
 	api, script, _ := testAPI(t, resizeSteps(1, 1), "vms:write")
@@ -86,6 +101,20 @@ func TestResizeSucceedsWithinGuard(t *testing.T) {
 	}
 	if len(script.steps) != 0 {
 		t.Fatalf("仍有 %d 条语句未执行", len(script.steps))
+	}
+}
+
+func TestResizeRejectsComputeShrinkBeforeLedgerUpdates(t *testing.T) {
+	for _, body := range []string{`{"vcpus":1}`, `{"memory_mib":1024}`} {
+		api, script, _ := testAPI(t, resizeSteps(1, 1), "vms:write")
+		w := requestAPI(api, http.MethodPost, "/api/v1/vms/"+testVM.String()+"/resize", body, resizeKey)
+		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "resource_shrink_unsupported") {
+			t.Fatalf("compute shrink should be rejected, status=%d body=%s", w.Code, w.Body.String())
+		}
+		if len(script.steps) != 7 {
+			t.Fatalf("shrink reached resource ledger updates; %d scripted statements remain", len(script.steps))
+		}
+		script.steps = nil
 	}
 }
 

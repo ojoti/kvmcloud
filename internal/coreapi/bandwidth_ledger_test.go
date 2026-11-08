@@ -24,16 +24,33 @@ func bwBody() string {
 // bwSteps 构造 UpdateVMBandwidth 的 SQL 序列。
 // nodeRows / quotaRows 控制节点与租户账本更新命中行数。
 func bwSteps(nodeRows, quotaRows int64) []sqlStep {
+	return bwStepsFor(nodeRows, quotaRows, 99000, nil)
+}
+
+// bwStepsFor 带 delta 断言的序列构造；t 非空时校验账本 UPDATE 收到了
+// 恰好的 min_kbps 增量（独立测试调用；通过 bwSteps 的调用不校验）。
+func bwStepsFor(nodeRows, quotaRows, delta int64, t *testing.T) []sqlStep {
+	assertDelta := func(args []driver.NamedValue) {
+		for _, arg := range args {
+			if value, ok := arg.Value.(int64); ok && value == delta {
+				return
+			}
+		}
+		if t != nil {
+			t.Errorf("ledger update missing min_kbps delta %d", delta)
+		}
+	}
 	return []sqlStep{
 		{contains: "set_config", affected: 1},
 		{contains: "INSERT INTO kvmcloud_core.idempotency_keys", affected: 1},
-		{query: true, contains: "kvmcloud_core.vms", rows: [][]driver.Value{{
-			"running", "node-1", "nic-1", "policy-1", "1000", nil,
+		{query: true, contains: "FROM kvmcloud_core.vms", rows: [][]driver.Value{{"running", "node-1"}}},
+		{query: true, contains: "FROM kvmcloud_core.vm_nics", rows: [][]driver.Value{{
+			"nic-1", "policy-1", "1000", nil,
 		}}},
 		// reconcilePool：裸端口 → 裸端口（无池），实现上不产生更新语句
 		{contains: "UPDATE kvmcloud_core.bandwidth_policies", affected: 1},
-		{contains: "UPDATE kvmcloud_core.nodes", affected: nodeRows},          // 节点账本
-		{contains: "UPDATE kvmcloud_core.tenant_quotas", affected: quotaRows}, // 租户配额
+		{contains: "UPDATE kvmcloud_core.nodes", affected: nodeRows, check: assertDelta},          // 节点账本
+		{contains: "UPDATE kvmcloud_core.tenant_quotas", affected: quotaRows, check: assertDelta}, // 租户配额
 		{contains: "INSERT INTO kvmcloud_core.tasks", affected: 1},
 		{contains: "INSERT INTO kvmcloud_core.outbox_events", affected: 1},
 		{contains: "INSERT INTO kvmcloud_core.audit_logs", affected: 1},
@@ -95,4 +112,31 @@ func TestBandwidthRejectsWhenQuotaExceeded(t *testing.T) {
 		t.Fatalf("错误码应为 quota_exceeded: %s", w.Body.String())
 	}
 	script.steps = nil
+}
+
+func TestBandwidthRejectsWhenPolicyUpdateMisses(t *testing.T) {
+	steps := bwSteps(1, 1)
+	steps[4].affected = 0
+	api, script, _ := testAPI(t, steps, "vms:write")
+	w := requestAPI(api, http.MethodPut, "/api/v1/vms/"+testVM.String()+"/bandwidth",
+		bwBody(), bwKey)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "bandwidth_policy_conflict") {
+		t.Fatalf("策略行未更新应返回冲突，得到 %d: %s", w.Code, w.Body.String())
+	}
+	if len(script.steps) < 6 {
+		t.Fatalf("策略更新失败后仍执行了账本/任务写入（剩余 %d 条）", len(script.steps))
+	}
+	script.steps = nil
+}
+
+func TestBandwidthShrinkReleasesNodeAndTenantLedgers(t *testing.T) {
+	api, script, _ := testAPI(t, bwStepsFor(1, 1, -500, t), "vms:write")
+	w := requestAPI(api, http.MethodPut, "/api/v1/vms/"+testVM.String()+"/bandwidth",
+		`{"min_kbps":500,"max_kbps":1000,"priority":50}`, bwKey)
+	if w.Code >= http.StatusBadRequest {
+		t.Fatalf("降低保障带宽应成功，得到 %d: %s", w.Code, w.Body.String())
+	}
+	if len(script.steps) != 0 {
+		t.Fatalf("仍有 %d 条语句未执行", len(script.steps))
+	}
 }

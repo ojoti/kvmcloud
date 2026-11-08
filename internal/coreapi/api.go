@@ -56,35 +56,60 @@ type API struct {
 	AdminDB         *sql.DB
 	CommandDB       *sql.DB // Agent 命令 worker 连接（004_worker_grants；nil = 回退 DB）
 	Redis           Cache
-	Authenticate    func(ctx context.Context, r *http.Request) (Principal, error)
-	InstallerURL    string
-	InstallerSHA256 string
-	// JoinToken 节点接入共享令牌（CONTROL_JOIN_TOKEN）：Agent enroll 节点凭据
-	// 时校验。空 = enroll 禁用（与注册通道一致）。
-	JoinToken string
+	sessionHMACKey   []byte // 持久化会话签名密钥；生产启动时由控制面注入。
+	sensitiveDataKey []byte // 本机持久化密钥；保护一次性凭据的数据库副本。
+	Authenticate           func(ctx context.Context, r *http.Request) (Principal, error)
+	InstallerURL           string
+	InstallerSHA256        string
+	publicGRPCAddr         string
+	publicHTTPURL          string
+	enrollmentTransportErr error
+	// JoinTokenValidator 复用注册通道的令牌有效期与一次性节点绑定规则。
+	JoinTokenValidator interface {
+		Configured() bool
+		ValidateEnrollment(token, hostname string) error
+	}
 	// PrincipalStatusFn 主体禁用状态检查（M-12）：identity 每请求调用；
-	// known=false 表示状态未知（放行，鉴权不因状态查询故障而阻断）。
+	// known=false 表示状态未知，鉴权必须 fail-closed。
 	// 生产构造默认 principalDisabledCached（DB + 30s 进程内缓存）；
 	// nil = 跳过检查（测试桩）。
 	PrincipalStatusFn func(ctx context.Context, id uuid.UUID) (disabled, known bool)
 	Now               func() time.Time
-	tls       *tlsmgr.Manager // 内置 HTTPS 证书管理器（nil = 未启用内置 HTTPS）
-	router    *gin.Engine
+	tls               *tlsmgr.Manager // 内置 HTTPS 证书管理器（nil = 未启用内置 HTTPS）
+	router            *gin.Engine
 }
 
 // SetTLSManager 注入内置 HTTPS 证书管理器（控制面启动时接线；nil 安全）。
 func (a *API) SetTLSManager(m *tlsmgr.Manager) { a.tls = m }
 
+// SetSessionHMACKey injects the persistent key used to authenticate Redis sessions.
+func (a *API) SetSessionHMACKey(key []byte) error {
+	if len(key) != 32 {
+		return errors.New("session HMAC key must contain 32 bytes")
+	}
+	a.sessionHMACKey = append([]byte(nil), key...)
+	return nil
+}
+
+// SetSensitiveDataKey injects the local key protecting one-time credentials at rest.
+func (a *API) SetSensitiveDataKey(key []byte) error {
+	if len(key) != 32 {
+		return errors.New("sensitive data key must contain 32 bytes")
+	}
+	a.sensitiveDataKey = append([]byte(nil), key...)
+	return nil
+}
+
 var query = sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
 
-// New 构建租户面 API。installerURL/InstallerSHA256 可选：缺省时其余端点正常，
-// 仅节点接入（GenerateInstallToken）在运行时返回 installer_not_configured；
-// 非空时校验必须 https 且无 shell 元字符（会被内嵌进单引号 shell 命令并打印终端）。
+// New 构建租户面 API。安装令牌签发端点当前固定禁用；保留 installer 参数的
+// HTTPS/摘要校验仅为兼容旧调用方，配置它们不会启用签发。
 func New(db, adminDB *sql.DB, cache Cache,
 	authenticate func(context.Context, *http.Request) (Principal, error),
 	installerURL, installerSHA256 string) (*API, error) {
 	a := &API{DB: db, AdminDB: adminDB, Redis: cache, Authenticate: authenticate,
-		Now: func() time.Time { return time.Now().UTC() }}
+		Now: func() time.Time { return time.Now().UTC()},
+		enrollmentTransportErr: errEnrollmentTransportNotConfigured}
 	a.PrincipalStatusFn = a.principalDisabledCached
 	if installerURL != "" || installerSHA256 != "" {
 		parsed, err := url.Parse(installerURL)
@@ -124,8 +149,7 @@ func (a *API) buildRouter() *gin.Engine {
 // Register 将全部租户面路由挂载到给定路由组（控制面共享引擎时使用）。
 // 鉴权中间件只作用于本组内注册的路由，不影响同组 legacy 路由。
 // Agent 命令通道（v0.9.6）：/agent/enroll 公开（自带 join token 校验），
-// 命令领取/回报与用量上报挂 nodeAuth —— 节点 enroll 后强制 X-Node-Secret，
-// 未 enroll 的存量 Agent 兼容放行（滚动升级窗口）。
+// 命令领取/回报与用量上报挂 nodeAuth —— 仅已 enroll 的节点可访问。
 func (a *API) Register(parent *gin.RouterGroup) {
 	// 节点凭据签发：公开端点，内部校验 JOIN_TOKEN（Header Bearer）。
 	enroll := parent.Group("")
@@ -241,7 +265,13 @@ func (a *API) identity() gin.HandlerFunc {
 		}
 		// 主体状态检查（M-12）：可注入替换（测试桩注入 no-op）。
 		if a.PrincipalStatusFn != nil {
-			if disabled, known := a.PrincipalStatusFn(c.Request.Context(), p.ID); known && disabled {
+			disabled, known := a.PrincipalStatusFn(c.Request.Context(), p.ID)
+			if !known {
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable,
+					gin.H{"error": gin.H{"code": "principal_status_unavailable", "request_id": requestID}})
+				return
+			}
+			if disabled {
 				c.AbortWithStatusJSON(http.StatusForbidden,
 					gin.H{"error": gin.H{"code": "principal_disabled", "request_id": requestID}})
 				return
@@ -250,6 +280,13 @@ func (a *API) identity() gin.HandlerFunc {
 		c.Set(principalKey, p)
 		c.Next()
 	}
+}
+
+// HasScope checks a principal already authenticated by identity or Authorize.
+func (a *API) HasScope(c *gin.Context, scope string) bool {
+	value, exists := c.Get(principalKey)
+	p, valid := value.(Principal)
+	return exists && valid && p.ID != uuid.Nil && scope != "" && p.Scopes[scope]
 }
 
 // principalDisabledCache 进程内禁用状态缓存（30s）：鉴权热路径的折中。
@@ -442,8 +479,19 @@ func (a *API) cacheIdempotentResponse(ctx context.Context, tx *sql.Tx, p Princip
 	if err != nil {
 		return nil, err
 	}
+	storedBody := body
+	if isResetPasswordOperation(operation) {
+		storedBody, err = encryptSensitiveValue(a.sensitiveDataKey, body)
+		if err != nil {
+			return nil, err
+		}
+	}
 	_, err = exec(ctx, tx, query.Update("kvmcloud_core.idempotency_keys").
-		Set("response_status", status).Set("response_body", string(body)).
+		Set("response_status", status).Set("response_body", string(storedBody)).
 		Set("location", location).Where(idempotencyWhere(p, operation, key)))
 	return body, err
+}
+
+func isResetPasswordOperation(operation string) bool {
+	return strings.HasPrefix(operation, "POST /api/v1/vms/") && strings.HasSuffix(operation, "/reset-password")
 }

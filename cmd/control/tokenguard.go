@@ -14,8 +14,12 @@ package main
 
 import (
 	"crypto/rand"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -41,7 +45,10 @@ func consoleTokenUsable(log interface{ Warn(string, ...any) }, token string) boo
 	}
 	dir := tokenStateDir()
 	// ① 撤销标记。
-	if _, err := os.Stat(filepath.Join(dir, tokenRevokeFile)); err == nil {
+	if _, err := os.Lstat(filepath.Join(dir, tokenRevokeFile)); err == nil {
+		return false
+	} else if !errors.Is(err, os.ErrNotExist) {
+		log.Warn("cannot check console token revocation state", "err", err)
 		return false
 	}
 	// ② 过期：以签发文件 mtime 为基准。
@@ -50,13 +57,26 @@ func consoleTokenUsable(log interface{ Warn(string, ...any) }, token string) boo
 		return true // 0/负 = 永久
 	}
 	issuedPath := filepath.Join(dir, tokenIssuedFile)
-	st, err := os.Stat(issuedPath)
-	if err != nil {
-		// 首次：落一个签发标记（mtime=now）。失败不阻断（只影响过期功能）。
-		if f, ferr := os.OpenFile(issuedPath, os.O_CREATE|os.O_WRONLY, 0o600); ferr == nil {
-			_ = f.Close()
+	st, err := os.Lstat(issuedPath)
+	if errors.Is(err, os.ErrNotExist) {
+		// 首次启动创建签发标记。状态不可持久化时拒绝静态令牌，避免 TTL 被绕过。
+		f, createErr := os.OpenFile(issuedPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if createErr == nil {
+			createErr = f.Close()
 		}
-		return true
+		if createErr != nil && !errors.Is(createErr, os.ErrExist) {
+			log.Warn("cannot initialize console token issue state", "err", createErr)
+			return false
+		}
+		st, err = os.Lstat(issuedPath)
+	}
+	if err != nil {
+		log.Warn("cannot read console token issue state", "err", err)
+		return false
+	}
+	if !st.Mode().IsRegular() {
+		log.Warn("console token issue state is not a regular file", "path", issuedPath)
+		return false
 	}
 	return time.Since(st.ModTime()) < time.Duration(ttlHours)*time.Hour
 }
@@ -67,12 +87,10 @@ func envInt64Default(key string, def int64) int64 {
 	if v == "" {
 		return def
 	}
-	var n int64
-	for _, ch := range v {
-		if ch < '0' || ch > '9' {
-			return def
-		}
-		n = n*10 + int64(ch-'0')
+	n, err := strconv.ParseInt(v, 10, 64)
+	const maxDurationHours = int64((1<<63 - 1) / int64(time.Hour))
+	if err != nil || n < 0 || n > maxDurationHours {
+		return def
 	}
 	return n
 }
@@ -100,4 +118,96 @@ func ensureGeneratedAdminPassword() (string, error) {
 		return "", err
 	}
 	return string(out), nil
+}
+
+// ensureSessionHMACKey loads or creates the persistent key used to authenticate
+// Redis session claims. Existing malformed or overly-permissive files fail closed.
+func ensureSessionHMACKey() ([]byte, error) {
+	dir := tokenStateDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, "session-hmac.key")
+	if key, err := readSessionHMACKey(path); err == nil {
+		return key, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(dir, ".session-hmac-*")
+	if err != nil {
+		return nil, err
+	}
+	tempPath := f.Name()
+	defer os.Remove(tempPath)
+	if n, writeErr := f.Write(key); writeErr != nil {
+		err = writeErr
+	} else if n != len(key) {
+		err = errors.New("short write creating session HMAC key")
+	}
+	if err == nil {
+		err = f.Chmod(0o600)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Link publishes the complete inode atomically and fails if another process
+	// already created the destination; unlike rename, it cannot replace that key.
+	if err := os.Link(tempPath, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return readSessionHMACKey(path)
+		}
+		return nil, err
+	}
+	if err := os.Remove(tempPath); err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "linux" {
+		d, err := os.Open(dir)
+		if err != nil {
+			return nil, err
+		}
+		err = d.Sync()
+		closeErr := d.Close()
+		if err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return readSessionHMACKey(path)
+}
+
+func readSessionHMACKey(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("session HMAC key must be a regular file")
+	}
+	if runtime.GOOS == "linux" && info.Mode().Perm()&0o077 != 0 {
+		return nil, errors.New("session HMAC key permissions must not allow group or other access")
+	}
+	key, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(key) != 32 {
+		return nil, fmt.Errorf("session HMAC key must be exactly 32 bytes (got %d)", len(key))
+	}
+	return key, nil
 }

@@ -11,11 +11,13 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/google/uuid"
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/kvm-cloud/platform/internal/auth"
 	"github.com/kvm-cloud/platform/internal/coreapi"
 	"github.com/kvm-cloud/platform/internal/coredb"
 )
@@ -28,11 +30,11 @@ var consoleScopes = []string{
 	"vms:write", "vms:read", "nodes:enroll", "nodes:read", "tenants:read",
 	"images:read", "images:write", "dashboard:read", "billing:write", "billing:read",
 	"audit:read", "volumes:write", "bandwidth:priority:high",
-	"settings:read", "settings:write",
+	"settings:read", "settings:write", "legacy:admin", "billing:topup",
 }
 
 // mountCoreAPI 组装并返回 coreapi；前置缺失时返回 nil 与原因。
-func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
+func mountCoreAPI(ctx context.Context, log *slog.Logger, joinAuth *auth.Validator) (*coreapi.API, error) {
 	consoleToken := os.Getenv("KVMCLOUD_CONSOLE_TOKEN")
 	if consoleToken == "" {
 		return nil, errors.New("KVMCLOUD_CONSOLE_TOKEN not set")
@@ -91,6 +93,16 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 	//（break-glass 运维通道；节点接入向导从不使用控制台令牌）。
 	// v0.9.6（H-08）：静态令牌增加撤销与过期控制（见 consoleTokenUsable）。
 	cache := coreapi.NewRedisCache(rdb)
+	sessionHMACKey, err := ensureSessionHMACKey()
+	if err != nil {
+		_ = rdb.Close()
+		return nil, fmt.Errorf("session HMAC key: %w", err)
+	}
+	sensitiveDataKey, err := coreapi.LoadSensitiveDataKey(filepath.Join(tokenStateDir(), "sensitive-data.key"))
+	if err != nil {
+		_ = rdb.Close()
+		return nil, fmt.Errorf("sensitive data key: %w", err)
+	}
 	authenticate := func(ctx context.Context, r *http.Request) (coreapi.Principal, error) {
 		const prefix = "Bearer "
 		h := r.Header.Get("Authorization")
@@ -106,7 +118,7 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 			return coreapi.Principal{}, errors.New("invalid api key")
 		}
 		// ② 控制台会话令牌。
-		if p, ok := coreapi.ResolveSession(ctx, cache, tok); ok {
+		if p, ok := coreapi.ResolveSession(ctx, cache, tok, sessionHMACKey); ok {
 			return p, nil
 		}
 		// ③ 静态 break-glass 令牌：撤销/过期控制后常数时间比较。
@@ -119,14 +131,21 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 		return coreapi.Principal{ID: principalID, TenantID: tenantUUID, Scopes: scopes,
 			Username: "console", Role: "console"}, nil
 	}
-	core, err := coreapi.New(coreDB, coreDB, cache, authenticate,
-		os.Getenv("INSTALLER_URL"), os.Getenv("INSTALLER_SHA256"))
+	core, err := coreapi.New(coreDB, coreDB, cache, authenticate, "", "")
 	if err != nil {
 		_ = rdb.Close()
 		return nil, err
 	}
+	if err := core.SetSessionHMACKey(sessionHMACKey); err != nil {
+		_ = rdb.Close()
+		return nil, fmt.Errorf("session HMAC key: %w", err)
+	}
+	if err = core.SetSensitiveDataKey(sensitiveDataKey); err != nil {
+		_ = rdb.Close()
+		return nil, err
+	}
 	// 节点凭据签发（enroll）与注册通道共用同一 join token 语义。
-	core.JoinToken = os.Getenv("CONTROL_JOIN_TOKEN")
+	core.JoinTokenValidator = joinAuth
 	// 初始管理员惰性建号 / 补密码（幂等，不覆盖已有密码）。
 	//
 	// 初始密码来源：ADMIN_PASSWORD（v0.6.0+ 安装器生成，写入 control.env）。
@@ -169,6 +188,6 @@ func mountCoreAPI(ctx context.Context, log *slog.Logger) (*coreapi.API, error) {
 	} else {
 		log.Info("agent command channel: worker dsn not set, falling back to core dsn")
 	}
-	log.Info("core api mounted", "installer_configured", os.Getenv("INSTALLER_URL") != "")
+	log.Info("core api mounted", "install_token_issuer_enabled", false)
 	return core, nil
 }
