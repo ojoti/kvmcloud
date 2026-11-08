@@ -37,7 +37,7 @@ die()   { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
 # ---------------- 默认值 ----------------
 ROLE="menu"
-VERSION="${KC_VERSION:-v0.9.9}"
+VERSION="${KC_VERSION:-v1.1.0}"
 KC_MIRROR="${KC_MIRROR:-auto}"           # auto | gitee | github | cdn
 SWAP_MIRRORS=true
 CONTROL_ADDR=""; JOIN_TOKEN=""; TOKEN_STDIN=false; CONTROL_HTTP_URL=""; CONTROL_CA_CERT=""; CONTROL_TLS_SERVER_NAME=""
