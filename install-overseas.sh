@@ -21,7 +21,7 @@ die()  { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 info() { echo "${GREEN}[INFO]${NC} $*"; }
 
 BASE="${KC_CDN_BASE:-https://cdn.kvm.mianyun.cloud}"
-VERSION="${KC_VERSION:-v1.1.0}"
+VERSION="${KC_VERSION:-v1.1.1}"
 [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "版本号非法: $VERSION"
 [[ "$BASE" =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/[^?#]*)?$ ]] \
     || die "KC_CDN_BASE 必须是 https:// 主机地址"

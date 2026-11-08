@@ -37,7 +37,7 @@ die()   { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
 # ---------------- 默认值 ----------------
 ROLE="menu"
-VERSION="${KC_VERSION:-v1.1.0}"
+VERSION="${KC_VERSION:-v1.1.1}"
 KC_MIRROR="${KC_MIRROR:-auto}"           # auto | gitee | github | cdn
 SWAP_MIRRORS=true
 CONTROL_ADDR=""; JOIN_TOKEN=""; TOKEN_STDIN=false; CONTROL_HTTP_URL=""; CONTROL_CA_CERT=""; CONTROL_TLS_SERVER_NAME=""
@@ -346,13 +346,13 @@ verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
     # 资产名（查清单）与本地路径（算哈希）必须分开传：
     #   - /tmp 临时包名带版本号（kvmcloud-control-v0.6.0.tar.gz），basename 匹配不上清单；
     #   - 清单条目无版本号（kvmcloud-control_linux_amd64.tar.gz），推导路径会双重前缀。
-    local fname="$1" tarball="$2"
+    local fname="$1" tarball="$2" channel="$3"
     # 清单落盘用 mktemp（0700），不用 /tmp 固定名——固定名可被预置/覆盖。
     local sums root
     sums="$(mktemp)" || die "无法创建临时文件"
     trap 'rm -f "'"$sums"'"' RETURN
     local url
-    case "$3" in
+    case "$channel" in
         github) url="https://github.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
         cdn)    url="https://cdn.kvm.mianyun.cloud/dist/${VERSION}/checksums.txt" ;;
         *)      url="https://gitee.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
@@ -360,7 +360,7 @@ verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
     local got=false
     if fetch "$url" "$sums"; then
         got=true
-    elif [[ "$3" == "cdn" ]]; then
+    elif [[ "$channel" == "cdn" ]]; then
         # CDN 的版本目录清单可能缺失（同步滞后于 Gitee 发版）：
         # 站点根清单覆盖所有已同步版本，条目形如 "dist/<版本>/<资产>"，
         # 过滤出本版本后仍走同一套 sha256 校验（不降级为"跳过校验"）。
@@ -380,6 +380,14 @@ verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
     if ! $got; then
         die "无法获取 ${VERSION} 的 checksums.txt，拒绝安装（离线安装请用 --local-pkg + --local-sha256）"
     fi
+    # Gitee 附件存储会给每个附件前面插入 "\r\n"（实测 v1.1.0：包与清单都多 2 字节，
+    # 剥掉后与本地字节完全一致）。不处理的话 sha256 必然不符 → 默认 gitee 通道
+    # 的安装全部 fail-closed 失败。这里在**校验前**剥掉，且仅限 gitee 通道；
+    # CDN/GitHub 渠道不做任何字节改动（各自本来就干净）。
+    if [[ "$channel" == "gitee" ]]; then
+        strip_gitee_asset_padding "$sums"
+        strip_gitee_asset_padding "$tarball"
+    fi
     # 内容形态防御（Gitee 新附件传播延迟/错误页场景）：不像清单即拒装。
     if ! grep -qE '^[0-9a-f]{64}[[:space:]]' "$sums"; then
         die "checksums.txt 内容异常（不是有效清单），拒绝安装"
@@ -394,6 +402,33 @@ verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
     actual="$(sha256sum "$tarball" | awk '{print $1}')"
     [[ "$actual" == "$expected" ]] || die "二进制 sha256 校验失败：${fname}"
     info "sha256 校验通过"
+}
+
+# strip_gitee_asset_padding 去掉 Gitee 附件前缀的 CRLF。
+#
+# Gitee 的附件存储会给每个附件前面插入 "\r\n"（实测 v1.1.0：tarball 与
+# checksums.txt 都多 2 字节，剥掉后与本地 sha256 完全一致）。
+#
+# 实现注意：不能用 `[[ "$(head -c 2 f)" == "$'\r\n'" ]]` —— 命令替换会
+# 吃掉尾部换行，比较永远不成立（第一版就是这么错的，剥离静默无效）。
+# 用 od 把前两字节转成十六进制再比。
+#
+# 只剥这一个固定前缀；剥离后若仍不匹配，verify_checksum 照旧 fail-closed。
+strip_gitee_asset_padding() {
+    local f="$1"
+    [[ -f "$f" ]] || return 0
+    local head2
+    head2="$(head -c 2 "$f" | od -An -tx1 | tr -d ' \n')"
+    if [[ "$head2" == "0d0a" ]]; then
+        local tmpf
+        tmpf="$(mktemp)" || return 0
+        if tail -c +3 "$f" > "$tmpf"; then
+            mv -f "$tmpf" "$f"
+        else
+            rm -f "$tmpf"
+        fi
+    fi
+    return 0
 }
 
 fetch_binary() {
