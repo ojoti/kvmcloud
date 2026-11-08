@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -113,6 +114,44 @@ func (ip *ImagePipeline) Prepare(spec ImagePullSpec) (string, error) {
 	return final, nil
 }
 
+// detectInsecureRedirect 预检下载地址的重定向目标：若镜像源把 https 跳转到
+// http://（国内镜像站常见），明确报错而不是让 curl 存下 302 正文。
+// 只影响错误可读性，不放宽 --proto-redir 的 https 约束。
+func (ip *ImagePipeline) detectInsecureRedirect(spec ImagePullSpec) error {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodHead, spec.DownloadURL, nil)
+	if err != nil {
+		return nil // 构造失败交给 curl 报原始错误
+	}
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		// 不跟随重定向：只看第一跳
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil // 网络错误交给 curl
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return nil
+	}
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return nil
+	}
+	target, uerr := url.Parse(loc)
+	if uerr != nil {
+		return nil
+	}
+	if target.Scheme == "http" {
+		return fmt.Errorf("镜像源将该文件重定向到非 HTTPS 地址（%s）："+
+			"平台禁止降级下载。请更换为不降级的镜像源或联系源方", target.Host)
+	}
+	// https 但跨域：curl 的 --resolve 只钉住原始 host，跨域后仍会正常走 DNS，
+	// 只要目标是 https 即可（allowlist 已在 checkURL 对原始 host 校验）。
+	return nil
+}
+
 // DownloadImage 白名单下载（curl 参数列表执行，不经 shell）：仅 https、
 // --max-filesize 大小硬上限、--max-time 网络超时、--max-redirs 重定向次数限制、
 // 输出到 DataDir 内固定 .partial 后缀。
@@ -129,11 +168,25 @@ func (ip *ImagePipeline) downloadImage(spec ImagePullSpec, dst, resolve string) 
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return fmt.Errorf("创建下载目录失败: %w", err)
 	}
+	// --proto-redir '=https' 会拒绝跟随到 http:// 的重定向（安全加固）。
+	// 国内镜像（aliyun 等）常把 ISO 302 到 http://iso-osm.mirrors.aliyuncs.com，
+	// 此时 curl 会存下 302 的 HTML 正文而不是镜像 —— 哈希必然不符，错误信息
+	// 只会说「SHA256 不匹配」，运维看不出真因。这里显式探测并给出可操作提示。
+	if err := ip.detectInsecureRedirect(spec); err != nil {
+		return err
+	}
+	// 断点续传（-C -）+ 自动重试：1GB 级镜像在跨境/镜像站限速场景下极易被
+	// 中途 reset（本次实测 84MB 处 curl 56），没有续传就只能整包重来。
 	args := []string{"--fail", "--silent", "--show-error", "--proto", "=https",
 		"--proto-redir", "=https", "--resolve", resolve,
 		"--max-filesize", strconv.FormatInt(ip.limit(spec), 10),
 		"--max-time", strconv.Itoa(int(downloadTimeout.Seconds())),
-		"--max-redirs", strconv.Itoa(maxRedirects)}
+		"--max-redirs", strconv.Itoa(maxRedirects),
+		"--retry", "5", "--retry-delay", "3", "--retry-all-errors"}
+	// 仅当 .partial 已存在且非空时才续传（curl -C - 对不存在的文件会报错）。
+	if st, serr := os.Stat(dst); serr == nil && st.Size() > 0 {
+		args = append(args, "-C", "-")
+	}
 	args = append(args, "--output", dst, spec.DownloadURL)
 	_, err := ip.R.Run("curl", args...)
 	return err

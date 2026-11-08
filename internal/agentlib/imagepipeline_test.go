@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,5 +141,36 @@ func TestImagePipelineUsesLocalImageIDForArtifactName(t *testing.T) {
 	}
 	if _, err := os.Stat(want); err != nil {
 		t.Fatalf("local image artifact missing: %v", err)
+	}
+}
+
+// TestDetectInsecureRedirect HTTP 跳转必须被识别为不可下载（安全 + 可诊断）。
+func TestDetectInsecureRedirect(t *testing.T) {
+	// httptest 提供 http:// 地址；detectInsecureRedirect 用 HEAD 探测第一跳。
+	var got *httptest.Server
+	got = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://iso-osm.example.com/ubuntu.iso", http.StatusFound)
+	}))
+	defer got.Close()
+	// 直接构造 spec（跳过 checkURL 的 https 校验，单测只验探测逻辑）
+	ip := &ImagePipeline{}
+	err := ip.detectInsecureRedirect(ImagePullSpec{DownloadURL: got.URL + "/x.iso"})
+	if err == nil {
+		t.Fatal("http 重定向应被识别")
+	}
+	if !strings.Contains(err.Error(), "非 HTTPS") {
+		t.Fatalf("错误信息应说明降级原因: %v", err)
+	}
+}
+
+// TestDetectInsecureRedirectNoRedirect 无重定向直接通过。
+func TestDetectInsecureRedirectNoRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	ip := &ImagePipeline{}
+	if err := ip.detectInsecureRedirect(ImagePullSpec{DownloadURL: srv.URL + "/x.iso"}); err != nil {
+		t.Fatalf("无重定向不应报错: %v", err)
 	}
 }
