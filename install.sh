@@ -37,7 +37,7 @@ die()   { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
 # ---------------- 默认值 ----------------
 ROLE="menu"
-VERSION="${KC_VERSION:-v0.9.8}"
+VERSION="${KC_VERSION:-v0.9.9}"
 KC_MIRROR="${KC_MIRROR:-auto}"           # auto | gitee | github | cdn
 SWAP_MIRRORS=true
 CONTROL_ADDR=""; JOIN_TOKEN=""; TOKEN_STDIN=false; CONTROL_HTTP_URL=""; CONTROL_CA_CERT=""; CONTROL_TLS_SERVER_NAME=""
@@ -72,7 +72,7 @@ usage() {
   --mirror SRC          下载通道：gitee | github | cdn（默认 auto 探测；海外入口 install-overseas.sh 默认 cdn）
   --local-pkg PATH      离线安装：使用本地发行包（必须同时给 --local-sha256）
   --local-sha256 HEX    本地包 sha256（64 位小写十六进制；离线安装同样强制校验）
-  --version VER         发行版本（默认 v0.9.8）
+  --version VER         发行版本（默认 v0.9.9）
   --no-deps             路过系统依赖安装
   --no-mirror-swap      不替换国内镜像源
   --db-password PASS    自动建库口令（默认随机生成）
