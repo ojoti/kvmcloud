@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -79,6 +80,11 @@ type provisionClient struct {
 
 // runProvisionLoop 建机主循环；任务串行执行，避免并发 qemu-img/virsh 争用。
 func runProvisionLoop(ctx context.Context, log *slog.Logger, pc *provisionClient, prov *agentlib.Provisioner, interval time.Duration) {
+	// 镜像池自动清理（v1.0.0）：在这里拉起，避免 main 再多一处 goroutine。
+	// 302 到 http 的错误页、中断的 .partial、转换失败残留都会以正常文件名
+	// 留在池里，既不可用又占磁盘。
+	go runImagePruneLoop(ctx, log, filepath.Join(prov.DataDir, "images"), imagePruneInterval())
+
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {

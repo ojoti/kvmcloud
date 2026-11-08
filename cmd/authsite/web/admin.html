@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>授权管理 · KVMCloud</title>
+<style>
+:root{
+  --ink:#0d1b2a; --ink-2:#33475b; --muted:#6b8199;
+  --brand:#1f7cf5; --line:#e3ecf6; --bg:#f6f9fe; --white:#fff;
+  --ok:#16a34a; --warn:#d97706; --bad:#dc2626;
+  --shadow-sm:0 6px 22px rgba(21,74,133,.07);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  color:var(--ink);background:var(--bg);line-height:1.6;font-size:13.5px}
+header{background:#fff;border-bottom:1px solid var(--line);padding:0 24px}
+.nav{max-width:1280px;margin:0 auto;display:flex;align-items:center;gap:12px;height:60px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:16px}
+.brand .logo{width:26px;height:26px;border-radius:8px;
+  background:linear-gradient(135deg,var(--brand),#42b3ff);display:grid;place-items:center;
+  color:#fff;font-size:13px;font-weight:800}
+.nav .r{margin-left:auto;color:var(--muted);font-size:12.5px}
+.wrap{max-width:1280px;margin:0 auto;padding:26px 24px 72px}
+h1{font-size:21px;font-weight:800;margin-bottom:16px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:20px}
+.stat{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px 18px;box-shadow:var(--shadow-sm)}
+.stat .l{color:var(--muted);font-size:12.5px}
+.stat .v{font-size:26px;font-weight:800;margin-top:3px}
+.bar{display:flex;gap:10px;align-items:center;margin-bottom:14px;flex-wrap:wrap}
+input[type=search]{padding:8px 12px;border:1px solid #d7e4f2;border-radius:9px;
+  font-size:13px;font-family:inherit;min-width:260px;background:#fff}
+input[type=search]:focus{outline:none;border-color:var(--brand)}
+button{padding:7px 14px;border:1px solid var(--line);border-radius:9px;background:#fff;
+  color:var(--ink-2);font-size:12.5px;font-weight:600;cursor:pointer}
+button:hover{border-color:var(--brand);color:var(--brand)}
+button.danger{color:var(--bad);border-color:#f8d5d5}
+button.danger:hover{background:#fdecec;border-color:var(--bad)}
+table{width:100%;border-collapse:separate;border-spacing:0;background:#fff;
+  border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:var(--shadow-sm)}
+th,td{padding:10px 13px;text-align:left;border-bottom:1px solid var(--line);font-size:12.5px;vertical-align:middle}
+th{background:#f7fafe;color:var(--ink-2);font-weight:600;white-space:nowrap}
+tbody tr:hover{background:#fbfdff}
+tr:last-child td{border-bottom:none}
+.mono{font-family:'JetBrains Mono',Consolas,monospace;font-size:12px}
+.chip{display:inline-block;padding:1px 9px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
+.chip.ok{background:#e8f8ee;color:var(--ok)}
+.chip.warn{background:#fff5e6;color:var(--warn)}
+.chip.bad{background:#fdecec;color:var(--bad)}
+.chip.gray{background:#f0f4f9;color:var(--muted)}
+.empty{padding:34px;text-align:center;color:var(--muted)}
+.toast{position:fixed;right:18px;top:18px;background:#fff;border:1px solid var(--line);
+  border-left:3px solid var(--brand);border-radius:9px;padding:10px 16px;font-size:13px;
+  box-shadow:0 12px 32px rgba(21,74,133,.14);display:none}
+.toast.show{display:block}
+.toast.err{border-left-color:var(--bad)}
+</style>
+</head>
+<body>
+<header>
+  <div class="nav">
+    <span class="brand"><span class="logo">K</span>KVMCloud 授权管理</span>
+    <span class="r">仅运营可见 · 请勿外传此地址</span>
+  </div>
+</header>
+
+<div class="wrap">
+  <h1>授权总览</h1>
+
+  <div class="stats" id="stats"></div>
+
+  <div class="bar">
+    <input type="search" id="q" placeholder="搜索授权码 / 账户 / 邮箱 / 主机名" />
+    <button id="refresh">刷新</button>
+    <span class="r" style="margin-left:auto;color:var(--muted);font-size:12px;" id="updated"></span>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>授权码</th><th>状态</th><th>账户</th><th>邮箱</th>
+        <th>主机名</th><th>版本</th><th>签发</th><th>最后活跃</th><th>操作</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div class="empty" id="empty" style="display:none">暂无授权记录</div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id)
+let items = []
+
+// 管理后台挂载在随机路径下（如 /admin-xxxx）：以当前页面路径为 API 前缀。
+// 之前写成相对路径 'api/stats'，浏览器会解析成 '/api/stats' 或带尾斜杠的
+// 错误路径，导致 404 / 拿到 null。
+const API_BASE = location.pathname.replace(/\/$/, '') + '/api'
+
+function toast(msg, isErr) {
+  const t = $('toast')
+  t.textContent = msg
+  t.className = 'toast show' + (isErr ? ' err' : '')
+  setTimeout(() => { t.className = 'toast' }, 2200)
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]))
+}
+function fmt(t) {
+  if (!t) return '—'
+  const d = new Date(t)
+  if (isNaN(d)) return String(t)
+  return d.toLocaleString('zh-CN', { hour12: false })
+}
+
+async function api(url, body) {
+  const r = await fetch(url, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: 'same-origin',
+  })
+  let data = null
+  try { data = await r.json() } catch {}
+  if (!r.ok) {
+    const e = data && data.error
+    throw new Error((e && (e.message || e.code)) || ('HTTP ' + r.status))
+  }
+  return data
+}
+
+function renderStats(s) {
+  $('stats').innerHTML = `
+    <div class="stat"><div class="l">授权总数</div><div class="v">${s.total}</div></div>
+    <div class="stat"><div class="l">已绑定</div><div class="v" style="color:var(--ok)">${s.active}</div></div>
+    <div class="stat"><div class="l">待绑定</div><div class="v" style="color:var(--warn)">${s.pending}</div></div>
+    <div class="stat"><div class="l">已停用</div><div class="v" style="color:var(--bad)">${s.disabled}</div></div>`
+  $('updated').textContent = '数据更新 ' + fmt(s.updated)
+}
+
+function stateChip(it) {
+  if (it.disabled) return '<span class="chip bad">已停用</span>'
+  if (it.state === 'active' && it.email_verified) return '<span class="chip ok">就绪</span>'
+  if (it.state === 'active') return '<span class="chip warn">待验证邮箱</span>'
+  return '<span class="chip gray">待绑定</span>'
+}
+
+function render() {
+  const q = $('q').value.trim().toLowerCase()
+  const list = q ? items.filter((it) =>
+    [it.code, it.account_name, it.username, it.email, it.hostname]
+      .some((v) => String(v || '').toLowerCase().includes(q))) : items
+
+  $('rows').innerHTML = list.map((it, i) => `
+    <tr>
+      <td class="mono">${esc(it.code)}</td>
+      <td>${stateChip(it)}</td>
+      <td>${esc(it.account_name || '—')}<br /><span class="mono" style="color:var(--muted)">${esc(it.username)}</span></td>
+      <td>${esc(it.email || '—')}${it.email_verified ? ' <span class="chip ok">已验证</span>' : ''}</td>
+      <td class="mono">${esc(it.hostname || '—')}</td>
+      <td class="mono">${esc(it.version || '—')}</td>
+      <td>${fmt(it.created_at)}</td>
+      <td>${fmt(it.last_seen_at)}<br /><span class="mono" style="color:var(--muted)">${esc(it.last_ip || '')}</span></td>
+      <td>
+        <button data-act="toggle" data-code="${esc(it.code)}" data-disabled="${it.disabled ? '1' : '0'}"
+          class="${it.disabled ? '' : 'danger'}">${it.disabled ? '启用' : '停用'}</button>
+      </td>
+    </tr>`).join('')
+  $('empty').style.display = list.length ? 'none' : 'block'
+}
+
+async function load() {
+  try {
+    const [s, l] = await Promise.all([api(API_BASE + '/stats'), api(API_BASE + '/list')])
+    renderStats(s)
+    items = l.items || []
+    render()
+  } catch (e) {
+    toast('加载失败：' + e.message, true)
+  }
+}
+
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('[data-act]')
+  if (!btn) return
+  if (btn.dataset.act === 'toggle') {
+    const code = btn.dataset.code
+    const next = btn.dataset.disabled !== '1'
+    if (!confirm(`确认${next ? '停用' : '启用'}授权 ${code}？`)) return
+    try {
+      await api(API_BASE + '/toggle', { code, disabled: next })
+      toast(next ? '已停用' : '已启用')
+      await load()
+    } catch (e) {
+      toast(e.message, true)
+    }
+  }
+})
+
+$('q').addEventListener('input', render)
+$('refresh').addEventListener('click', load)
+load()
+</script>
+</body>
+</html>

@@ -667,7 +667,7 @@ func (a *API) convergeImagePull(ctx context.Context, tx *sql.Tx, nodeID uuid.UUI
 	if ok {
 		imageID, err := uuid.Parse(command.LocalImageID)
 		if err != nil ||
-			result.SizeBytes <= 0 ||
+			!plausibleImageSize(result.SizeBytes) ||
 			!validSHA256(result.ObservedSHA256) ||
 			result.StorageRef != "images/"+imageID.String()+".qcow2" {
 			return errors.New("invalid image pull result")
@@ -1405,6 +1405,19 @@ var sha256ResultRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func validSHA256(value string) bool {
 	return sha256ResultRe.MatchString(strings.ToLower(value))
+}
+
+// plausibleImageSize 镜像产物的合理大小下界（v1.0.0）。
+//
+// 之前只校验 size_bytes > 0，于是镜像源返回的 302/404 错误页（几 KB）也能
+// 被登记成 available，之后建机直接失败、还会长期占着节点磁盘。下限取 1 MiB
+// （最小可用发行版镜像也在数十 MB）。
+//
+// 不设上限：大镜像（数十 GB 的整盘镜像）是正常需求，宁可多占磁盘也不误拒。
+const minPlausibleImageBytes int64 = 1 << 20
+
+func plausibleImageSize(size int64) bool {
+	return size >= minPlausibleImageBytes
 }
 
 // sanitizeErrorCode Agent 自由文本错误 → 64 字符内机器可读 error_code。
