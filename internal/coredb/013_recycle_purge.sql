@@ -1,6 +1,13 @@
 -- 013_recycle_purge.sql — restore/purge state machine and node-scoped purge worker.
 BEGIN;
 
+-- 存量库补列：001 新装有 updated_at，旧建库没有（013 的 GRANT/SET 引用它，
+-- 缺列会让整条迁移 42703 失败并降级）。
+ALTER TABLE kvmcloud_core.vms ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+ALTER TABLE kvmcloud_core.vms ADD COLUMN IF NOT EXISTS pre_delete_state text NOT NULL DEFAULT '';
+ALTER TABLE kvmcloud_core.vms ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE kvmcloud_core.vms ADD COLUMN IF NOT EXISTS purge_after timestamptz;
+
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM kvmcloud_core.console_settings
