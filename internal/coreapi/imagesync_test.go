@@ -131,6 +131,23 @@ func TestSyncEndpointRequiresImagesWrite(t *testing.T) {
 	}
 }
 
+// TestParseChecksums SHA256SUMS 解析（GNU 格式：hash + 空格 + name，可带 * 前缀）。
+func TestParseChecksums(t *testing.T) {
+	body := "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9  ubuntu-24.04.iso\n" +
+		"1111222233334444555566667777888899990000111122223333444455556666 *win.qcow2\n" +
+		"bad-line-without-hash\n"
+	sums := parseChecksums(body)
+	if got := sums["ubuntu-24.04.iso"]; got != "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9" {
+		t.Fatalf("普通行解析失败: %q", got)
+	}
+	if got := sums["win.qcow2"]; got == "" {
+		t.Fatal("星号前缀行解析失败")
+	}
+	if len(sums) != 2 {
+		t.Fatalf("应只解析出 2 行有效摘要，得到 %d", len(sums))
+	}
+}
+
 // TestSyncImageSourceRejectsUnknownSource source 查不到 → 明确失败（不静默）。
 func TestSyncImageSourceRejectsUnknownSource(t *testing.T) {
 	steps := []sqlStep{

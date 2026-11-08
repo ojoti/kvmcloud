@@ -36,7 +36,7 @@ type logger interface {
 }
 
 const (
-	maxSyncSubdirs      = 12
+	maxSyncSubdirs      = 4
 	imageSyncInterval   = 5 * time.Second
 	imageSyncFetchLimit = 8 << 20 // 目录页上限 8 MiB
 	imageSyncTimeout    = 20 * time.Second
@@ -76,14 +76,19 @@ func (a *API) runImageSyncOnce(ctx context.Context, log logger) error {
 		return err
 	}
 	// 领取（租约语义与命令通道一致）：node_id=占位节点、未发布、租约过期。
+	// 只认领 image.source.sync —— 占位节点上还可能有其它历史事件（如 v0.9.6
+	// 及更早把 image.pull 也投到这里），绝不能误当源同步处理。
 	claimSQL, args, err := query.Update("kvmcloud_core.outbox_events").
 		Set("lease_owner", controlNodePlaceholder).
 		Set("lease_until", sq.Expr("now() + (? * interval '1 second')", 300)).
 		Set("attempts", sq.Expr("attempts + 1")).
-		Where("id IN (SELECT id FROM kvmcloud_core.outbox_events WHERE node_id = ? "+
-			"AND published_at IS NULL AND next_attempt_at <= now() "+
-			"AND (lease_until IS NULL OR lease_until < now()) "+
-			"ORDER BY created_at LIMIT 8 FOR UPDATE SKIP LOCKED)",
+		Where("id IN (SELECT e.id FROM kvmcloud_core.outbox_events e "+
+			"JOIN kvmcloud_core.tasks t ON t.id = e.task_id AND t.tenant_id = e.tenant_id "+
+			"WHERE e.node_id = ? "+
+			"AND t.kind = 'image.source.sync' "+
+			"AND e.published_at IS NULL AND e.next_attempt_at <= now() "+
+			"AND (e.lease_until IS NULL OR e.lease_until < now()) "+
+			"ORDER BY e.created_at LIMIT 8 FOR UPDATE OF e SKIP LOCKED)",
 			controlNodePlaceholder).
 		Suffix("RETURNING id, tenant_id::text, task_id::text, payload").
 		ToSql()
@@ -165,11 +170,33 @@ func (a *API) syncImageSource(ctx context.Context, tenantID, sourceID string) er
 				continue
 			}
 			subFiles, _ := parseDirectoryLinks(d.URL, subBody)
+			// 同目录 SHA256SUMS：M-09 强制校验要求每个镜像都有可信摘要，
+			// 目录同步不解析它 → 全部下载必然因「缺少 SHA256」被拒（v0.9.7 实机验证踩到）。
+			if len(subFiles) > 0 {
+				if sums := a.fetchChecksums(srcCtx, d.URL, allow); sums != nil {
+					for i := range subFiles {
+						subFiles[i].SHA256 = sums[strings.ToLower(subFiles[i].Name)]
+					}
+				}
+			}
 			files = append(files, subFiles...)
 		}
 	}
 	if len(files) == 0 {
 		return errors.New("目录页未发现镜像文件（含一层子目录）")
+	}
+	// 根目录直接列文件时也要取摘要（无子目录下钻的情形）。
+	for i := range files {
+		if files[i].SHA256 != "" {
+			continue
+		}
+		dir := files[i].URL
+		if idx := strings.LastIndex(dir, "/"); idx > 0 {
+			dir = dir[:idx+1]
+		}
+		if sums := a.fetchChecksums(srcCtx, dir, allow); sums != nil {
+			files[i].SHA256 = sums[strings.ToLower(files[i].Name)]
+		}
 	}
 
 	// 写事务走 worker 通道：remote_images 的 INSERT 策略只授 command_worker。
@@ -192,12 +219,17 @@ func (a *API) syncImageSource(ctx context.Context, tenantID, sourceID string) er
 			continue
 		}
 		version := imageVersionFromName(name)
-		// upsert：同 (source,name,version,arch,format) 刷新 URL 与 last_seen。
-		if _, err = exec(srcCtx, tx, query.Insert("kvmcloud_core.remote_images").
-			Columns("source_id", "name", "version", "arch", "format", "download_url").
-			Values(sourceID, name, version, arch, format, l.URL).
-			Suffix("ON CONFLICT (source_id, name, version, arch, format) "+
-				"DO UPDATE SET download_url = EXCLUDED.download_url, last_seen_at = now()")); err != nil {
+		// upsert：同 (source,name,version,arch,format) 刷新 URL/摘要/last_seen。
+		// sha256 来自同目录 SHA256SUMS；源未提供时保持 NULL（下载侧会明确拒绝，
+		// 见 M-09 的 fail-closed 校验）。
+		ins := query.Insert("kvmcloud_core.remote_images").
+			Columns("source_id", "name", "version", "arch", "format", "download_url", "sha256").
+			Values(sourceID, name, version, arch, format, l.URL, nullableText(strings.ToLower(l.SHA256))).
+			Suffix("ON CONFLICT (source_id, name, version, arch, format) " +
+				"DO UPDATE SET download_url = EXCLUDED.download_url, " +
+				"sha256 = COALESCE(EXCLUDED.sha256, kvmcloud_core.remote_images.sha256), " +
+				"last_seen_at = now()")
+		if _, err = exec(srcCtx, tx, ins); err != nil {
 			return err
 		}
 	}
@@ -205,8 +237,9 @@ func (a *API) syncImageSource(ctx context.Context, tenantID, sourceID string) er
 }
 
 type dirLink struct {
-	Name string
-	URL  string
+	Name   string
+	URL    string
+	SHA256 string // 同目录 SHA256SUMS 解析所得（可空：源未提供）
 }
 
 // parseDirectoryLinks 从目录 HTML 提取镜像文件链接与子目录（绝对 URL）。
@@ -243,7 +276,10 @@ func parseDirectoryLinks(baseURL, body string) (files, dirs []dirLink) {
 			continue
 		}
 		if strings.HasSuffix(seg, "/") || !strings.Contains(name, ".") {
-			dirs = append(dirs, dirLink{Name: name, URL: full.String() + "/"})
+			// 子目录 URL 统一带单个尾斜杠：full.String() 可能已含 "/"，
+			// 直接 + "/" 会拼出 ".../trusty//ubuntu-x.iso"（v0.9.7 实际踩到）。
+			dir := strings.TrimSuffix(full.String(), "/") + "/"
+			dirs = append(dirs, dirLink{Name: name, URL: dir})
 			continue
 		}
 		if imageExtRe.MatchString(strings.ToLower(name)) {
@@ -384,3 +420,28 @@ func (a *API) finishImageSyncTask(ctx context.Context, log logger,
 	}
 }
 
+// checksumLineRe SHA256SUMS 行形态：<64 hex><空格><文件名>（可选 * 前缀）。
+var checksumLineRe = regexp.MustCompile(`(?m)^([0-9a-fA-F]{64})[ \t]+\*?([^/\r\n]+)[ \t]*$`)
+
+// parseChecksums 解析 SHA256SUMS 文本 → 小写文件名 → 摘要。
+func parseChecksums(body string) map[string]string {
+	out := map[string]string{}
+	for _, m := range checksumLineRe.FindAllStringSubmatch(body, -1) {
+		out[strings.ToLower(strings.TrimSpace(m[2]))] = strings.ToLower(m[1])
+	}
+	return out
+}
+
+// fetchChecksums 拉取目录下的 SHA256SUMS（不存在/失败返回 nil，不阻断同步）。
+func (a *API) fetchChecksums(ctx context.Context, dirURL string, allow []string) map[string]string {
+	for _, name := range []string{"SHA256SUMS", "SHA256SUMS.txt", "sha256sums.txt"} {
+		body, err := a.fetchDirectory(ctx, strings.TrimSuffix(dirURL, "/")+"/"+name, allow)
+		if err != nil {
+			continue
+		}
+		if sums := parseChecksums(body); len(sums) > 0 {
+			return sums
+		}
+	}
+	return nil
+}

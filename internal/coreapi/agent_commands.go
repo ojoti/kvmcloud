@@ -120,6 +120,40 @@ type imagePullResult struct {
 	ObservedSHA256 string
 }
 
+
+// pgTextArray 解析 Postgres text[] 列的字面量形态。
+// pgx 把 text[] 扫进 []byte/string 时给出 "{a,b}" 而非 JSON，json.Unmarshal 会失败
+// —— v0.9.7 前 allow_domains 因此恒为空，Agent 侧 M-09 白名单直接拒掉所有下载。
+func pgTextArray(raw []byte) []string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return nil
+	}
+	if strings.HasPrefix(s, "[") { // 兼容 JSON 形态
+		var out []string
+		if json.Unmarshal(raw, &out) == nil {
+			return out
+		}
+		return nil
+	}
+	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
+		return nil
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(s, "{"), "}")
+	if strings.TrimSpace(body) == "" {
+		return nil
+	}
+	out := make([]string, 0, 4)
+	for _, part := range strings.Split(body, ",") {
+		part = strings.TrimSpace(part)
+		part = strings.Trim(part, `"`)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
 // imageRef 重装镜像的下载信息（服务端解析，Agent 不接收租户输入 URL）。
 type imageRef struct {
 	URL          string   `json:"url,omitempty"`      // 本地名路径（local_images → remote_images）
@@ -374,9 +408,7 @@ func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []
 			SizeBytes: size.Int64, SizeLimit: egress.Int64,
 			OSType: osType.String, PoolRef: storageRef.String,
 		}
-		if len(domains) > 0 {
-			_ = json.Unmarshal(domains, &ref.AllowDomains)
-		}
+		ref.AllowDomains = pgTextArray(domains)
 	case body.ImageID != "":
 		var storageRef, sha sql.NullString
 		err := row(ctx, tx, query.Select("storage_ref", "encode(artifact_sha256, 'hex')").
@@ -1308,10 +1340,7 @@ func (a *API) enrichCommandPayload(ctx context.Context, tx *sql.Tx, kind, tenant
 		if err != nil {
 			return nil, err
 		}
-		var allow []string
-		if len(domains) > 0 {
-			_ = json.Unmarshal(domains, &allow)
-		}
+		allow := pgTextArray(domains)
 		if kind == "vm.create" {
 			image := map[string]any{
 				"url": url.String, "sha256": sha.String, "format": format.String,
