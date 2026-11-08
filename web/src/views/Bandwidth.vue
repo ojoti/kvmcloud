@@ -66,10 +66,10 @@
   </div>
   <div v-if="metricVm && metrics && metrics.samples && metrics.samples.length" class="card" style="max-width:720px;">
     <svg class="sparkline" width="100%" height="140" viewBox="0 0 640 140" preserveAspectRatio="none">
-      <polyline :points="line('egress_kbps')" fill="none" stroke="#38bdf8" stroke-width="2" />
-      <polyline :points="line('ingress_kbps')" fill="none" stroke="#a78bfa" stroke-width="2" />
+      <polyline :points="line('egress_kbps')" fill="none" stroke="#1f7cf5" stroke-width="2" />
+      <polyline :points="line('ingress_kbps')" fill="none" stroke="#7c5ce0" stroke-width="2" />
       <line v-if="thY() >= 0" :x1="0" :y1="thY()" :x2="640" :y2="thY()"
-        stroke="#facc15" stroke-dasharray="4 4" stroke-width="1" />
+        stroke="#d97706" stroke-dasharray="4 4" stroke-width="1" />
     </svg>
     <div class="muted" style="margin-top:6px;">
       <span class="tag info">出向（这台机器往外发）</span> <span class="tag purple">入向（往这台机器收）</span>

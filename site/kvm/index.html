@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>KVMCloud · 把带宽，变成可承诺的资源</title>
+<meta name="description" content="KVMCloud 是 Go + Vue 3 的轻量 KVM 云管理平台：四维超开、带宽保障-借用-抢占、全生命周期 Open API，Apache License 2.0 开源。" />
+<style>
+:root{
+  --ink:#0d1b2a; --ink-2:#33475b; --muted:#6b8199;
+  --brand:#1f7cf5; --brand-2:#42b3ff; --brand-soft:#eaf4ff;
+  --line:#e3ecf6; --bg:#f7fbff; --white:#fff;
+  --shadow:0 18px 50px rgba(21,74,133,.10);
+  --shadow-sm:0 6px 22px rgba(21,74,133,.08);
+  --radius:18px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{
+  font-family:-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  color:var(--ink); background:var(--white); line-height:1.65;
+  -webkit-font-smoothing:antialiased;
+}
+a{color:inherit;text-decoration:none}
+.wrap{max-width:1180px;margin:0 auto;padding:0 24px}
+
+/* ---------- 顶栏 ---------- */
+header{
+  position:sticky; top:0; z-index:50; backdrop-filter:blur(14px);
+  background:rgba(255,255,255,.86); border-bottom:1px solid var(--line);
+}
+.nav{display:flex;align-items:center;gap:32px;height:64px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;letter-spacing:.2px}
+.brand .logo{
+  width:28px;height:28px;border-radius:8px;flex:none;
+  background:linear-gradient(135deg,var(--brand),var(--brand-2));
+  display:grid;place-items:center;color:#fff;font-size:14px;font-weight:800;
+}
+.nav-links{display:flex;gap:26px;font-size:14px;color:var(--ink-2)}
+.nav-links a:hover{color:var(--brand)}
+.nav-cta{margin-left:auto;display:flex;gap:12px;align-items:center}
+
+/* ---------- 按钮 ---------- */
+.btn{
+  display:inline-flex;align-items:center;gap:8px;
+  padding:11px 22px;border-radius:999px;font-size:14px;font-weight:600;
+  border:1px solid transparent;cursor:pointer;transition:.2s;white-space:nowrap;
+}
+.btn.primary{
+  background:linear-gradient(135deg,var(--brand),var(--brand-2));color:#fff;
+  box-shadow:0 10px 24px rgba(31,124,245,.28);
+}
+.btn.primary:hover{transform:translateY(-1px);box-shadow:0 14px 30px rgba(31,124,245,.34)}
+.btn.ghost{border-color:var(--line);color:var(--ink-2);background:#fff}
+.btn.ghost:hover{border-color:var(--brand);color:var(--brand)}
+
+/* ---------- Hero ---------- */
+.hero{position:relative;overflow:hidden;padding:74px 0 0;
+  background:
+    radial-gradient(1200px 520px at 78% -8%, #dcefff 0%, rgba(220,239,255,0) 62%),
+    radial-gradient(900px 420px at 10% 6%, #eef7ff 0%, rgba(238,247,255,0) 60%),
+    var(--white);
+}
+.hero::after{
+  content:"";position:absolute;inset:auto 0 0 0;height:1px;background:linear-gradient(90deg,transparent,var(--line),transparent);
+}
+.hero-grid{display:grid;grid-template-columns:1.02fr .98fr;gap:48px;align-items:center}
+.tag{
+  display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;
+  background:var(--brand-soft);color:#1469d6;font-size:12.5px;font-weight:600;margin-bottom:20px;
+}
+.tag i{width:6px;height:6px;border-radius:50%;background:var(--brand);display:inline-block}
+h1{font-size:clamp(34px,4.4vw,52px);line-height:1.16;letter-spacing:-.6px;font-weight:800}
+h1 em{font-style:normal;background:linear-gradient(120deg,var(--brand),var(--brand-2));
+  -webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{margin-top:20px;font-size:16.5px;color:var(--ink-2);max-width:520px}
+.hero-actions{display:flex;gap:14px;margin-top:32px;flex-wrap:wrap}
+.hero-meta{display:flex;gap:30px;margin-top:38px;flex-wrap:wrap}
+.hero-meta div{font-size:13px;color:var(--muted)}
+.hero-meta strong{display:block;font-size:22px;color:var(--ink);font-weight:800;letter-spacing:-.3px}
+
+/* ---------- 产品展示（参考图：叠层截图 + 手机）---------- */
+.showcase{position:relative;padding:10px 0 56px}
+.showcase-stage{position:relative;height:480px}
+.shot{
+  position:absolute;border-radius:12px;overflow:hidden;
+  border:1px solid #dbe8f6;background:#fff;
+  box-shadow:0 30px 70px rgba(17,68,128,.18);
+}
+.shot.desk{left:0;top:24px;width:94%;height:338px;z-index:2}
+.shot.desk::before{
+  content:"";display:block;height:26px;
+  background:linear-gradient(#f4f8fd,#eaf2fb);border-bottom:1px solid #e3ecf6;
+}
+.shot .dots{position:absolute;top:9px;left:12px;display:flex;gap:5px}
+.shot .dots span{width:7px;height:7px;border-radius:50%;background:#cbd9e8}
+.shot .shot-title{
+  position:absolute;top:7px;left:34px;
+  font-size:10.5px;color:#8298ae;letter-spacing:.4px;white-space:nowrap;
+}
+.shot .screen{width:100%;height:calc(100% - 26px);object-fit:cover;object-position:top left;display:block}
+/* <picture> 只是包装层，不参与尺寸计算 */
+.shot picture{display:contents}
+.shot.dark{
+  right:0;top:0;width:54%;height:292px;z-index:3;background:#0e1626;
+  border-color:#22314a;color:#cfe0f5;padding:16px 16px 14px;
+  font-family:'JetBrains Mono',Consolas,monospace;
+}
+.shot.dark .code-head{
+  display:flex;align-items:center;gap:7px;padding-bottom:10px;margin-bottom:10px;
+  border-bottom:1px solid #1e2c42;font-size:10.5px;color:#7f95b0;letter-spacing:.3px;
+  white-space:nowrap;
+}
+.shot.dark .code-head i{width:7px;height:7px;border-radius:50%;background:#2c3f5a;flex:none}
+.shot.dark .code-head i.g{background:#2ec27e}
+.shot.dark .code-head span{margin-left:auto;color:#5f7691;white-space:nowrap;flex:none}
+/* 标题过长时只在中间省略，不折行 */
+.shot.dark .code-head .ttl{overflow:hidden;text-overflow:ellipsis;min-width:0;margin-left:2px}
+.shot.dark pre{margin:0;font-size:10.5px;line-height:1.75;white-space:pre-wrap;word-break:break-all}
+.shot.dark .k{color:#67c8ff}
+.shot.dark .s{color:#8ce99a}
+.shot.dark .c{color:#5f7691}
+.phone{
+  position:absolute;right:0;bottom:0;width:130px;height:264px;z-index:4;
+  border-radius:22px;overflow:hidden;background:#0e1626;
+  border:5px solid #101a2b;box-shadow:0 24px 50px rgba(9,29,56,.34);
+}
+.phone .screen{width:100%;height:100%;object-fit:cover;object-position:top center;display:block}
+.phone picture{display:block;width:100%;height:100%}
+.phone::before{
+  content:"";position:absolute;top:5px;left:50%;transform:translateX(-50%);
+  width:44px;height:4px;border-radius:3px;background:#2a3a52;z-index:2;
+}
+.glow{
+  position:absolute;left:-6%;top:14%;width:74%;height:70%;z-index:0;
+  background:radial-gradient(closest-side,rgba(66,179,255,.20),rgba(66,179,255,0));
+  filter:blur(6px);
+}
+.badge-float{
+  position:absolute;right:124px;top:300px;z-index:5;
+  background:#fff;border:1px solid var(--line);border-radius:12px;
+  padding:9px 14px;font-size:12px;color:var(--ink-2);box-shadow:var(--shadow-sm);
+  display:flex;align-items:center;gap:8px;
+}
+.badge-float b{color:var(--brand);font-size:14px}
+.badge-float .pulse{width:7px;height:7px;border-radius:50%;background:#2ec27e;
+  box-shadow:0 0 0 0 rgba(46,194,126,.55);animation:pulse 2s infinite}
+@keyframes pulse{
+  70%{box-shadow:0 0 0 8px rgba(46,194,126,0)}
+  100%{box-shadow:0 0 0 0 rgba(46,194,126,0)}
+}
+
+/* ---------- 章节 ---------- */
+section{padding:78px 0}
+.sec-head{max-width:720px;margin-bottom:44px}
+.sec-head .kicker{
+  font-size:12.5px;font-weight:700;letter-spacing:1.6px;color:var(--brand);
+  text-transform:uppercase;margin-bottom:10px;
+}
+h2{font-size:clamp(24px,2.7vw,34px);line-height:1.28;letter-spacing:-.3px;font-weight:800}
+.sec-head p{margin-top:12px;color:var(--ink-2);font-size:15.5px}
+
+/* 特性卡 */
+.features{display:grid;grid-template-columns:repeat(auto-fit,minmax(258px,1fr));gap:20px}
+.fcard{
+  background:#fff;border:1px solid var(--line);border-radius:var(--radius);
+  padding:26px 24px;transition:.22s;
+}
+.fcard:hover{transform:translateY(-3px);box-shadow:var(--shadow);border-color:#cfe3fa}
+.fcard .ico{
+  width:42px;height:42px;border-radius:12px;display:grid;place-items:center;
+  background:var(--brand-soft);color:var(--brand);font-size:19px;margin-bottom:16px;
+}
+.fcard h3{font-size:16.5px;margin-bottom:8px;letter-spacing:-.1px}
+.fcard p{font-size:13.8px;color:var(--muted)}
+.fcard ul{margin-top:12px;font-size:13.2px;color:var(--ink-2)}
+.fcard li{list-style:none;padding-left:16px;position:relative;margin-top:5px}
+.fcard li::before{
+  content:"";position:absolute;left:0;top:.58em;width:6px;height:6px;
+  border-radius:2px;background:var(--brand-2);
+}
+
+/* 参数表 */
+.table-card{background:#fff;border:1px solid var(--line);border-radius:var(--radius);
+  overflow:hidden;box-shadow:var(--shadow-sm)}
+.table-scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13.6px;min-width:680px}
+th,td{padding:13px 18px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+thead th{
+  background:linear-gradient(#f7fbff,#f0f7ff);font-size:12.6px;letter-spacing:.3px;
+  color:var(--ink-2);font-weight:700;white-space:nowrap;
+}
+tbody tr:hover{background:#fbfdff}
+tbody tr:last-child td{border-bottom:none}
+td.key{font-weight:600;color:var(--ink)}
+td .yes{color:#16a34a;font-weight:600}
+td .no{color:#94a3b8}
+td .ours{color:var(--brand);font-weight:700}
+.col-ours{background:#f6fbff}
+
+/* 数值条 */
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:1px;
+  background:var(--line);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.metric{background:#fff;padding:28px 24px}
+.metric .n{font-size:30px;font-weight:800;letter-spacing:-1px;
+  background:linear-gradient(120deg,var(--brand),var(--brand-2));
+  -webkit-background-clip:text;background-clip:text;color:transparent}
+.metric .l{font-size:13.4px;color:var(--muted);margin-top:4px}
+
+/* CTA */
+.cta{
+  margin:0 auto;border-radius:24px;padding:56px 48px;text-align:center;color:#fff;
+  background:
+    radial-gradient(620px 320px at 18% 0%, rgba(66,179,255,.35), transparent 62%),
+    radial-gradient(620px 320px at 84% 110%, rgba(31,124,245,.42), transparent 60%),
+    linear-gradient(135deg,#0e2a4d,#123c6d);
+}
+.cta h2{color:#fff}
+.cta p{color:#bfd8f5;margin-top:14px;font-size:15px}
+.cta .hero-actions{justify-content:center;margin-top:30px}
+.cta .btn.ghost{background:transparent;border-color:rgba(255,255,255,.35);color:#dcecff}
+.cta .btn.ghost:hover{border-color:#fff;color:#fff}
+
+/* 页脚 */
+footer{border-top:1px solid var(--line);padding:38px 0;font-size:13px;color:var(--muted)}
+.foot{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap}
+.foot a:hover{color:var(--brand)}
+
+@media (max-width:900px){
+  .hero-grid{grid-template-columns:1fr;gap:34px}
+  .showcase-stage{height:320px}
+  .shot.desk{width:100%;height:250px}
+  .shot.dark{width:60%;height:210px;padding:12px}
+  .shot.dark pre,.shot.dark .code-head{font-size:9px;line-height:1.6}
+  .phone{width:104px;height:206px;right:0}
+  .badge-float{display:none}
+  .nav-links{display:none}
+  section{padding:56px 0}
+  .cta{padding:40px 24px}
+}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#top"><span class="logo">K</span>KVMCloud</a>
+    <nav class="nav-links">
+      <a href="#product">产品</a>
+      <a href="#features">核心能力</a>
+      <a href="#compare">参数对比</a>
+      <a href="#arch">技术架构</a>
+      <a href="docs.html">文档</a>
+    </nav>
+    <div class="nav-cta">
+      <a class="btn ghost" href="https://gitee.com/yuntianojo/kvmcloud" target="_blank" rel="noopener">开源仓库</a>
+      <a class="btn primary" href="#demo">平台体验</a>
+    </div>
+  </div>
+</header>
+
+<!-- ==================== HERO ==================== -->
+<section class="hero" id="top">
+  <div class="wrap">
+    <div class="hero-grid">
+      <div>
+        <span class="tag"><i></i>开源项目 · Apache License 2.0</span>
+        <h1>把带宽，<br>变成<em>可承诺</em>的资源。</h1>
+        <p class="lead">
+          基于 Go 与 Vue 3 的轻量 KVM 云管理平台。部署在自有物理服务器上，
+          提供多租户、可计费、支持带宽调度的 IaaS 基础底座。
+        </p>
+        <div class="hero-actions">
+          <a class="btn primary" href="#demo">进入平台体验 →</a>
+          <a class="btn ghost" href="#compare">查看参数对比</a>
+        </div>
+        <div class="hero-meta">
+          <div><strong>4 维</strong>CPU / 内存 / 存储 / 带宽全量超开</div>
+          <div><strong>10 分钟</strong>单机全栈部署</div>
+          <div><strong>72</strong>个 Open API 端点</div>
+        </div>
+      </div>
+
+      <!-- 产品展示：叠层控制台 + 深色面板 + 手机 -->
+      <div class="showcase">
+        <div class="showcase-stage">
+          <div class="glow"></div>
+
+          <div class="shot desk">
+            <div class="dots"><span></span><span></span><span></span></div>
+            <div class="shot-title">电脑端控制台</div>
+            <picture>
+              <source srcset="assets/shot-console-light.webp" type="image/webp" />
+              <img class="screen" src="assets/shot-console-light.png" alt="KVMCloud 控制台（浅色）"
+                   width="1280" height="800" loading="eager" decoding="async" />
+            </picture>
+          </div>
+
+          <!-- 深色层：Open API 调用示例（真实端点，非伪造截图） -->
+          <div class="shot dark" aria-label="Open API 调用示例">
+            <div class="code-head"><i class="g"></i><i></i><i></i><span class="ttl">Open API · 指定节点建机</span><span>202 Accepted</span></div>
+            <pre><span class="c"># 在指定计算节点上开一台机器</span>
+<span class="k">POST</span> /api/v1/vms
+
+{
+  <span class="k">"name"</span>: <span class="s">"web-fra-01"</span>,
+  <span class="k">"node_id"</span>: <span class="s">"b1f0…9c2e"</span>,  <span class="c">// 落到该节点</span>
+  <span class="k">"vcpus"</span>: 4,
+  <span class="k">"memory_mib"</span>: 8192
+}</pre>
+          </div>
+
+          <div class="phone">
+            <picture>
+              <source srcset="assets/shot-console-mobile.webp" type="image/webp" />
+              <img class="screen" src="assets/shot-console-mobile.png" alt="KVMCloud 移动端"
+                   width="460" height="995" loading="lazy" decoding="async" />
+            </picture>
+          </div>
+
+          <div class="badge-float">
+            <span class="pulse"></span>
+            节点在线 <b>4/4</b> · 水位 <b>62%</b>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== 产品定位 ==================== -->
+<section id="product">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="kicker">Product</div>
+      <h2>不是更重的框架。是更轻的底座。</h2>
+      <p>
+        控制面与数据面分离、多租户自助运营；带宽从「附属的限速参数」升级为调度层
+        可承诺、可仲裁、可抢占的一等资源。
+      </p>
+    </div>
+    <div class="metrics">
+      <div class="metric"><div class="n">4×</div><div class="l">CPU 超开（可配比）</div></div>
+      <div class="metric"><div class="n">1.5×</div><div class="l">内存超开 + 气球回收</div></div>
+      <div class="metric"><div class="n">10 min</div><div class="l">单机全栈上线</div></div>
+      <div class="metric"><div class="n">0 元</div><div class="l">开源授权，无节点限制</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== 核心能力 ==================== -->
+<section id="features" style="background:var(--bg)">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="kicker">Core Capabilities</div>
+      <h2>四项能力，构成一套能卖钱的云</h2>
+    </div>
+    <div class="features">
+      <div class="fcard">
+        <div class="ico">◈</div>
+        <h3>带宽调度：保障 / 借用 / 抢占</h3>
+        <p>端口级最低保障 + 最高突发 + 竞争抢占池，三者可共存。</p>
+        <ul>
+          <li>保障带宽与借用带宽分开计价</li>
+          <li>共享池按优先级抢占，可动态调整</li>
+          <li>独享与共享在同一端口上共存</li>
+        </ul>
+      </div>
+      <div class="fcard">
+        <div class="ico">▦</div>
+        <h3>四维全量超开</h3>
+        <p>CPU、内存、存储、带宽四个维度同时超开，并做调度层校验。</p>
+        <ul>
+          <li>CPU / 内存可配比超开（默认 4:1、1.5:1）</li>
+          <li>内存气球驱动按需回收</li>
+          <li>存储精简置备 + 水位告警 + 写满保护</li>
+        </ul>
+      </div>
+      <div class="fcard">
+        <div class="ico">⬡</div>
+        <h3>灵活部署形态</h3>
+        <p>从一台机器到一套云，单主控 + 多节点横向扩展。</p>
+        <ul>
+          <li>单机全栈约 10 分钟</li>
+          <li>单主控 + 多计算节点</li>
+          <li>节点可接入远程主控</li>
+        </ul>
+      </div>
+      <div class="fcard">
+        <div class="ico">⌘</div>
+        <h3>全生命周期 Open API</h3>
+        <p>RESTful 接口覆盖创建、变配、网络、计费与运维动作。</p>
+        <ul>
+          <li>异步任务返回 <code>task_id</code>，便于 Terraform 适配</li>
+          <li>幂等键防重放，写操作可安全重试</li>
+          <li>API 对接密钥（kc_ 前缀）细粒度授权</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== 参数对比 ==================== -->
+<section id="compare">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="kicker">Comparison</div>
+      <h2>关键参数，摊开对比</h2>
+      <p>同类方案的核心能力横向对照。重点看带宽模型与超开调度这两栏。</p>
+    </div>
+
+    <div class="table-card" style="margin-bottom:24px">
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>对比维度</th>
+              <th class="col-ours">KVMCloud</th>
+              <th>魔方云</th>
+              <th>SolusVM</th>
+              <th>Proxmox VE</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td class="key">授权与价格</td><td class="col-ours"><span class="ours">开源免费（0 元）</span></td><td>200–600 元/年</td><td>约 $2.5/月起</td><td>€370–1100/年/插槽</td></tr>
+            <tr><td class="key">节点限制</td><td class="col-ours"><span class="yes">无限制</span></td><td>普惠版限 2 个</td><td>按套餐</td><td>按插槽</td></tr>
+            <tr><td class="key">单端口保障带宽</td><td class="col-ours"><span class="yes">支持</span></td><td><span class="no">弱</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td></tr>
+            <tr><td class="key">共享池借用</td><td class="col-ours"><span class="yes">支持</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td></tr>
+            <tr><td class="key">竞争优先级抢占</td><td class="col-ours"><span class="yes">支持</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td></tr>
+            <tr><td class="key">保障带宽动态调整</td><td class="col-ours"><span class="yes">支持</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td></tr>
+            <tr><td class="key">CPU 超开</td><td class="col-ours"><span class="yes">可配比</span></td><td><span class="yes">支持</span></td><td><span class="yes">支持</span></td><td><span class="yes">支持</span></td></tr>
+            <tr><td class="key">内存超开</td><td class="col-ours"><span class="yes">支持 + 气球</span></td><td><span class="yes">支持</span></td><td><span class="no">不支持</span></td><td><span class="yes">支持</span></td></tr>
+            <tr><td class="key">存储超开</td><td class="col-ours"><span class="yes">精简置备</span></td><td><span class="yes">支持</span></td><td><span class="no">不支持</span></td><td><span class="yes">支持</span></td></tr>
+            <tr><td class="key">带宽保障超开</td><td class="col-ours"><span class="yes">支持</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td></tr>
+            <tr><td class="key">调度层超开校验</td><td class="col-ours"><span class="yes">四维联合</span></td><td><span class="no">单维</span></td><td><span class="no">单维</span></td><td><span class="no">无</span></td></tr>
+            <tr><td class="key">单机全栈部署</td><td class="col-ours"><span class="yes">约 10 分钟</span></td><td><span class="no">不支持</span></td><td><span class="yes">支持</span></td><td><span class="yes">支持</span></td></tr>
+            <tr><td class="key">多租户自助</td><td class="col-ours"><span class="yes">支持</span></td><td><span class="yes">支持</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td></tr>
+            <tr><td class="key">按量计费</td><td class="col-ours"><span class="yes">流量包 + 用量</span></td><td><span class="yes">支持</span></td><td><span class="no">不支持</span></td><td><span class="no">不支持</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="table-card">
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>规格项</th><th class="col-ours">KVMCloud 能力</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td class="key">虚拟化</td><td class="col-ours">KVM + libvirt</td><td>硬件虚拟化，支持热插拔 vCPU / 内存</td></tr>
+            <tr><td class="key">网络 QoS</td><td class="col-ours">Linux TC（HTB）</td><td>rate = 保障带宽，ceil = 突发上限，按 MAC 定位 tap</td></tr>
+            <tr><td class="key">端口转发</td><td class="col-ours">nftables DNAT</td><td>节点级全量快照重建，声明式收敛</td></tr>
+            <tr><td class="key">安全组</td><td class="col-ours">nftables 白名单</td><td>按方向匹配源/目的地址，默认拒绝</td></tr>
+            <tr><td class="key">镜像</td><td class="col-ours">源同步 + 节点本地</td><td>目录同步入库，产物绑定节点，建机同位调度</td></tr>
+            <tr><td class="key">流量包</td><td class="col-ours">租户级 / 节点级</td><td>节点级包下发到节点本地入账，按节点抵扣</td></tr>
+            <tr><td class="key">鉴权</td><td class="col-ours">会话 + API Key</td><td>bcrypt + Redis 会话，kc_ 前缀对接密钥</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== 技术架构 ==================== -->
+<section id="arch" style="background:var(--bg)">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="kicker">Architecture</div>
+      <h2>技术架构</h2>
+      <p>全栈开源，无私有依赖；单二进制内嵌控制台，部署即用。</p>
+    </div>
+    <div class="table-card">
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>层级</th><th>技术栈</th></tr></thead>
+          <tbody>
+            <tr><td class="key">前端</td><td>Vue 3 + Vite（内嵌进控制面二进制）</td></tr>
+            <tr><td class="key">后端</td><td>Go / Gin / gRPC + Protobuf</td></tr>
+            <tr><td class="key">虚拟化</td><td>KVM + libvirt（Agent 部署在计算节点）</td></tr>
+            <tr><td class="key">网络 QoS</td><td>Linux TC（HTB）+ nftables</td></tr>
+            <tr><td class="key">数据与缓存</td><td>PostgreSQL（RLS 多租户隔离）+ Redis（会话 / 限速）</td></tr>
+            <tr><td class="key">开源协议</td><td>Apache License 2.0</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== CTA ==================== -->
+<section id="demo">
+  <div class="wrap">
+    <div class="cta">
+      <h2>从一台机器，开始建你自己的云。</h2>
+      <p>代码、文档与更新在开源仓库；Apache License 2.0，可商用、可二次开发。</p>
+      <div class="hero-actions">
+        <a class="btn primary" href="https://gitee.com/yuntianojo/kvmcloud" target="_blank" rel="noopener">在 Gitee 查看</a>
+        <a class="btn ghost" href="docs.html">阅读文档</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap foot">
+    <div>KVMCloud · Apache License 2.0 · 我们提供「建云」的开源底座，不提供云服务本身</div>
+    <div>
+      <a href="#product">产品</a> ·
+      <a href="#features">能力</a> ·
+      <a href="#compare">对比</a> ·
+      <a href="#arch">架构</a> ·
+      <a href="docs.html">文档</a>
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>

@@ -3,9 +3,9 @@
     <svg class="worldmap" viewBox="0 0 800 400" fill="none">
       <defs>
         <radialGradient id="wmGlobe" cx="50%" cy="45%" r="60%">
-          <stop offset="0%" stop-color="#1e3a5f" />
-          <stop offset="70%" stop-color="#132a44" />
-          <stop offset="100%" stop-color="#0b1a2b" />
+          <stop offset="0%" stop-color="#f8fbff" />
+          <stop offset="70%" stop-color="#eaf4ff" />
+          <stop offset="100%" stop-color="#daeafb" />
         </radialGradient>
         <filter id="wmGlow" x="-50%" y="-50%" width="200%" height="200%">
           <feGaussianBlur stdDeviation="3" result="b" />

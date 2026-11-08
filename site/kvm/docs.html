@@ -1,0 +1,1207 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>文档 · KVMCloud</title>
+<meta name="description" content="KVMCloud 文档：快速开始、鉴权与幂等、核心概念、Open API 参考（VM / 带宽 / 流量包 / 镜像 / 网络 / 计费）、SDK 对接示例与常见问题。" />
+<link rel="canonical" href="https://kvm.mianyun.cloud/docs.html" />
+<style>
+:root{
+  --ink:#0d1b2a; --ink-2:#33475b; --muted:#6b8199;
+  --brand:#1f7cf5; --brand-2:#42b3ff; --brand-soft:#eaf4ff;
+  --line:#e3ecf6; --bg:#f7fbff; --white:#fff;
+  --code-bg:#0e1626; --code-ink:#cfe0f5;
+  --ok:#16a34a; --warn:#d97706; --bad:#dc2626;
+  --shadow-sm:0 6px 22px rgba(21,74,133,.08);
+  --radius:14px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth;scroll-padding-top:84px}
+body{
+  font-family:-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  color:var(--ink); background:var(--white); line-height:1.7;
+  -webkit-font-smoothing:antialiased;
+}
+a{color:var(--brand);text-decoration:none}
+a:hover{text-decoration:underline}
+code,pre{font-family:'JetBrains Mono',Consolas,monospace}
+
+/* ---------- 顶栏 ---------- */
+header{
+  position:sticky;top:0;z-index:50;backdrop-filter:blur(14px);
+  background:rgba(255,255,255,.9);border-bottom:1px solid var(--line);
+}
+.nav{display:flex;align-items:center;gap:32px;height:64px;max-width:1320px;margin:0 auto;padding:0 24px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;color:var(--ink)}
+.brand .logo{
+  width:28px;height:28px;border-radius:8px;flex:none;
+  background:linear-gradient(135deg,var(--brand),var(--brand-2));
+  display:grid;place-items:center;color:#fff;font-size:14px;font-weight:800;
+}
+.nav-links{display:flex;gap:26px;font-size:14px;color:var(--ink-2)}
+.nav-links a:hover{color:var(--brand);text-decoration:none}
+.nav-links a.active{color:var(--brand);font-weight:600}
+.nav-cta{margin-left:auto;display:flex;gap:12px;align-items:center}
+.btn{
+  display:inline-flex;align-items:center;gap:8px;padding:9px 20px;border-radius:999px;
+  font-size:14px;font-weight:600;border:1px solid transparent;cursor:pointer;
+  transition:.2s;white-space:nowrap;
+}
+.btn.primary{background:linear-gradient(135deg,var(--brand),var(--brand-2));color:#fff;
+  box-shadow:0 8px 20px rgba(31,124,245,.26)}
+.btn.primary:hover{text-decoration:none;transform:translateY(-1px)}
+.btn.ghost{border-color:var(--line);color:var(--ink-2);background:#fff}
+.btn.ghost:hover{border-color:var(--brand);color:var(--brand);text-decoration:none}
+
+/* ---------- 文档布局 ---------- */
+.doc{display:grid;grid-template-columns:248px minmax(0,1fr) 220px;gap:48px;
+  max-width:1320px;margin:0 auto;padding:36px 24px 90px;align-items:start}
+.side{position:sticky;top:88px;max-height:calc(100vh - 110px);overflow-y:auto;
+  font-size:13.5px;padding-right:8px}
+.side h4{font-size:11.5px;letter-spacing:.9px;text-transform:uppercase;
+  color:var(--muted);font-weight:700;margin:20px 0 8px}
+.side h4:first-child{margin-top:0}
+.side a{display:block;padding:5px 10px;border-radius:7px;color:var(--ink-2);margin:1px 0}
+.side a:hover{background:var(--brand-soft);color:var(--brand);text-decoration:none}
+.side a.on{background:var(--brand-soft);color:var(--brand);font-weight:600}
+.side .sub{padding-left:20px;font-size:13px;color:var(--muted)}
+/* 桌面端折叠壳不可见；移动端才变成可点开的目录 */
+.side summary{display:none}
+.side .side-body{display:block}
+
+.toc{position:sticky;top:88px;font-size:12.5px;max-height:calc(100vh - 110px);overflow-y:auto}
+.toc h4{font-size:11.5px;letter-spacing:.9px;text-transform:uppercase;color:var(--muted);
+  font-weight:700;margin-bottom:10px}
+.toc a{display:block;padding:4px 0 4px 10px;border-left:2px solid var(--line);color:var(--muted)}
+.toc a:hover,.toc a.on{color:var(--brand);border-left-color:var(--brand);text-decoration:none}
+
+article{min-width:0}
+article > section{margin-bottom:52px;scroll-margin-top:84px}
+h1{font-size:32px;font-weight:800;letter-spacing:-.5px;line-height:1.25}
+.lede{color:var(--ink-2);font-size:16px;margin-top:12px;max-width:760px}
+article h2{font-size:23px;font-weight:750;letter-spacing:-.3px;margin:0 0 14px;
+  padding-bottom:10px;border-bottom:1px solid var(--line)}
+article h3{font-size:16.5px;font-weight:700;margin:26px 0 10px}
+article p{margin:10px 0;color:var(--ink-2)}
+article ul,article ol{margin:10px 0 10px 22px;color:var(--ink-2)}
+article li{margin:5px 0}
+article strong{color:var(--ink)}
+
+.kicker{display:inline-block;font-size:11.5px;font-weight:700;letter-spacing:1px;
+  text-transform:uppercase;color:var(--brand);margin-bottom:8px}
+
+/* 提示块 */
+.note{border-radius:var(--radius);padding:14px 18px;margin:16px 0;font-size:13.5px;
+  background:var(--brand-soft);border:1px solid #cfe4ff;border-left:3px solid var(--brand)}
+.note.warn{background:#fff8ec;border-color:#ffe4bd;border-left-color:var(--warn)}
+.note.bad{background:#fdecec;border-color:#f8d5d5;border-left-color:var(--bad)}
+.note b{color:var(--ink)}
+.note p{margin:4px 0;color:var(--ink-2)}
+
+/* 代码块 */
+.code{position:relative;background:var(--code-bg);border-radius:var(--radius);
+  margin:14px 0;overflow:hidden;border:1px solid #1d2c42}
+.code .bar{display:flex;align-items:center;gap:8px;padding:9px 14px;
+  background:#0b1220;border-bottom:1px solid #1b2940;font-size:11.5px;color:#7f95b0}
+.code .bar .dots{display:flex;gap:5px}
+.code .bar .dots i{width:8px;height:8px;border-radius:50%;background:#2c3f5a}
+.code .bar .dots i:first-child{background:#e06c6c}
+.code .bar .dots i:nth-child(2){background:#dfb15b}
+.code .bar .dots i:nth-child(3){background:#4caf7d}
+.code .bar span{margin-left:auto;letter-spacing:.3px}
+.code pre{padding:15px 17px;overflow-x:auto;color:var(--code-ink);
+  font-size:12.5px;line-height:1.75;white-space:pre}
+.code .k{color:#67c8ff}      /* key / method */
+.code .s{color:#8ce99a}      /* string */
+.code .c{color:#5f7691}      /* comment */
+.code .n{color:#ffd479}      /* number */
+.copy{position:absolute;right:10px;top:7px;background:#1a2740;color:#9db4d0;
+  border:1px solid #263854;border-radius:6px;padding:3px 10px;font-size:11px;
+  cursor:pointer;z-index:2}
+.copy:hover{color:#fff;border-color:#39527a}
+
+/* 端点表 */
+.method{display:inline-block;padding:1px 8px;border-radius:5px;font-size:11px;
+  font-weight:700;font-family:Consolas,monospace;letter-spacing:.3px;min-width:46px;text-align:center}
+.m-get{background:#e8f2ff;color:#1b6fd6}
+.m-post{background:#e8f8ee;color:#15803d}
+.m-put{background:#fff5e6;color:#b45309}
+.m-del{background:#fdecec;color:#b91c1c}
+
+.ep{border:1px solid var(--line);border-radius:var(--radius);margin:14px 0;
+  overflow:hidden;box-shadow:var(--shadow-sm);background:#fff}
+.ep .head{display:flex;align-items:center;gap:10px;padding:12px 16px;
+  border-bottom:1px solid var(--line);background:#fbfdff;flex-wrap:wrap}
+.ep .path{font-family:Consolas,monospace;font-size:13px;font-weight:600;color:var(--ink)}
+.ep .desc{color:var(--muted);font-size:12.5px}
+.ep .body{padding:14px 16px}
+.ep .body > :first-child{margin-top:0}
+.ep .body > :last-child{margin-bottom:0}
+
+table{width:100%;border-collapse:separate;border-spacing:0;margin:14px 0;
+  border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;font-size:13px}
+th,td{padding:9px 14px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:#f7fafe;color:var(--ink-2);font-weight:600;font-size:12.5px;white-space:nowrap}
+tr:last-child td{border-bottom:none}
+td code,th code{background:#f1f6fd;border:1px solid #e2ecf8;border-radius:5px;
+  padding:1px 6px;font-size:12px;color:#1b5fb0}
+.tbl-wrap{overflow-x:auto}
+
+.tag{display:inline-block;padding:1px 9px;border-radius:999px;font-size:11px;font-weight:600}
+.t-ok{background:#e8f8ee;color:var(--ok)}
+.t-req{background:#fdecec;color:var(--bad)}
+.t-opt{background:#f0f4f9;color:var(--muted)}
+.t-new{background:#f1ecfd;color:#7c5ce0}
+
+.steps{counter-reset:s;list-style:none;margin-left:0}
+.steps li{counter-increment:s;position:relative;padding-left:38px;margin:16px 0;color:var(--ink-2)}
+.steps li::before{content:counter(s);position:absolute;left:0;top:0;width:24px;height:24px;
+  border-radius:50%;background:var(--brand-soft);color:var(--brand);font-weight:700;
+  font-size:12px;display:grid;place-items:center}
+
+.cards2{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin:18px 0}
+.card2{border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;
+  background:#fff;box-shadow:var(--shadow-sm)}
+.card2 .t{font-weight:700;font-size:14px;margin-bottom:4px}
+.card2 .d{font-size:12.5px;color:var(--muted);line-height:1.6}
+
+footer{border-top:1px solid var(--line);padding:34px 24px;font-size:13px;color:var(--muted)}
+.foot{max-width:1320px;margin:0 auto;display:flex;justify-content:space-between;
+  gap:20px;flex-wrap:wrap}
+.foot a{color:var(--muted)}
+.foot a:hover{color:var(--brand)}
+
+@media (max-width:1200px){ .doc{grid-template-columns:224px minmax(0,1fr);gap:36px} .toc{display:none} }
+@media (max-width:900px){
+  .doc{grid-template-columns:1fr;padding:22px 18px 70px}
+  .side{position:static;max-height:none;border:1px solid var(--line);border-radius:var(--radius);
+    padding:0;background:#fbfdff;overflow:hidden}
+  .side summary{display:flex;align-items:center;justify-content:space-between;
+    padding:12px 16px;font-size:14px;font-weight:600;color:var(--ink);
+    cursor:pointer;list-style:none;background:#fff;border-bottom:1px solid transparent}
+  .side summary::-webkit-details-marker{display:none}
+  .side summary::after{content:"展开 ▾";font-size:12px;font-weight:600;color:var(--brand)}
+  .side details[open] summary{border-bottom-color:var(--line)}
+  .side details[open] summary::after{content:"收起 ▴"}
+  .side .side-body{padding:6px 14px 14px}
+  .side:not(:has(details[open])){padding:0}
+  .nav-links{display:none}
+  h1{font-size:26px}
+  article h2{font-size:20px}
+  table{font-size:12.5px}
+  th,td{padding:8px 11px}
+}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="nav">
+    <a class="brand" href="/"><span class="logo">K</span>KVMCloud</a>
+    <nav class="nav-links">
+      <a href="/#product">产品</a>
+      <a href="/#features">核心能力</a>
+      <a href="/#compare">参数对比</a>
+      <a href="/#arch">技术架构</a>
+      <a href="/docs.html" class="active">文档</a>
+    </nav>
+    <div class="nav-cta">
+      <a class="btn ghost" href="https://gitee.com/yuntianojo/kvmcloud" target="_blank" rel="noopener">开源仓库</a>
+      <a class="btn primary" href="/#demo">平台体验</a>
+    </div>
+  </div>
+</header>
+
+<div class="doc">
+
+  <!-- ==================== 左侧目录 ==================== -->
+  <aside class="side">
+    <details id="sideNav" open>
+      <summary>文档目录</summary>
+      <div class="side-body">
+    <h4>入门</h4>
+    <a href="#intro">文档首页</a>
+    <a href="#quickstart">快速开始</a>
+    <a href="#concepts">核心概念</a>
+
+    <h4>对接</h4>
+    <a href="#auth">鉴权与幂等</a>
+    <a href="#errors">错误码与重试</a>
+    <a href="#async">异步任务模型</a>
+
+    <h4>API 参考</h4>
+    <a href="#api-vm">虚拟机</a>
+    <a href="#api-power">电源与系统盘</a>
+    <a href="#api-bandwidth">带宽调度</a>
+    <a href="#api-storage">云盘与快照</a>
+    <a href="#api-network">网络与安全组</a>
+    <a href="#api-image">镜像</a>
+    <a href="#api-traffic">流量包</a>
+    <a href="#api-billing">计费</a>
+    <a href="#api-node">节点与平台</a>
+
+    <h4>实践</h4>
+    <a href="#examples">对接示例</a>
+    <a href="#faq">常见问题</a>
+    <a href="#changelog">版本说明</a>
+      </div>
+    </details>
+  </aside>
+
+  <!-- ==================== 正文 ==================== -->
+  <article>
+
+    <!-- ---------- 文档首页 ---------- -->
+    <section id="intro">
+      <span class="kicker">Documentation</span>
+      <h1>KVMCloud 文档</h1>
+      <p class="lede">
+        从零部署到 API 对接的完整说明。控制面提供声明式 REST API，
+        变更类操作统一返回 <code>202 + task_id</code>，客户端轮询任务至终态即可。
+      </p>
+
+      <div class="cards2">
+        <div class="card2">
+          <div class="t">10 分钟跑起来</div>
+          <div class="d">单机全栈安装，主控 + 本机计算节点一次装完，自带控制台。</div>
+        </div>
+        <div class="card2">
+          <div class="t">72 个 API 端点</div>
+          <div class="d">虚拟机、带宽、网络、存储、镜像、计费、节点全覆盖。</div>
+        </div>
+        <div class="card2">
+          <div class="t">声明式变更</div>
+          <div class="d">只提交期望状态，不传 SSH 凭证、不传 Shell 命令。</div>
+        </div>
+        <div class="card2">
+          <div class="t">多租户隔离</div>
+          <div class="d">PostgreSQL RLS + 显式租户绑定，越权与不存在都返回 404。</div>
+        </div>
+      </div>
+
+      <div class="note">
+        <p><b>版本：</b>本文档对应 <b>v1.0.0</b>。v1.0.0 新增「建机指定节点」与「节点级流量包」两项能力。</p>
+      </div>
+    </section>
+
+    <!-- ---------- 快速开始 ---------- -->
+    <section id="quickstart">
+      <h2>快速开始</h2>
+      <p>三种形态，行为完全一致：单机全栈、主控 + 多计算节点、仅计算节点。</p>
+
+      <h3>1. 单机全栈（体验 / 小规模生产）</h3>
+      <p>自动识别发行版、换国内镜像源、开通 PostgreSQL 库、生成管理口令，装完打印控制台入口。</p>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>bash</span></div>
+        <button class="copy">复制</button>
+        <pre><span class="c"># 国内（Gitee 分发）</span>
+curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kc.sh \
+  && sudo bash /tmp/kc.sh all-in-one
+
+<span class="c"># 海外（德国 CDN 分发）</span>
+curl -fsSL https://cdn.kvm.mianyun.cloud/install-overseas.sh -o /tmp/kc.sh \
+  && sudo bash /tmp/kc.sh all-in-one</pre>
+      </div>
+
+      <h3>2. 主控 + 多计算节点</h3>
+      <p>主控只跑控制面与数据库；计算节点只装 KVM / libvirt / TC，不监听端口。</p>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>bash</span></div>
+        <button class="copy">复制</button>
+        <pre><span class="c"># 主控</span>
+sudo bash /tmp/kc.sh control
+
+<span class="c"># 每台计算节点（JOIN_TOKEN 从主控安装摘要或 control.env 获取）</span>
+sudo bash /tmp/kc.sh agent \
+  --control-addr 10.0.0.10:9443 --token &lt;JOIN_TOKEN&gt; \
+  --cpu-ratio 4 --mem-ratio 1.5 --disk-ratio 2 --bw-ratio 1</pre>
+      </div>
+
+      <h3>3. 打开控制台</h3>
+      <p>
+        控制台已 <code>go:embed</code> 进主控二进制，装完即用。默认藏在随机路径下（防扫描），
+        安装摘要会打印完整入口，也可在主控执行：
+      </p>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>bash</span></div>
+        <button class="copy">复制</button>
+        <pre>cat /var/lib/kvmcloud/control-ui-path     <span class="c"># 控制台路径</span>
+grep ADMIN_PASSWORD /etc/cloud/control.env <span class="c"># 初始管理员口令</span></pre>
+      </div>
+
+      <div class="note warn">
+        <p><b>生产环境务必配 HTTPS。</b>控制面 HTTP 只允许绑定 loopback（fail-closed），
+        公网访问需在 <code>/etc/cloud/control.env</code> 配置 <code>CONTROL_TLS_CERT</code> /
+        <code>CONTROL_TLS_KEY</code>，或在控制台「系统设置」上传证书。</p>
+      </div>
+    </section>
+
+    <!-- ---------- 核心概念 ---------- -->
+    <section id="concepts">
+      <h2>核心概念</h2>
+
+      <h3>四维超开</h3>
+      <p>CPU / 内存 / 磁盘 / 带宽四个维度独立配置超开比，每个节点可单独调优。创建实例时任一维超限即拒绝（<code>409 capacity_unavailable</code>）。</p>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>维度</th><th>校验公式</th><th>默认比</th></tr></thead>
+          <tbody>
+            <tr><td>CPU</td><td><code>ΣvCPU ≤ 物理核 × ratio</code></td><td>4.0</td></tr>
+            <tr><td>内存</td><td><code>Σmem ≤ 物理内存 × ratio</code></td><td>1.5</td></tr>
+            <tr><td>磁盘（精简置备）</td><td><code>Σdisk ≤ 物理磁盘 × ratio</code></td><td>2.0</td></tr>
+            <tr><td>带宽</td><td><code>Σmin_kbps ≤ 网卡带宽 × ratio</code></td><td>1.0</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>带宽三语义</h3>
+      <ul>
+        <li><b>保障（min）</b>：创建策略时两级校验——节点侧 <code>Σmin ≤ 网卡×ratio</code>、池侧 <code>Σmin ≤ 池容量</code>。</li>
+        <li><b>借用（borrow）</b>：池余量充足直接授予，<code>ceil</code> 从 <code>min</code> 提升到 <code>min + granted</code>。</li>
+        <li><b>抢占（preempt）</b>：余量不足按优先级压回低优先级借用方（永不低于其 min），全部事件落审计。</li>
+      </ul>
+
+      <h3>指定节点建机 <span class="tag t-new">v1.0.0</span></h3>
+      <p>
+        <code>POST /api/v1/vms</code> 的 <code>node_id</code> 字段决定落点：<b>省略</b>由调度器按四维水位自动选；
+        <b>指定</b>则必须命中该节点，节点离线/不可调度/水位不足返回 <code>409</code>，不会静默改到别的节点。
+        显式 <code>node_id</code> 优先于「镜像所在节点」。
+      </p>
+
+      <h3>流量包两级 <span class="tag t-new">v1.0.0</span></h3>
+      <ul>
+        <li><b>租户级</b>（不传 <code>node_id</code>）：对所有节点的用量生效，全局 FIFO 抵扣。</li>
+        <li><b>节点级</b>（传 <code>node_id</code>）：只抵扣该节点上实例的用量，并下发 <code>traffic.grant</code> 任务到节点本地入账。</li>
+        <li>带 <code>external_ref</code> 时由唯一索引保证外部计费系统重复推送幂等。</li>
+      </ul>
+    </section>
+
+    <!-- ---------- 鉴权与幂等 ---------- -->
+    <section id="auth">
+      <h2>鉴权与幂等</h2>
+
+      <h3>两种凭据</h3>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>类型</th><th>形态</th><th>用途</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>会话令牌</td>
+              <td><code>POST /auth/login</code> 返回 <code>token</code></td>
+              <td>控制台 / 管理后台，24 小时有效</td>
+            </tr>
+            <tr>
+              <td>对接密钥</td>
+              <td><code>kc_</code> + 43 字符 base64url</td>
+              <td>服务端对接，长期有效，可撤销</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>两者都用同一个请求头：</p>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>http</span></div>
+        <button class="copy">复制</button>
+        <pre>Authorization: Bearer &lt;TOKEN&gt;</pre>
+      </div>
+
+      <h3>幂等键</h3>
+      <p>
+        所有写操作（<code>POST</code> / <code>PUT</code> / <code>DELETE</code>）必须携带
+        <code>Idempotency-Key</code>，16–128 个可见 ASCII 字符，建议用 UUID。
+      </p>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>http</span></div>
+        <button class="copy">复制</button>
+        <pre>Idempotency-Key: 6f1c2a9e-4b3d-4f8a-9c21-7e5b0d3a8f14</pre>
+      </div>
+      <ul>
+        <li>同键 + 同请求体 → 重放首次结果，不重复执行。</li>
+        <li>同键 + 不同请求体 → <code>409 idempotency_conflict</code>。</li>
+        <li>登录、登出、节点安装令牌签发<b>不接受</b>该头（响应含一次性密钥，重放会泄漏），带上会返回 <code>400 secret_replay_not_supported</code>。</li>
+      </ul>
+
+      <h3>登录</h3>
+      <div class="ep">
+        <div class="head">
+          <span class="method m-post">POST</span>
+          <span class="path">/api/v1/auth/login</span>
+          <span class="desc">用户名密码换会话令牌</span>
+        </div>
+        <div class="body">
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+            <button class="copy">复制</button>
+            <pre>{
+  <span class="k">"username"</span>: <span class="s">"admin"</span>,
+  <span class="k">"password"</span>: <span class="s">"&lt;ADMIN_PASSWORD&gt;"</span>
+}</pre>
+          </div>
+          <p>响应：<code>{"token":"...","expires_at":"2026-11-09T10:00:00Z"}</code></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ---------- 错误码 ---------- -->
+    <section id="errors">
+      <h2>错误码与重试</h2>
+      <p>错误响应统一为机器可读结构，不泄漏 SQL / 驱动 / 主机信息；每个响应带 <code>X-Request-ID</code>。</p>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+        <button class="copy">复制</button>
+        <pre>{
+  <span class="k">"error"</span>: {
+    <span class="k">"code"</span>: <span class="s">"capacity_unavailable"</span>,
+    <span class="k">"request_id"</span>: <span class="s">"9a3f…"</span>
+  }
+}</pre>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>HTTP</th><th>code</th><th>含义 / 处理</th></tr></thead>
+          <tbody>
+            <tr><td>400</td><td><code>idempotency_key_required</code></td><td>写请求缺幂等键，补上后重试</td></tr>
+            <tr><td>400</td><td><code>secret_replay_not_supported</code></td><td>该端点不接受幂等键，去掉请求头</td></tr>
+            <tr><td>401</td><td><code>unauthorized</code></td><td>令牌无效/过期，重新登录</td></tr>
+            <tr><td>403</td><td><code>forbidden</code></td><td>缺 scope，检查角色授权</td></tr>
+            <tr><td>404</td><td><code>not_found</code></td><td>资源不存在或不属于本租户（不区分）</td></tr>
+            <tr><td>409</td><td><code>capacity_unavailable</code></td><td>节点水位不足 / 指定节点不可调度</td></tr>
+            <tr><td>409</td><td><code>idempotency_conflict</code></td><td>同键不同请求体，换键</td></tr>
+            <tr><td>422</td><td><code>validation_failed</code></td><td>字段级校验失败，<code>details</code> 定位字段</td></tr>
+            <tr><td>503</td><td><code>database_unavailable</code></td><td>依赖不可用，指数退避重试</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="note">
+        <p><b>重试建议：</b><code>429</code> / <code>503</code> 指数退避（1s 起、上限 30s、最多 5 次）；
+        <code>4xx</code> 其余不要盲重试，先修请求。所有重试必须复用同一 <code>Idempotency-Key</code>。</p>
+      </div>
+    </section>
+
+    <!-- ---------- 异步任务 ---------- -->
+    <section id="async">
+      <h2>异步任务模型</h2>
+      <p>所有变更类操作返回 <code>202 Accepted</code>，真正的执行由计算节点上的 Agent 完成。</p>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>http</span></div>
+        <button class="copy">复制</button>
+        <pre>HTTP/1.1 202 Accepted
+Location: /api/v1/tasks/3f2a9c11-…
+
+{ <span class="k">"task_id"</span>: <span class="s">"3f2a9c11-…"</span>, <span class="k">"state"</span>: <span class="s">"running"</span> }</pre>
+      </div>
+      <p>轮询任务至终态（建议 2s 间隔、指数退避到 5s）：</p>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>state</th><th>含义</th></tr></thead>
+          <tbody>
+            <tr><td><code>running</code></td><td>执行中，继续轮询</td></tr>
+            <tr><td><code>succeeded</code></td><td>成功，终态</td></tr>
+            <tr><td><code>failed</code></td><td>失败，读 <code>error_code</code>，终态</td></tr>
+            <tr><td><code>cancelled</code></td><td>已取消，终态</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ---------- 虚拟机 ---------- -->
+    <section id="api-vm">
+      <h2>虚拟机</h2>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-post">POST</span>
+          <span class="path">/api/v1/vms</span>
+          <span class="desc">创建虚拟机（可指定节点）</span>
+          <span class="tag t-new">v1.0.0</span>
+        </div>
+        <div class="body">
+          <p>镜像三选一：<code>image_id</code>（已就绪本地镜像）、<code>image_source_name</code>（名称匹配，未命中则自动拉取）、
+          或两者都不传会被拒绝。</p>
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+            <button class="copy">复制</button>
+            <pre>{
+  <span class="k">"name"</span>: <span class="s">"web-fra-01"</span>,
+  <span class="k">"image_source_name"</span>: <span class="s">"debian-12"</span>,
+  <span class="k">"image_os_type"</span>: <span class="s">"linux"</span>,
+  <span class="k">"network_id"</span>: <span class="s">"00000000-0000-0000-0000-000000000003"</span>,
+  <span class="k">"node_id"</span>: <span class="s">"b1f0c2d3-…"</span>,          <span class="c">// 省略 = 自动调度</span>
+  <span class="k">"vcpus"</span>: 4,
+  <span class="k">"memory_mib"</span>: 8192,
+  <span class="k">"root_disk_gib"</span>: 40,
+  <span class="k">"ssh_public_keys"</span>: [<span class="s">"ssh-ed25519 AAAA… user@host"</span>],
+  <span class="k">"bandwidth"</span>: {
+    <span class="k">"min_kbps"</span>: 20000,
+    <span class="k">"max_kbps"</span>: 100000,
+    <span class="k">"priority"</span>: 10
+  }
+}</pre>
+          </div>
+          <p><b>响应：</b><code>202</code> + <code>{"vm_id":"…","task_id":"…","state":"creating"}</code>。
+          走远端镜像时额外返回 <code>image_pull_required: true</code>，实例在镜像就绪后自动创建。</p>
+        </div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-get">GET</span>
+          <span class="path">/api/v1/vms</span>
+          <span class="desc">实例列表</span>
+        </div>
+        <div class="body">
+          <p>默认最近 200 条（<code>created_at DESC</code>）。批量对账用 <code>ids=</code> 精确批查（≤100），不受列表窗口限制。</p>
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>http</span></div>
+            <button class="copy">复制</button>
+            <pre>GET /api/v1/vms?state=running&amp;limit=100
+GET /api/v1/vms?ids=7d31…,9f02…</pre>
+          </div>
+        </div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-get">GET</span>
+          <span class="path">/api/v1/vms/{id}</span>
+          <span class="desc">单实例详情</span>
+        </div>
+        <div class="body"><p>集成方按 ID 精确同步，不受列表窗口限制。</p></div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-get">GET</span>
+          <span class="path">/api/v1/vms/{id}/addresses</span>
+          <span class="desc">IP 视图（私网 + 公网转发）</span>
+        </div>
+        <div class="body"><p>聚合私网地址与公网端口转发视角，开通后取登录地址用这个。</p></div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-post">POST</span>
+          <span class="path">/api/v1/vms/{id}/resize</span>
+          <span class="desc">在线变配（至少一维；根盘只增不减）</span>
+        </div>
+        <div class="body">
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+            <button class="copy">复制</button>
+            <pre>{ <span class="k">"vcpus"</span>: 8, <span class="k">"memory_mib"</span>: 16384 }</pre>
+          </div>
+        </div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-post">POST</span>
+          <span class="path">/api/v1/vms/{id}/migrate</span>
+          <span class="desc">热迁移</span>
+        </div>
+        <div class="body"><p>目标节点缺省时在集群内按水位自动选。</p></div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-del">DELETE</span>
+          <span class="path">/api/v1/vms/{id}</span>
+          <span class="desc">删除 → 回收站（软删除，默认 7 天）</span>
+        </div>
+        <div class="body"><p>回收站保留期内可用 <code>POST /api/v1/vms/{id}/restore</code> 恢复。</p></div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-post">POST</span>
+          <span class="path">/api/v1/vms/adopt</span>
+          <span class="desc">纳管已有机器</span>
+        </div>
+        <div class="body"><p>Agent 扫描本地 libvirt 域并上报，控制面入库后补发 QoS。</p></div>
+      </div>
+    </section>
+
+    <!-- ---------- 电源与系统盘 ---------- -->
+    <section id="api-power">
+      <h2>电源与系统盘</h2>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-post">POST</span>
+          <span class="path">/api/v1/vms/{id}/actions/{start|stop|reboot}</span>
+          <span class="desc">电源控制</span>
+        </div>
+        <div class="body">
+          <p>可选查询参数 <code>?hard=1</code> 走强制关机。返回 <code>202</code>，状态随 Agent 回报收敛。</p>
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>bash</span></div>
+            <button class="copy">复制</button>
+            <pre>curl -X POST "$BASE/api/v1/vms/$VM/actions/stop?hard=1" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Idempotency-Key: $(uuidgen)"</pre>
+          </div>
+        </div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-post">POST</span>
+          <span class="path">/api/v1/vms/{id}/reset-password</span>
+          <span class="desc">重置 root 密码（仅 running）</span>
+        </div>
+        <div class="body">
+          <p>新口令一次性返回，不落日志、不入数据库明文。仅运行中实例可调用。</p>
+        </div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-post">POST</span>
+          <span class="path">/api/v1/vms/{id}/reinstall</span>
+          <span class="desc">重装系统盘（仅 stopped；保留 IP 与账本）</span>
+        </div>
+        <div class="body">
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+            <button class="copy">复制</button>
+            <pre>{ <span class="k">"image_id"</span>: <span class="s">"…"</span> }
+<span class="c">// 或</span>
+{ <span class="k">"image_source_name"</span>: <span class="s">"ubuntu-24.04-lts"</span> }</pre>
+          </div>
+          <div class="note warn">
+            <p>运行中实例先调 <code>stop</code> 并轮询到 <code>stopped</code>，否则返回 <code>422 vm_running</code>。
+            重装只重建系统盘，数据盘与快照不受影响；完成后保持关机，需自行开机。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ---------- 带宽 ---------- -->
+    <section id="api-bandwidth">
+      <h2>带宽调度</h2>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-put">PUT</span>
+          <span class="path">/api/v1/vms/{id}/bandwidth</span>
+          <span class="desc">端口级带宽策略（声明式，Agent 执行 TC）</span>
+        </div>
+        <div class="body">
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+            <button class="copy">复制</button>
+            <pre>{
+  <span class="k">"min_kbps"</span>: 50000,
+  <span class="k">"max_kbps"</span>: 200000,
+  <span class="k">"shared_pool_id"</span>: <span class="s">"…"</span>,   <span class="c">// 可选：加入共享池借用</span>
+  <span class="k">"priority"</span>: 20
+}</pre>
+          </div>
+          <p>池余量不足时按 <code>priority</code> 抢占低优先级借用方（永不低于其 min）；凑不足整体拒绝。</p>
+        </div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-get">GET</span>
+          <span class="path">/api/v1/vms/{id}/bandwidth</span>
+          <span class="desc">期望（账本）vs 已应用（Agent 回报）</span>
+        </div>
+        <div class="body"><p>对账用：账本是控制面记录的期望值，applied 是节点实际生效值，两者不一致说明下发未收敛。</p></div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-get">GET</span>
+          <span class="path">/api/v1/vms/{id}/bandwidth-metrics</span>
+          <span class="desc">带宽指标（Redis 聚合，只读）</span>
+        </div>
+        <div class="body"><p>返回近端时间窗的 ingress / egress 采样，用于画曲线与峰值统计。</p></div>
+      </div>
+    </section>
+
+    <!-- ---------- 存储 ---------- -->
+    <section id="api-storage">
+      <h2>云盘与快照</h2>
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/volumes</span><span class="desc">云盘列表</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-post">POST</span><span class="path">/api/v1/volumes/{id}/snapshots</span><span class="desc">创建快照（crash 一致性）</span></div>
+        <div class="body"><p>Agent 执行 <code>qemu-img</code> / RBD 操作，异步推进状态。</p></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/volumes/{id}/snapshots</span><span class="desc">该卷的快照列表</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-del">DELETE</span><span class="path">/api/v1/snapshots/{id}</span><span class="desc">删除快照</span></div>
+        <div class="body"><p>状态先置 <code>deleting</code>，Agent 执行后置 <code>deleted</code>。</p></div>
+      </div>
+    </section>
+
+    <!-- ---------- 网络 ---------- -->
+    <section id="api-network">
+      <h2>网络与安全组</h2>
+
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/networks</span><span class="desc">可用网络（建机需要 network_id）</span></div>
+      </div>
+
+      <div class="ep">
+        <div class="head"><span class="method m-post">POST</span><span class="path">/api/v1/vms/{id}/port-forwardings</span><span class="desc">单 IP NAT 端口转发</span></div>
+        <div class="body">
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+            <button class="copy">复制</button>
+            <pre>{
+  <span class="k">"public_ip_id"</span>: <span class="s">"…"</span>,
+  <span class="k">"external_port"</span>: 2222,
+  <span class="k">"internal_port"</span>: 22,
+  <span class="k">"protocol"</span>: <span class="s">"tcp"</span>
+}</pre>
+          </div>
+          <p>Agent 侧 nftables 全量收敛，不破坏 TC 限速。</p>
+        </div>
+      </div>
+
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/vms/{id}/port-forwardings</span><span class="desc">该实例的转发映射</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-del">DELETE</span><span class="path">/api/v1/vms/{id}/port-forwardings/{fid}</span><span class="desc">删除转发规则</span></div>
+      </div>
+
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/security-groups</span><span class="desc">安全组列表 + 规则（≤400 条）</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-post">POST</span><span class="path">/api/v1/security-groups</span><span class="desc">创建安全组</span></div>
+        <div class="body">
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+            <button class="copy">复制</button>
+            <pre>{ <span class="k">"name"</span>: <span class="s">"web"</span>, <span class="k">"description"</span>: <span class="s">"80/443 入站"</span> }</pre>
+          </div>
+        </div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-put">PUT</span><span class="path">/api/v1/vms/{id}/security-groups</span><span class="desc">绑定安全组（全量替换）</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/vms/{id}/security-groups</span><span class="desc">当前绑定的安全组</span></div>
+      </div>
+
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/public-ips</span><span class="desc">已登记公网 IP</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-post">POST</span><span class="path">/api/v1/public-ips</span><span class="desc">登记公网 IPv4</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-del">DELETE</span><span class="path">/api/v1/public-ips/{id}</span><span class="desc">停用公网 IP（软删除）</span></div>
+      </div>
+    </section>
+
+    <!-- ---------- 镜像 ---------- -->
+    <section id="api-image">
+      <h2>镜像</h2>
+      <p>镜像链路：<b>源同步</b>（控制面解析远端目录 + 校验和）→ <b>远端镜像库</b> → <b>节点本地拉取</b>（建机时同位调度）。</p>
+
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/image-sources</span><span class="desc">镜像源列表（不含下载地址与白名单）</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-post">POST</span><span class="path">/api/v1/image-sources</span><span class="desc">添加镜像源（custom 源必须声明域名白名单）</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-put">PUT</span><span class="path">/api/v1/image-sources/{id}</span><span class="desc">更新源（优先级 / 状态 / 白名单）</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-del">DELETE</span><span class="path">/api/v1/image-sources/{id}</span><span class="desc">删除源（软禁用，保留缓存与审计）</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-post">POST</span><span class="path">/api/v1/image-sources/{id}/sync</span><span class="desc">同步远端目录（异步）</span></div>
+        <div class="body"><p>扫描目录 + upsert，SHA-256 取自源的 <code>SHA256SUMS</code>。</p></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/remote-images</span><span class="desc">远端镜像缓存</span></div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-post">POST</span><span class="path">/api/v1/local-images/pull</span><span class="desc">按需拉取到节点本地池</span></div>
+        <div class="body">
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+            <button class="copy">复制</button>
+            <pre>{ <span class="k">"remote_image_id"</span>: <span class="s">"…"</span>, <span class="k">"node_id"</span>: <span class="s">"…"</span> }</pre>
+          </div>
+        </div>
+      </div>
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/local-images</span><span class="desc">本地镜像库（不含 storage_ref 路径）</span></div>
+      </div>
+    </section>
+
+    <!-- ---------- 流量包 ---------- -->
+    <section id="api-traffic">
+      <h2>流量包</h2>
+
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/traffic-products</span><span class="desc">在售商品</span></div>
+      </div>
+
+      <div class="ep">
+        <div class="head"><span class="method m-get">GET</span><span class="path">/api/v1/tenants/{id}/traffic-packages</span><span class="desc">钱包余额 + 活跃流量包（FIFO 抵扣序）</span></div>
+      </div>
+
+      <div class="ep">
+        <div class="head">
+          <span class="method m-post">POST</span>
+          <span class="path">/api/v1/tenants/{id}/traffic-packages</span>
+          <span class="desc">购买流量包（节点级 / 租户级）</span>
+          <span class="tag t-new">v1.0.0</span>
+        </div>
+        <div class="body">
+          <div class="code">
+            <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+            <button class="copy">复制</button>
+            <pre>{
+  <span class="k">"product_id"</span>: <span class="s">"…"</span>,
+  <span class="k">"quantity"</span>: 1,
+  <span class="k">"node_id"</span>: <span class="s">"b1f0c2d3-…"</span>,      <span class="c">// 省略 = 租户级</span>
+  <span class="k">"external_ref"</span>: <span class="s">"BILL-2026-1108-001"</span> <span class="c">// 外部计费幂等键</span>
+}</pre>
+          </div>
+          <p><b>带 node_id 时</b>响应额外返回 <code>grant_task_id</code>：控制面会下发 <code>traffic.grant</code>
+          到该节点，Agent 写入本地台账（<code>DataDir/traffic-packages.json</code>，0600，按 package_id 幂等）并 ack。</p>
+          <p><b>抵扣语义：</b>租户级包对所有节点生效；节点级包只抵扣该节点上实例的用量。计费权威仍在控制面。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ---------- 计费 ---------- -->
+    <section id="api-billing">
+      <h2>计费</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>端点</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td><code>GET /billing/ledger</code></td><td>账单流水（append-only）</td></tr>
+            <tr><td><code>GET /billing/orders</code></td><td>流量包订单</td></tr>
+            <tr><td><code>GET /billing/wallets</code></td><td>钱包余额（含乐观锁 version）</td></tr>
+            <tr><td><code>POST /billing/wallets/{currency}/topups</code></td><td>充值（幂等必填；余额+账本+审计单事务）</td></tr>
+            <tr><td><code>GET /billing/usage-reports</code></td><td>出向用量明细（Agent 上报原始增量）</td></tr>
+            <tr><td><code>GET /billing/usage-summary</code></td><td>用量汇总（对账口径）</td></tr>
+            <tr><td><code>GET /billing/traffic-debits</code></td><td>抵扣明细（包抵扣 / 超额）</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>json</span></div>
+        <button class="copy">复制</button>
+        <pre><span class="c"># 充值</span>
+POST /api/v1/billing/wallets/CNY/topups
+{ <span class="k">"amount"</span>: 10000, <span class="k">"external_ref"</span>: <span class="s">"PAY-8891"</span> }</pre>
+      </div>
+    </section>
+
+    <!-- ---------- 节点与平台 ---------- -->
+    <section id="api-node">
+      <h2>节点与平台</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>端点</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td><code>GET /node-overviews</code></td><td>节点概览（水位 + 实例台数；仪表盘地图数据源）</td></tr>
+            <tr><td><code>GET /nodes/{id}/metrics</code></td><td>四维水位与心跳新鲜度</td></tr>
+            <tr><td><code>GET|PUT /nodes/{id}/network</code></td><td>节点网络配置（NAT/桥接 + 公网 IP + WAN 网卡）</td></tr>
+            <tr><td><code>POST /nodes/install-token</code></td><td>节点安装令牌签发</td></tr>
+            <tr><td><code>GET /tasks</code> · <code>GET /tasks/{id}</code></td><td>任务列表 / 详情（所有 202 的轮询出口）</td></tr>
+            <tr><td><code>GET /dashboard/summary</code></td><td>仪表盘聚合</td></tr>
+            <tr><td><code>GET /audit-logs</code></td><td>审计日志（append-only，keyset 分页）</td></tr>
+            <tr><td><code>GET /control-plane/status</code></td><td>主控自监控（CPU/RSS、Go 堆、连接池、磁盘）</td></tr>
+            <tr><td><code>GET|POST /api-keys</code> · <code>DELETE /api-keys/{id}</code></td><td>对接密钥签发 / 撤销（明文仅创建时返回）</td></tr>
+            <tr><td><code>GET|PUT /settings/tls</code></td><td>控制台证书状态 / 上传热生效</td></tr>
+            <tr><td><code>GET /tenants</code> · <code>GET /tenants/{id}/quotas</code></td><td>租户清单 / 配额</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="note">
+        <p><b>能力开关：</b>部分端点需要 <code>platform:read</code> 等 scope；
+        缺失时返回 <code>403 forbidden</code>，不会降级返回部分数据。</p>
+      </div>
+    </section>
+
+    <!-- ---------- 示例 ---------- -->
+    <section id="examples">
+      <h2>对接示例</h2>
+
+      <h3>cURL：开通一台指定节点的机器并等它跑起来</h3>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>bash</span></div>
+        <button class="copy">复制</button>
+        <pre>BASE="https://your-control:27400"
+TOKEN="$KVMCLOUD_TOKEN"
+VM_URL="$BASE/api/v1/vms"
+
+<span class="c"># 1) 创建（指定节点；省略 node_id 则自动调度）</span>
+RESP=$(curl -sS -X POST "$VM_URL" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  -d '{
+    "name": "web-fra-01",
+    "image_source_name": "debian-12",
+    "network_id": "00000000-0000-0000-0000-000000000003",
+    "node_id": "b1f0c2d3-…",
+    "vcpus": 4, "memory_mib": 8192, "root_disk_gib": 40,
+    "bandwidth": { "min_kbps": 20000, "max_kbps": 100000, "priority": 10 }
+  }')
+
+TASK=$(echo "$RESP" | python3 -c 'import sys,json;print(json.load(sys.stdin)["task_id"])')
+
+<span class="c"># 2) 轮询任务到终态</span>
+while :; do
+  ST=$(curl -sS "$BASE/api/v1/tasks/$TASK" -H "Authorization: Bearer $TOKEN" \
+        | python3 -c 'import sys,json;print(json.load(sys.stdin)["state"])')
+  echo "state=$ST"
+  case "$ST" in succeeded|failed|cancelled) break;; esac
+  sleep 2
+done</pre>
+      </div>
+
+      <h3>Python：批量对账已知实例状态</h3>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>python</span></div>
+        <button class="copy">复制</button>
+        <pre><span class="k">import</span> json, urllib.request
+
+BASE = <span class="s">"https://your-control:27400"</span>
+TOKEN = <span class="s">"kc_..."</span>
+
+<span class="k">def</span> <span class="k">get</span>(path):
+    req = urllib.request.Request(BASE + path, headers={
+        <span class="s">"Authorization"</span>: <span class="s">"Bearer "</span> + TOKEN,
+    })
+    <span class="k">with</span> urllib.request.urlopen(req, timeout=<span class="n">15</span>) <span class="k">as</span> r:
+        <span class="k">return</span> json.load(r)
+
+<span class="c"># ids 精确批查（≤100），绕开 200 条列表窗口</span>
+ids = [<span class="s">"7d31…"</span>, <span class="s">"9f02…"</span>]
+data = get(<span class="s">"/api/v1/vms?ids="</span> + <span class="s">","</span>.join(ids))
+<span class="k">for</span> vm <span class="k">in</span> data[<span class="s">"items"</span>]:
+    print(vm[<span class="s">"id"</span>], vm[<span class="s">"state"</span>])</pre>
+      </div>
+
+      <h3>Python：购买节点级流量包</h3>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>python</span></div>
+        <button class="copy">复制</button>
+        <pre><span class="k">import</span> json, uuid, urllib.request
+
+<span class="k">def</span> <span class="k">post</span>(path, body):
+    req = urllib.request.Request(
+        BASE + path, data=json.dumps(body).encode(), method=<span class="s">"POST"</span>,
+        headers={
+            <span class="s">"Authorization"</span>: <span class="s">"Bearer "</span> + TOKEN,
+            <span class="s">"Content-Type"</span>: <span class="s">"application/json"</span>,
+            <span class="s">"Idempotency-Key"</span>: str(uuid.uuid4()),
+        })
+    <span class="k">with</span> urllib.request.urlopen(req, timeout=<span class="n">15</span>) <span class="k">as</span> r:
+        <span class="k">return</span> json.load(r)
+
+res = post(<span class="s">f"/api/v1/tenants/{TENANT_ID}/traffic-packages"</span>, {
+    <span class="s">"product_id"</span>: PRODUCT_ID,
+    <span class="s">"quantity"</span>: <span class="n">1</span>,
+    <span class="s">"node_id"</span>: NODE_ID,               <span class="c"># 省略 = 租户级</span>
+    <span class="s">"external_ref"</span>: <span class="s">"BILL-2026-1108-001"</span>,
+})
+print(res.get(<span class="s">"grant_task_id"</span>))  <span class="c"># 节点下发任务 ID</span></pre>
+      </div>
+
+      <h3>Go：带重试的幂等写请求</h3>
+      <div class="code">
+        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>go</span></div>
+        <button class="copy">复制</button>
+        <pre><span class="k">func</span> do(ctx context.Context, method, url <span class="k">string</span>, body []<span class="k">byte</span>) ([]<span class="k">byte</span>, <span class="k">error</span>) {
+    key := uuid.NewString() <span class="c">// 重试必须复用同一个键</span>
+    <span class="k">for</span> attempt := <span class="n">0</span>; attempt &lt; <span class="n">5</span>; attempt++ {
+        req, _ := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
+        req.Header.Set(<span class="s">"Authorization"</span>, <span class="s">"Bearer "</span>+token)
+        req.Header.Set(<span class="s">"Content-Type"</span>, <span class="s">"application/json"</span>)
+        req.Header.Set(<span class="s">"Idempotency-Key"</span>, key)
+        resp, err := http.DefaultClient.Do(req)
+        <span class="k">if</span> err != <span class="k">nil</span> || resp.StatusCode &gt;= <span class="n">500</span> {
+            time.Sleep(time.Duration(<span class="n">1</span>&lt;&lt;attempt) * time.Second)
+            <span class="k">continue</span>
+        }
+        <span class="k">defer</span> resp.Body.Close()
+        <span class="k">if</span> resp.StatusCode &gt;= <span class="n">400</span> {
+            <span class="k">return</span> <span class="k">nil</span>, fmt.Errorf(<span class="s">"api %d"</span>, resp.StatusCode)
+        }
+        <span class="k">return</span> io.ReadAll(resp.Body)
+    }
+    <span class="k">return</span> <span class="k">nil</span>, errors.New(<span class="s">"retries exhausted"</span>)
+}</pre>
+      </div>
+    </section>
+
+    <!-- ---------- FAQ ---------- -->
+    <section id="faq">
+      <h2>常见问题</h2>
+
+      <h3>创建返回 409 capacity_unavailable，但节点是空的？</h3>
+      <p>
+        检查该节点的<b>四维水位</b>而不只是看实例数：磁盘和带宽也会先满。
+        指定 <code>node_id</code> 时不会自动换节点，需要放宽超开比或换节点。
+      </p>
+
+      <h3>实例一直是 creating，任务却 succeeded？</h3>
+      <p>
+        走 <code>image_source_name</code> 且远端未命中时，会先拉取镜像再建机。
+        看任务 <code>result</code> 里的 <code>image_pull_required</code>，
+        并用 <code>GET /local-images</code> 观察镜像状态到 <code>available</code>。
+      </p>
+
+      <h3>重装报 422 vm_running</h3>
+      <p>先 <code>stop</code>，轮询 <code>GET /vms/{id}</code> 到 <code>state == "stopped"</code> 再重装。</p>
+
+      <h3>带宽改了但实测没变？</h3>
+      <p>
+        对比 <code>GET /vms/{id}/bandwidth</code> 的期望值与 applied 值。
+        若 applied 未跟上，说明节点侧 TC 未收敛，查 Agent 日志与任务状态。
+      </p>
+
+      <h3>重复推送流量包会不会重复扣钱？</h3>
+      <p>
+        不会。带同一个 <code>external_ref</code> 的请求由唯一索引拦截，返回首次结果。
+        不带 <code>external_ref</code> 的请求请务必复用同一 <code>Idempotency-Key</code>。
+      </p>
+
+      <h3>镜像下载卡在排队中</h3>
+      <p>
+        优先用不降级的源（如 <code>mirrors.tuna.tsinghua.edu.cn</code>）。
+        aliyun 会把 ISO 302 到 <code>http://</code>，平台按安全策略拒绝跟随并明确报错。
+      </p>
+
+      <h3>控制台打不开 / 忘记入口</h3>
+      <p>控制台默认走随机路径。在主控执行 <code>cat /var/lib/kvmcloud/control-ui-path</code> 找回。</p>
+    </section>
+
+    <!-- ---------- 版本 ---------- -->
+    <section id="changelog">
+      <h2>版本说明</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>版本</th><th>要点</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><b>v1.0.0</b></td>
+              <td>首个生产版本：建机 <code>node_id</code> 指定节点；流量包支持节点级 + <code>external_ref</code> 幂等；72 端点全量对接测试</td>
+            </tr>
+            <tr>
+              <td>v0.9.9</td>
+              <td>镜像下载链路修复（策略 / 权限 / 数组 / 摘要）；节点本地镜像方案</td>
+            </tr>
+            <tr>
+              <td>v0.9.6</td>
+              <td>节点凭据（enroll + per-node secret）；安全基线加固</td>
+            </tr>
+            <tr>
+              <td>v0.9.0</td>
+              <td>coreapi 新架构落地：RLS 多租户、幂等、事务性 outbox</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+  </article>
+
+  <!-- ==================== 右侧页内目录 ==================== -->
+  <aside class="toc">
+    <h4>本页</h4>
+    <div id="tocList"></div>
+  </aside>
+
+</div>
+
+<footer>
+  <div class="foot">
+    <div>KVMCloud · Apache License 2.0 · 我们提供「建云」的开源底座，不提供云服务本身</div>
+    <div>
+      <a href="/">首页</a> ·
+      <a href="/#compare">参数对比</a> ·
+      <a href="https://gitee.com/yuntianojo/kvmcloud" target="_blank" rel="noopener">开源仓库</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+// ---- 复制按钮 ----
+document.querySelectorAll('.copy').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const pre = btn.parentElement.querySelector('pre')
+    if (!pre) return
+    try {
+      await navigator.clipboard.writeText(pre.innerText)
+    } catch {
+      // http / 非安全上下文降级
+      const ta = document.createElement('textarea')
+      ta.value = pre.innerText
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      document.body.removeChild(ta)
+    }
+    const old = btn.textContent
+    btn.textContent = '已复制'
+    setTimeout(() => { btn.textContent = old }, 1200)
+  })
+})
+
+// ---- 右侧页内目录：从 h2 生成 ----
+const tocList = document.getElementById('tocList')
+const heads = [...document.querySelectorAll('article h2')]
+heads.forEach((h) => {
+  const sec = h.closest('section')
+  if (!sec) return
+  const a = document.createElement('a')
+  a.href = '#' + sec.id
+  a.textContent = h.textContent
+  tocList.appendChild(a)
+})
+
+// ---- 左侧目录：桌面展开，移动端默认收起 ----
+const sideNav = document.getElementById('sideNav')
+const mqWide = window.matchMedia('(min-width: 901px)')
+function syncSideNav() { sideNav.open = mqWide.matches }
+syncSideNav()
+mqWide.addEventListener('change', syncSideNav)
+// 移动端点条目后自动收起，避免挡住正文
+sideNav.querySelectorAll('a').forEach((a) => {
+  a.addEventListener('click', () => { if (!mqWide.matches) sideNav.open = false })
+})
+
+// ---- 滚动高亮：左侧 + 右侧 ----
+const allLinks = [...document.querySelectorAll('.side a, .toc a')]
+const targets = allLinks
+  .map((a) => ({ a, el: document.querySelector(a.getAttribute('href')) }))
+  .filter((x) => x.el)
+
+function highlight() {
+  // 用 getBoundingClientRect 判断（offsetTop 相对 offsetParent，会因网格容器 padding 偏移）
+  const anchorY = Math.max(160, window.innerHeight * 0.25)
+  let currentId = ''
+  for (const t of targets) {
+    if (t.el.getBoundingClientRect().top <= anchorY) currentId = '#' + t.el.id
+  }
+  allLinks.forEach((a) => a.classList.toggle('on', a.getAttribute('href') === currentId))
+}
+window.addEventListener('scroll', highlight, { passive: true })
+highlight()
+</script>
+</body>
+</html>

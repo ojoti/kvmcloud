@@ -232,6 +232,8 @@ const topNodes = computed(() =>
     .filter(n => n.status === 'online' && n.util > 0)
     .sort((a, b) => b.util - a.util)
     .slice(0, 3))
+// 主控自监控是否拿到有效数据：模板用它区分「正常 / 有限数据」标签。
+const ctrlOk = computed(() => !!(ctrl.value && ctrl.value.process && ctrl.value.process.go_version))
 const rssClass = computed(() => {
   if (!ctrl.value) return 'wm-ok'
   const mb = ctrl.value.process.rss_mb, cpu = ctrl.value.process.num_cpu
