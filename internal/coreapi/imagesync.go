@@ -133,12 +133,13 @@ func (a *API) syncImageSource(ctx context.Context, tenantID, sourceID string) er
 	srcCtx, cancel := context.WithTimeout(ctx, imageSyncTimeout)
 	defer cancel()
 
-	var sourceName, baseURL string
-	var allow []string
+	var sourceName, baseURL, allowCSV string
 	err := a.DB.QueryRowContext(srcCtx,
-		"SELECT name, base_url, domain_allowlist FROM kvmcloud_core.image_sources "+
+		"SELECT name, base_url, array_to_string(domain_allowlist, ',') "+
+			"FROM kvmcloud_core.image_sources "+
 			"WHERE id = $1 AND state = 'active' AND (tenant_id IS NULL OR tenant_id = $2)",
-		sourceID, tenantID).Scan(&sourceName, &baseURL, &allow)
+		sourceID, tenantID).Scan(&sourceName, &baseURL, &allowCSV)
+	allow := strings.Split(allowCSV, ",")
 	if err != nil {
 		return fmt.Errorf("source lookup: %w", err)
 	}
