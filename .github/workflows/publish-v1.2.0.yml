@@ -1,0 +1,96 @@
+name: Publish kvmcloud v1.2.0
+on:
+  push:
+    branches: [release/publish-v1.2.0]
+
+permissions: {}
+concurrency: publish-kvmcloud-v1.2.0
+env:
+  TAG: v1.2.0
+  REVISION: 0e062703cf6b78dc237d17842b4d967d36ed5beb
+
+jobs:
+  build:
+    if: github.repository == 'ojoti/kvmcloud' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/v1.2.0
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.25.0'
+          cache: false
+      - name: Verify the tag and build the embedded console
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          npm ci --prefix web --registry=https://registry.npmjs.org --replace-registry-host=always --no-audit
+          npm run build --prefix web
+          test -s web/dist/index.html
+          go test ./... -count=1
+          go vet ./...
+          git diff --exit-code
+      - name: Package both Linux architectures and verify the installer manifest
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          for arch in amd64 arm64; do
+            for component in control agent; do
+              bin="kvmcloud-$component"
+              archive="dist/release/${bin}_linux_${arch}.tar.gz"
+              GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$TAG -X main.commit=${REVISION:0:7}" -o "dist/$bin" "./cmd/$component"
+              tar --owner=0 --group=0 --mode=0755 -czf "$archive" -C dist "$bin"
+              test "$(tar -tzf "$archive")" = "$bin"
+              tar -xOzf "$archive" "$bin" | cmp - "dist/$bin"
+            done
+          done
+          tar -czf dist/release/web-dist.tar.gz -C web/dist index.html assets
+          cp install.sh install-overseas.sh frontend-install.sh dist/release/
+          cd dist/release
+          sha256sum *.sh *.tar.gz > checksums.txt
+          test "$(grep -Ec '^[0-9a-f]{64}  [a-z0-9._-]+$' checksums.txt)" = 8
+          sha256sum --strict -c checksums.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: kvmcloud-v1.2.0
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: kvmcloud-v1.2.0
+          path: release
+      - name: Publish only after checking all nine uploaded assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$REVISION"
+          cd release
+          files=(kvmcloud-{agent,control}_linux_{amd64,arm64}.tar.gz web-dist.tar.gz install.sh install-overseas.sh frontend-install.sh checksums.txt)
+          sha256sum --strict -c checksums.txt
+          gh release create "$TAG" "${files[@]}" --verify-tag --draft --title "kvmcloud $TAG" \
+            --notes '优化镜像市场筛选、批量重试、镜像源编辑与同步恢复。完善虚拟机重装、回收、带宽、IP 地址及云盘快照管理。修复 GitHub 安装地址及前端下载通道回退。升级前请备份数据库，并同步更新控制面和节点代理。'
+          id="$(gh api "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name=="v1.2.0" and .draft) | .id')"
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/releases/$id/assets" --jq '.[] | select(.state=="uploaded") | [.name, .size] | @tsv' | sort > ../uploaded
+          stat -c $'%n\t%s' "${files[@]}" | sort | diff -u - ../uploaded
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$REVISION"
+          gh api --method PATCH "repos/$GH_REPO/releases/$id" -F draft=false --jq .html_url
