@@ -87,7 +87,7 @@ func (a *API) GetNodeNetwork(c *gin.Context) {
 		publicIP                 sql.NullString
 	)
 	err := a.DB.QueryRowContext(ctx,
-		"SELECT hostname, network_mode, COALESCE(public_ip::text, ''), wan_iface "+
+		"SELECT hostname, network_mode, COALESCE(host(public_ip), ''), wan_iface "+
 			"FROM kvmcloud_core.nodes WHERE id = $1", nodeID.String()).
 		Scan(&hostname, &mode, &publicIP, &wanIface)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -26,6 +26,48 @@ type CreateSnapshotRequest struct {
 	Name string `json:"name"` // 人类可读名称；物理 backend_ref 以快照 UUID 生成
 }
 
+type snapshotVolume struct {
+	nodeID, backend string
+	rootVM          sql.NullString
+}
+
+// 托管根盘的任务同时占用 tasks_vm_mutation 和 tasks_volume_mutation。
+// 与电源操作共用 VM 行锁，避免核对停机状态后又排入开机或回收命令。
+func lockSnapshotVolume(ctx context.Context, c *gin.Context, tx *sql.Tx, tenantID, volumeID string) (snapshotVolume, bool) {
+	var v snapshotVolume
+	// 清理流程先锁 VM。这里只锁关联的停机 VM，随后在卷锁下重新核对归属。
+	var lockedVM, lockedNode string
+	err := row(ctx, tx, query.Select("m.id", "m.node_id").
+		From("kvmcloud_core.vms m").
+		Join("kvmcloud_core.volumes d ON d.vm_id = m.id AND d.tenant_id = m.tenant_id AND d.node_id = m.node_id").
+		Where(sq.Eq{"d.id": volumeID, "d.tenant_id": tenantID, "m.state": "stopped"}).
+		Where("d.role = 'root' AND d.backend = 'qcow2' AND d.backend_ref = d.id::text").
+		Suffix("FOR UPDATE OF m"), &lockedVM, &lockedNode)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		databaseError(c, err)
+		return v, false
+	}
+	var state string
+	err = row(ctx, tx, query.Select("node_id", "backend", "state",
+		"CASE WHEN role = 'root' AND backend = 'qcow2' AND backend_ref = id::text THEN vm_id::text END").
+		From("kvmcloud_core.volumes").
+		Where(sq.Eq{"id": volumeID, "tenant_id": tenantID}).
+		Suffix("FOR UPDATE"), &v.nodeID, &v.backend, &state, &v.rootVM)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		fail(c, http.StatusNotFound, "volume_not_found")
+	case err != nil:
+		databaseError(c, err)
+	case state != "available" && state != "attached":
+		fail(c, http.StatusConflict, "volume_state_conflict")
+	case v.rootVM.Valid && (v.rootVM.String != lockedVM || v.nodeID != lockedNode):
+		fail(c, http.StatusConflict, "vm_not_stopped")
+	default:
+		return v, true
+	}
+	return v, false
+}
+
 // CreateSnapshot POST /api/v1/volumes/{id}/snapshots
 func (a *API) CreateSnapshot(c *gin.Context) {
 	p, ok := principal(c, "volumes:write", true)
@@ -77,7 +119,7 @@ func (a *API) CreateSnapshot(c *gin.Context) {
 	// from observing the same remaining tenant quota.
 	var lockedTenant string
 	err = row(ctx, tx, query.Select("id").From("kvmcloud_core.tenants").
-		Where(sq.Eq{"id": p.TenantID.String()}).Suffix("FOR UPDATE"), &lockedTenant)
+		Where(sq.Eq{"id": p.TenantID.String()}).Suffix("FOR NO KEY UPDATE"), &lockedTenant)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "tenant_not_found")
 		return
@@ -87,22 +129,8 @@ func (a *API) CreateSnapshot(c *gin.Context) {
 		return
 	}
 
-	var nodeID, backend, volumeState string
-	err = row(ctx, tx, query.Select("node_id", "backend", "state").
-		From("kvmcloud_core.volumes").
-		Where(sq.Eq{"id": volumeID.String(), "tenant_id": p.TenantID.String()}).
-		Suffix("FOR UPDATE"),
-		&nodeID, &backend, &volumeState)
-	if errors.Is(err, sql.ErrNoRows) {
-		fail(c, http.StatusNotFound, "volume_not_found")
-		return
-	}
-	if err != nil {
-		databaseError(c, err)
-		return
-	}
-	if volumeState != "available" && volumeState != "attached" {
-		fail(c, http.StatusConflict, "volume_state_conflict")
+	volume, ok := lockSnapshotVolume(ctx, c, tx, p.TenantID.String(), volumeID.String())
+	if !ok {
 		return
 	}
 	var volumeSnapshotCount, tenantSnapshotCount int64
@@ -130,7 +158,7 @@ func (a *API) CreateSnapshot(c *gin.Context) {
 		VolumeID   uuid.UUID `json:"volume_id"`
 		SnapshotID uuid.UUID `json:"snapshot_id"`
 		Backend    string    `json:"backend"` // qcow2 | rbd
-	}{eventID, taskID, volumeID, snapshotID, backend})
+	}{eventID, taskID, volumeID, snapshotID, volume.backend})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "serialization_failed")
 		return
@@ -140,12 +168,12 @@ func (a *API) CreateSnapshot(c *gin.Context) {
 			"id", "tenant_id", "volume_id", "name", "consistency", "state").
 			Values(snapshotID.String(), p.TenantID.String(), volumeID.String(),
 				request.Name, "crash", "creating"),
-		query.Insert("kvmcloud_core.tasks").Columns("id", "tenant_id", "volume_id", "node_id", "kind").
-			Values(taskID.String(), p.TenantID.String(), volumeID.String(), nodeID, "volume.snapshot"),
+		query.Insert("kvmcloud_core.tasks").Columns("id", "tenant_id", "volume_id", "node_id", "kind", "vm_id").
+			Values(taskID.String(), p.TenantID.String(), volumeID.String(), volume.nodeID, "volume.snapshot", volume.rootVM),
 		query.Insert("kvmcloud_core.outbox_events").Columns(
 			"id", "tenant_id", "task_id", "node_id", "subject", "payload").
-			Values(eventID.String(), p.TenantID.String(), taskID.String(), nodeID,
-				"kvmcloud.commands."+nodeID, string(body)),
+			Values(eventID.String(), p.TenantID.String(), taskID.String(), volume.nodeID,
+				"kvmcloud.commands."+volume.nodeID, string(body)),
 	}
 	for _, write := range writes {
 		if _, err = exec(ctx, tx, write); err != nil {

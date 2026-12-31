@@ -17,7 +17,7 @@
         <section class="vd-section">
           <div class="vd-row">
             <span class="k">状态</span>
-            <span class="tag" :class="stateClass">{{ stateZh }}</span>
+            <span class="tag" :class="vmStateClass(vm.state)">{{ vmStateZh(vm.state) }}</span>
           </div>
           <div class="vd-row"><span class="k">规格</span>
             <span class="mono">{{ vm.vcpus }} vCPU · {{ vm.memory_mib }} MB · {{ vm.root_disk_gib }} GB</span></div>
@@ -31,13 +31,19 @@
             <span class="mono">{{ vm.image_source_name || vm.image_id || '—' }}</span></div>
           <div class="vd-row" v-if="vm.created_at"><span class="k">创建时间</span>
             <span class="mono">{{ fmtTime(vm.created_at) }}</span></div>
-          <div class="vd-row" v-if="vm.deleted_at"><span class="k">回收站</span>
-            <span class="mono">{{ fmtTime(vm.deleted_at) }} 起</span></div>
+          <div class="vd-row" v-if="vm.deleted_at"><span class="k">删除时间</span>
+            <span class="mono">{{ fmtTime(vm.deleted_at) }}</span></div>
+          <template v-if="vm.state === 'deleted'">
+            <div class="vd-row"><span class="k">恢复截止</span>
+              <span class="mono">{{ fmtTime(vm.purge_after) }}</span></div>
+            <div class="vd-row" v-if="vm.restore_target && canRestoreVM(vm, now)"><span class="k">恢复后</span>
+              <span>{{ vmStateZh(vm.restore_target) }}</span></div>
+          </template>
         </section>
 
         <!-- 带宽 -->
         <section class="vd-section" v-if="bandwidth">
-          <div class="vd-head-line">带宽</div>
+          <div class="vd-head-line">带宽策略 <span v-if="bandwidth.stale" class="tag warn">生效待确认</span></div>
           <div class="vd-row"><span class="k">保障 / 上限</span>
             <span class="mono">{{ bandwidth.min_kbps }} / {{ bandwidth.max_kbps }} Kbps</span></div>
           <div class="vd-row"><span class="k">优先级</span>
@@ -48,7 +54,7 @@
         <section class="vd-section" v-if="addresses">
           <div class="vd-head-line">网络地址</div>
           <div class="vd-row"><span class="k">私网</span>
-            <span class="mono">{{ addresses.private || '—' }}</span></div>
+            <span class="mono">{{ privateIPs || '—' }}</span></div>
           <div class="vd-row" v-if="addresses.public && addresses.public.length">
             <span class="k">端口映射</span>
             <span class="mono">{{ addresses.public.length }} 条</span>
@@ -56,26 +62,15 @@
         </section>
 
         <!-- 操作 -->
-        <section class="vd-section">
+        <section class="vd-section" v-if="actions.length">
           <div class="vd-head-line">操作</div>
           <div class="vd-actions">
-            <button v-for="a in powerActions" :key="a.action" class="btn"
-                    :disabled="busy" @click="$emit('action', { vm: vm, action: a.action })">
+            <button v-for="a in actions" :key="a.action" class="btn" :class="a.style"
+                    :disabled="busy || !!vm.active_task_id || a.disabled" @click="$emit('action', { vm, action: a.action })">
               {{ a.label }}
             </button>
-            <button class="btn ghost" :disabled="busy" @click="$emit('action', { vm: vm, action: 'reset-password' })">
-              重置密码
-            </button>
-            <button class="btn ghost" :disabled="busy" @click="$emit('action', { vm: vm, action: 'reinstall' })">
-              重装系统
-            </button>
-            <button class="btn ghost danger" :disabled="busy" @click="$emit('action', { vm: vm, action: 'delete' })">
-              移入回收站
-            </button>
           </div>
-          <p class="muted" style="font-size:12px;margin-top:6px;">
-            操作会下发到节点执行，可在「任务」页跟踪进度。
-          </p>
+          <p class="muted" v-if="vm.active_task_id">有未完成任务：{{ short(vm.active_task_id) }}</p>
         </section>
       </template>
     </aside>
@@ -84,12 +79,13 @@
 
 <script setup>
 import { ref, computed, watch } from 'vue'
-import { api } from '../api.js'
-import { errText } from '../ui.js'
+import { api, short } from '../api.js'
+import { errText, canRestoreVM, fmtTime, vmStateZh, vmStateClass } from '../ui.js'
 
 const props = defineProps({
   vmId: { type: String, default: '' },
   busy: { type: Boolean, default: false },
+  now: { type: Number, required: true },
 })
 defineEmits(['close', 'action'])
 
@@ -99,49 +95,58 @@ const addresses = ref(null)
 const loading = ref(false)
 const err = ref('')
 
-const STATE_ZH = {
-  running: '运行中', stopped: '已关机', creating: '创建中', error: '异常',
-  resizing: '变配中', migrating: '迁移中', recycling: '回收站', starting: '启动中',
-}
-const stateZh = computed(() => STATE_ZH[vm.value.state] || vm.value.state || '—')
-const stateClass = computed(() => ({
-  running: 'ok', stopped: 'warn', error: 'bad',
-}[vm.value.state] || 'info'))
+const privateIPs = computed(() => {
+  const items = addresses.value?.private
+  return Array.isArray(items) ? items.map(n => n.private_ipv4).filter(Boolean).join(', ') : items
+})
 
 // 根据当前状态推导可用电源操作（后端 capabilities 已给出权威判断）。
-const powerActions = computed(() => {
+const actions = computed(() => {
   const caps = vm.value.capabilities || {}
   const out = []
-  if (caps.power) out.push({ action: 'start', label: '开机' }, { action: 'reboot', label: '重启' })
-  if (caps.power) out.push({ action: 'stop', label: '关机' })
+  if (caps.power && vm.value.state === 'stopped') out.push({ action: 'start', label: '开机' })
+  if (caps.power && vm.value.state === 'running') {
+    out.push({ action: 'stop', label: '关机' }, { action: 'reboot', label: '重启' })
+  }
+  if (caps.reset_password) out.push({ action: 'reset-password', label: '重置密码', style: 'ghost' })
+  if (caps.reinstall) out.push({ action: 'reinstall', label: '重装系统', style: 'ghost' })
+  if (caps.delete) out.push({ action: 'delete', label: '移入回收站', style: 'ghost danger' })
+  if (vm.value.state === 'deleted') {
+    out.push({ action: 'restore', label: '恢复', disabled: !canRestoreVM(vm.value, props.now) })
+  }
   return out
 })
 
-const fmtTime = (s) => {
-  if (!s) return '—'
-  const d = new Date(s)
-  return isNaN(d) ? s : d.toLocaleString('zh-CN')
-}
-
-async function load(id) {
+watch(() => props.vmId, async (id, _, onCleanup) => {
   if (!id) return
+  let stale = false
+  onCleanup(() => { stale = true })
   loading.value = true
   err.value = ''
+  vm.value = {}
+  bandwidth.value = addresses.value = null
   try {
-    vm.value = await api.get(`/api/v1/vms/${id}`)
+    const detail = await api.get(`/api/v1/vms/${id}`)
+    if (stale) return
+    vm.value = detail
+    loading.value = false
     // 带宽与地址并行加载（缺一个不影响主体展示）。
     const [bw, addr] = await Promise.all([
       api.get(`/api/v1/vms/${id}/bandwidth`).catch(() => null),
       api.get(`/api/v1/vms/${id}/addresses`).catch(() => null),
     ])
-    bandwidth.value = bw && (bw.desired || bw)
+    if (stale) return
+    bandwidth.value = bw?.desired ? { ...bw.desired, stale: bw.stale } : bw
     addresses.value = addr
   } catch (e) {
+    if (stale) return
     err.value = errText(e, '加载虚拟机详情失败')
-  } finally {
     loading.value = false
   }
-}
-
-watch(() => props.vmId, (id) => load(id), { immediate: true })
+}, { immediate: true })
 </script>
+
+<style scoped>
+.vd-title, .vd-row .mono { overflow-wrap: anywhere; }
+.vd-head .btn { flex: none; }
+</style>

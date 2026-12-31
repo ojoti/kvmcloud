@@ -225,7 +225,8 @@ details.folding summary {
 /* ---- toast / 确认弹层 / 筛选条 / 空态 / 分页 ---- */
 .toasts {
   position: fixed; top: 18px; right: 18px; z-index: 900;
-  display: flex; flex-direction: column; gap: 8px; max-width: 380px;
+  display: flex; flex-direction: column; gap: 8px; max-width: min(380px, calc(100% - 36px));
+  pointer-events: none;
 }
 .toast {
   background: var(--panel); border: 1px solid var(--border);

@@ -24,7 +24,7 @@ const readLimit = 200
 // vmCapabilities 状态驱动的客户区能力位（模块按此隐藏开关机/重置密码/重装等按钮）。
 // power/reset_password/reinstall 由 core API 契约提供（电源为类型化枚举指令；
 // 初始凭据仍禁止经创建请求传递，重置密码走独立端点一次性交付）。
-func vmCapabilities(state string) gin.H {
+func vmCapabilities(state string, purgeAfter, now time.Time) gin.H {
 	return gin.H{
 		"power":          state == "running" || state == "stopped",
 		"reset_password": state == "running",
@@ -33,7 +33,7 @@ func vmCapabilities(state string) gin.H {
 		"migrate":        state == "running" || state == "stopped",
 		"bandwidth":      vmStateMutable(state),
 		"delete":         vmStateMutable(state),
-		"restore":        state == "deleted",
+		"restore":        canRestoreVM(state, purgeAfter, now),
 	}
 }
 
@@ -56,15 +56,16 @@ func (a *API) ListVMs(c *gin.Context) {
 	// v0.9.0：补 mac / deleted_at / node_id 过滤 / 时间范围 / 游标，
 	// 供详情页展示与外部系统增量同步（财务/资产对账需要按时间窗口拉取）。
 	b := query.Select("v.id", "v.name", "v.state", "v.vcpus", "v.memory_mib", "v.root_disk_gib",
-		"v.node_id", "v.image_source_name", "v.created_at", "v.deleted_at",
-		"n.private_ipv4::text AS private_ipv4", "n.mac::text AS mac").
+		"v.node_id", "v.image_source_name", "v.created_at", "v.deleted_at", "v.purge_after",
+		"host(n.private_ipv4) AS private_ipv4", "n.mac::text AS mac").
 		From("kvmcloud_core.vms v").
 		LeftJoin("kvmcloud_core.vm_nics n ON n.vm_id = v.id AND n.primary_nic").
 		Where(sq.Eq{"v.tenant_id": p.TenantID.String()}).
-		Where(sq.NotEq{"v.state": "deleted"}).
 		OrderBy("v.created_at DESC, v.id DESC").Limit(uint64(limit))
 	if s := c.Query("state"); s != "" {
 		b = b.Where(sq.Eq{"v.state": s})
+	} else {
+		b = b.Where(sq.NotEq{"v.state": []string{"deleted", "recycled"}})
 	}
 	// 按节点过滤（仪表盘地图点击节点后拉取该节点的 VM）。
 	if nodeParam := c.Query("node_id"); nodeParam != "" {
@@ -108,12 +109,14 @@ func (a *API) ListVMs(c *gin.Context) {
 		}
 		b = b.Where(sq.Eq{"v.id": ids})
 	}
+	now := a.Now()
 	rowsJSONList(c, a, p, b, []string{"id", "name", "state", "vcpus", "memory_mib",
-		"root_disk_gib", "node_id", "image_source_name", "created_at", "deleted_at",
+		"root_disk_gib", "node_id", "image_source_name", "created_at", "deleted_at", "purge_after",
 		"private_ipv4", "mac"},
 		func(item map[string]any) {
 			if s, ok := item["state"].(string); ok {
-				item["capabilities"] = vmCapabilities(s)
+				purgeAfter, _ := item["purge_after"].(time.Time)
+				item["capabilities"] = vmCapabilities(s, purgeAfter, now)
 			}
 		})
 }
@@ -157,7 +160,7 @@ func (a *API) GetVM(c *gin.Context) {
 		return
 	}
 	var mac, privateIPv4 sql.NullString
-	err = row(ctx, tx, query.Select("mac::text", "private_ipv4::text").
+	err = row(ctx, tx, query.Select("mac::text", "host(private_ipv4)").
 		From("kvmcloud_core.vm_nics").
 		Where(sq.Eq{"vm_id": vmID.String()}).OrderBy("primary_nic DESC").Limit(1), &mac, &privateIPv4)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -183,7 +186,7 @@ func (a *API) GetVM(c *gin.Context) {
 		"image_id": imageID.String, "created_at": createdAt,
 		"private_ipv4": privateIPv4.String, "mac": mac.String,
 		"desired_version": desiredVersion, "observed_version": observedVersion,
-		"capabilities":   vmCapabilities(state),
+		"capabilities":   vmCapabilities(state, purgeAfter.Time, a.Now()),
 		"active_task_id": activeTask.String, // nullable
 	}
 	if deletedAt.Valid {
@@ -191,7 +194,7 @@ func (a *API) GetVM(c *gin.Context) {
 	}
 	if purgeAfter.Valid {
 		item["purge_after"] = purgeAfter.Time // 回收站剩余保留期（控制台/集成方展示）
-		item["restore_target"] = preState.String
+		item["restore_target"] = restoreTarget(preState.String)
 	}
 	c.JSON(http.StatusOK, item)
 }
@@ -216,7 +219,7 @@ func (a *API) ListVMAddresses(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
-	nicSQL, nicArgs, err := query.Select("n.id", "n.mac::text", "n.private_ipv4::text").
+	nicSQL, nicArgs, err := query.Select("n.id", "n.mac::text", "host(n.private_ipv4)").
 		From("kvmcloud_core.vm_nics n").
 		Where(sq.Eq{"n.vm_id": vmID, "n.tenant_id": p.TenantID.String()}).
 		OrderBy("n.primary_nic DESC", "n.id").ToSql()

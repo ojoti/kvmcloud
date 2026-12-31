@@ -22,6 +22,18 @@ import (
 // recycleGracePeriod 软删除后物理清理延迟（回收站宽限期）。
 const recycleGracePeriod = 7 * 24 * time.Hour
 
+func canRestoreVM(state string, purgeAfter, now time.Time) bool {
+	return state == "deleted" && purgeAfter.After(now)
+}
+
+// 只有明确在运行的实例才允许恢复后自动开机。
+func restoreTarget(previous string) string {
+	if previous == "running" {
+		return "running"
+	}
+	return "stopped"
+}
+
 // vmStateMutable 终态/回收站中的 VM 拒绝一切变更任务。
 func vmStateMutable(state string) bool {
 	switch state {
@@ -477,6 +489,12 @@ func (a *API) DeleteVM(c *gin.Context) {
 		return
 	}
 	if !vmStateMutable(vmState) {
+		switch vmState {
+		case "recycling", "deleted", "purging", "recycled", "deleting":
+		default:
+			fail(c, http.StatusConflict, "vm_state_conflict")
+			return
+		}
 		if err = tx.Commit(); err != nil {
 			databaseError(c, err)
 			return
@@ -574,12 +592,12 @@ func (a *API) RestoreVM(c *gin.Context) {
 	if replayed {
 		return
 	}
-	var vmState, nodeID string
+	var vmState, nodeID, previous string
 	var purgeAfter sql.NullTime
-	err = row(ctx, tx, query.Select("state", "node_id", "purge_after").
+	err = row(ctx, tx, query.Select("state", "node_id", "purge_after", "pre_delete_state").
 		From("kvmcloud_core.vms").
 		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}).Suffix("FOR UPDATE"),
-		&vmState, &nodeID, &purgeAfter)
+		&vmState, &nodeID, &purgeAfter, &previous)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "vm_not_found")
 		return
@@ -588,17 +606,18 @@ func (a *API) RestoreVM(c *gin.Context) {
 		databaseError(c, err)
 		return
 	}
-	if vmState != "deleted" || !purgeAfter.Valid || !purgeAfter.Time.After(a.Now()) {
+	if !purgeAfter.Valid || !canRestoreVM(vmState, purgeAfter.Time, a.Now()) {
 		// purging/recycled 或宽限期结束均不可恢复；不泄露 VM 状态细节。
 		fail(c, http.StatusConflict, "vm_state_conflict")
 		return
 	}
 	taskID, eventID := uuid.New(), uuid.New()
 	body, _, err := digestJSON(struct {
-		EventID uuid.UUID `json:"event_id"`
-		TaskID  uuid.UUID `json:"task_id"`
-		VMID    uuid.UUID `json:"vm_id"`
-	}{eventID, taskID, vmID})
+		EventID       uuid.UUID `json:"event_id"`
+		TaskID        uuid.UUID `json:"task_id"`
+		VMID          uuid.UUID `json:"vm_id"`
+		RestoreTarget string    `json:"restore_target"`
+	}{eventID, taskID, vmID, restoreTarget(previous)})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "serialization_failed")
 		return

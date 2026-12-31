@@ -29,6 +29,26 @@ func TestProvisionSpecValidateAcceptsValid(t *testing.T) {
 	}
 }
 
+func TestProvisionRejectsInvalidSubnetBeforeDomainOperations(t *testing.T) {
+	for _, tc := range []struct{ ip, cidr string }{
+		{"", "10.0.0.0/24"},
+		{"10.0.0.10", "invalid"},
+		{"10.0.0.10", "10.0.0.128/25"},
+		{"10.0.0.10", "10.0.0.7/24"},
+		{"10.0.0.128", "10.0.0.128/25"},
+		{"10.0.0.129", "10.0.0.128/25"},
+		{"10.0.0.255", "10.0.0.128/25"},
+		{"::ffff:10.0.0.10", "10.0.0.0/24"},
+	} {
+		s := validSpec()
+		s.PrivateIPv4, s.PrivateCIDR = tc.ip, tc.cidr
+		r := &FakeRunner{}
+		if err := (&Provisioner{R: r}).Provision(s); err == nil || len(r.Calls) > 0 {
+			t.Errorf("expected early rejection for %+v, err=%v calls=%v", tc, err, r.Calls)
+		}
+	}
+}
+
 // TestProvisionSpecValidateRejects 注入面逐一拒绝。
 func TestProvisionSpecValidateRejects(t *testing.T) {
 	cases := []struct {

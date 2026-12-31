@@ -89,7 +89,7 @@ func (a *API) CreatePortForwarding(c *gin.Context) {
 	// VM + 主 NIC（NAT 目标必须有私网地址）。
 	var vmState, nicID, nodeID string
 	var privateIPv4 sql.NullString
-	err = row(ctx, tx, query.Select("v.state", "v.node_id", "n.id AS nic", "n.private_ipv4::text AS ip").
+	err = row(ctx, tx, query.Select("v.state", "v.node_id", "n.id AS nic", "host(n.private_ipv4) AS ip").
 		From("kvmcloud_core.vms v").
 		Join("kvmcloud_core.vm_nics n ON n.vm_id = v.id AND n.primary_nic").
 		Where(sq.Eq{"v.id": vmID.String(), "v.tenant_id": p.TenantID.String()}).

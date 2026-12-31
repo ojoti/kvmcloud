@@ -33,8 +33,9 @@ import (
 const opCreateVM = "POST /api/v1/vms"
 
 var (
-	vmName         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
-	idempotencyKey = regexp.MustCompile(`^[\x21-\x7e]{16,128}$`)
+	vmName               = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	idempotencyKey       = regexp.MustCompile(`^[\x21-\x7e]{16,128}$`)
+	errIPv4PoolExhausted = errors.New("IPv4 address pool exhausted")
 )
 
 type BandwidthSpec struct {
@@ -232,20 +233,21 @@ func (a *API) CreateVM(c *gin.Context) {
 		imageSourceName = request.ImageSourceName
 		// 规范名路径：优先命中本地镜像库可用项（available + 已知大小 + 对租户可见）。
 		var storageRef, nodeID sql.NullString
-		err = row(ctx, tx, query.Select("i.storage_ref", "i.node_id::text").From("kvmcloud_core.local_images i").
+		localQuery := query.Select("i.storage_ref", "i.node_id::text").From("kvmcloud_core.local_images i").
 			Join("kvmcloud_core.nodes n ON n.id = i.node_id").
 			Where(sq.Eq{"i.name": request.ImageSourceName, "i.pull_state": "available"}).
 			Where(sq.Or{sq.Eq{"i.tenant_id": nil}, sq.Eq{"i.tenant_id": p.TenantID.String()}}).
 			Where("i.size_bytes IS NOT NULL").
 			Where(sq.Eq{"n.cluster_id": clusterID}).
-			// 指定节点的建机请求（v1.0.0）：只认该节点上的镜像；
-			// 没有则落到远端拉取分支（Agent 在同节点边下边建）。
-			Where(sq.Eq{"i.node_id": request.NodeID.String()}).
 			Where(sq.Eq{"n.state": "online", "n.schedulable": true}).
 			Where("n.last_seen_at > now() - interval '90 seconds'").
 			Where(nodeGuards(request)).
 			OrderBy("n.used_vcpus::numeric / NULLIF(n.physical_vcpus::numeric * n.cpu_ratio, 0), i.id").
-			Limit(1).Suffix("FOR SHARE OF i"), &storageRef, &nodeID)
+			Limit(1).Suffix("FOR SHARE OF i")
+		if request.NodeID != uuid.Nil {
+			localQuery = localQuery.Where(sq.Eq{"i.node_id": request.NodeID.String()})
+		}
+		err = row(ctx, tx, localQuery, &storageRef, &nodeID)
 		switch {
 		case err == nil:
 			if !storageRef.Valid || storageRef.String == "" || !nodeID.Valid {
@@ -263,7 +265,8 @@ func (a *API) CreateVM(c *gin.Context) {
 				From("kvmcloud_core.remote_images r").
 				Join("kvmcloud_core.image_sources s ON s.id = r.source_id").
 				Where(sq.Eq{"r.name": request.ImageSourceName, "s.state": "active"}).
-				Where("s.tenant_id IS NULL OR s.tenant_id = ?", p.TenantID.String()).
+				Where("(s.tenant_id IS NULL OR s.tenant_id = ?)", p.TenantID.String()).
+				Where("r.sha256 IS NOT NULL").
 				OrderBy("s.priority", "r.last_seen_at DESC").Limit(1), &remoteID, &sourceID)
 			if errors.Is(err, sql.ErrNoRows) {
 				fail(c, http.StatusNotFound, "image_source_unresolvable")
@@ -399,10 +402,19 @@ func (a *API) CreateVM(c *gin.Context) {
 	}
 
 	// 声明式 IPAM：主 NIC 私网地址在开通事务内分配（产品内页无需手工修正）。
-	privateIPv4, err := allocatePrivateIPv4(ctx, tx, p.TenantID, request.NetworkID)
+	assignment, err := allocatePrivateIPv4(ctx, tx, p.TenantID, request.NetworkID)
+	if errors.Is(err, errIPv4PoolExhausted) {
+		fail(c, http.StatusConflict, "ipv4_pool_exhausted")
+		return
+	}
 	if err != nil {
 		databaseError(c, err)
 		return
+	}
+	var privateIPv4, privateCIDR string
+	if assignment.IsValid() {
+		privateIPv4 = assignment.Addr().String()
+		privateCIDR = assignment.Masked().String()
 	}
 
 	vmID, nicID, volumeID := uuid.New(), uuid.New(), uuid.New()
@@ -469,12 +481,13 @@ func (a *API) CreateVM(c *gin.Context) {
 		Kind          string          `json:"kind"`
 		MAC           string          `json:"mac"`
 		PrivateIPv4   string          `json:"private_ipv4,omitempty"`
+		PrivateCIDR   string          `json:"private_ipv4_cidr,omitempty"`
 		LocalImageID  string          `json:"local_image_id,omitempty"`
 		LocalImageRef string          `json:"local_image_storage_ref,omitempty"`
 		Bridge        string          `json:"bridge,omitempty"`
 		Spec          CreateVMRequest `json:"spec"`
 	}{eventID, taskID, p.TenantID, nodeID, vmID, nicID, volumeID, 1, "vm.create",
-		mac, privateIPv4, localImageID, localImageStorageRef, nodeBridge, request})
+		mac, privateIPv4, privateCIDR, localImageID, localImageStorageRef, nodeBridge, request})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "serialization_failed")
 		return
@@ -507,69 +520,72 @@ func (a *API) CreateVM(c *gin.Context) {
 	c.Data(http.StatusAccepted, "application/json", response)
 }
 
-// allocatePrivateIPv4 从网络 CIDR 内声明式分配首个未占用地址（.10 起，.1 惯例
-// 留作网关，.250+ 预留）。网络未配置 CIDR 时返回空串（NIC 无地址，addresses
-// 端点相应为空，建机走 DHCP）。并发分配由 vm_nics_ipv4 唯一索引兜底：冲突方
-// 收到 23505 → resource_conflict，客户端用原幂等键重试。
-// 骨架边界：仅按末字节顺序分配（/24 内 240 地址）；更大池与跨字节进位后续版本。
-func allocatePrivateIPv4(ctx context.Context, tx *sql.Tx, tenantID, networkID uuid.UUID) (string, error) {
+// allocatePrivateIPv4 返回带网络前缀长度的主机地址。只有未配置 CIDR 才回退 DHCP。
+// 并发冲突由 vm_nics_ipv4 唯一索引兜底，客户端可用原幂等键重试。
+func allocatePrivateIPv4(ctx context.Context, tx *sql.Tx, tenantID, networkID uuid.UUID) (netip.Prefix, error) {
 	var cidr sql.NullString
 	err := row(ctx, tx, query.Select("ipv4_cidr::text").From("kvmcloud_core.networks").
 		Where(sq.Eq{"id": networkID.String(), "tenant_id": tenantID.String()}), &cidr)
 	if err != nil {
-		return "", err
+		return netip.Prefix{}, err
 	}
 	if !cidr.Valid || cidr.String == "" {
-		return "", nil
+		return netip.Prefix{}, nil
 	}
 	prefix, err := netip.ParsePrefix(cidr.String)
-	if err != nil || !prefix.Addr().Is4() || prefix.Addr().Zone() != "" {
-		return "", fmt.Errorf("network cidr invalid: %q", cidr.String)
+	if err != nil || !prefix.Addr().Is4() {
+		return netip.Prefix{}, fmt.Errorf("network cidr invalid: %q", cidr.String)
 	}
 	// 已占用地址 = 仍然存在于 vm_nics 的地址（唯一约束 vm_nics_ipv4 就是按
 	// (network_id, private_ipv4) 判的）。这里必须与约束口径完全一致：
 	// 曾经想"跳过已删除 VM 的地址"来复用 IP，但那会与唯一索引冲突
 	// （索引不含 VM 状态）→ 建机 409 resource_conflict(vm_nics_ipv4)。
-	// 因此：已占用的地址一律不复用；释放 IP 必须在删除 VM 时同步清理 NIC 行，
-	// 而不是靠分配器"看不见"已删 VM。
-	usedSQL, usedArgs, err := query.Select("private_ipv4::text").
+	// 回收站保留地址；物理清理成功后置空网卡地址，保留 NAT/租约历史关联。
+	// host() 去掉 inet 的 /32，和候选地址使用相同的表示。
+	usedSQL, usedArgs, err := query.Select("host(private_ipv4)").
 		From("kvmcloud_core.vm_nics").
 		Where(sq.Eq{"network_id": networkID.String()}).
 		Where("private_ipv4 IS NOT NULL").ToSql()
 	if err != nil {
-		return "", err
+		return netip.Prefix{}, err
 	}
 	rows, err := tx.QueryContext(ctx, usedSQL, usedArgs...)
 	if err != nil {
-		return "", err
+		return netip.Prefix{}, err
 	}
 	defer rows.Close()
 	used := make(map[string]bool, 64)
 	for rows.Next() {
 		var ip string
 		if err = rows.Scan(&ip); err != nil {
-			return "", err
+			return netip.Prefix{}, err
 		}
 		used[ip] = true
 	}
 	if err = rows.Err(); err != nil {
-		return "", err
+		return netip.Prefix{}, err
 	}
-	o4 := prefix.Masked().Addr().As4()
-	maxHost := 250 - 10 // .10 .. .249
-	if bits := prefix.Bits(); bits > 24 {
-		maxHost = (1 << (32 - bits)) - 6
-		if maxHost < 1 {
-			return "", nil
+	return firstFreeIPv4(prefix, used)
+}
+
+func firstFreeIPv4(prefix netip.Prefix, used map[string]bool) (netip.Prefix, error) {
+	// 大网段逐 /24 使用 .10 到 .249；小网段按子网起点偏移，跳过广播地址。
+	// /29、/30 容不下前 10 个预留地址，仅保留网络地址和网关。
+	base := prefix.Masked().Addr()
+	first, last := 10, 249
+	if prefix.Bits() > 24 {
+		last = (1 << (32 - prefix.Bits())) - 2
+		if last < first {
+			first = 2
 		}
 	}
-	for i := 10; i <= 10+maxHost; i++ {
-		candidate := netip.AddrFrom4([4]byte{o4[0], o4[1], o4[2], o4[3] + byte(i)}).String()
-		if !used[candidate] {
-			return candidate, nil
+	for ip := base; prefix.Contains(ip); ip = ip.Next() {
+		offset := int(ip.As4()[3]) - int(base.As4()[3])
+		if offset >= first && offset <= last && !used[ip.String()] {
+			return netip.PrefixFrom(ip, prefix.Bits()), nil
 		}
 	}
-	return "", fmt.Errorf("network %s address pool exhausted", networkID)
+	return netip.Prefix{}, errIPv4PoolExhausted
 }
 
 // claimIdempotency 先 INSERT 占位（ON CONFLICT DO NOTHING）；命中已有键时锁定

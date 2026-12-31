@@ -159,6 +159,7 @@ type createPayload struct {
 	MAC          string `json:"mac"`
 	// v0.9.0 新增（控制面声明的权威值）
 	PrivateIPv4  string `json:"private_ipv4"`
+	PrivateCIDR  string `json:"private_ipv4_cidr"`
 	LocalImage   string `json:"local_image_storage_ref"` // 本地 qcow2 绝对路径（镜像市场产物）
 	LocalImageID string `json:"local_image_id"`
 	ImagePull    struct {
@@ -209,11 +210,12 @@ type migratePayload struct {
 	TargetURI string `json:"target_uri"`
 }
 
-// recyclePayload 回收与恢复共用（仅需 VM 标识）。
+// recyclePayload 回收与恢复共用；仅恢复命令指定目标电源状态。
 type recyclePayload struct {
-	EventID string `json:"event_id"`
-	TaskID  string `json:"task_id"`
-	VMID    string `json:"vm_id"`
+	EventID       string `json:"event_id"`
+	TaskID        string `json:"task_id"`
+	VMID          string `json:"vm_id"`
+	RestoreTarget string `json:"restore_target"`
 }
 
 type bandwidthPayload struct {
@@ -253,7 +255,8 @@ type snapshotPayload struct {
 	TaskID       string `json:"task_id"`
 	VolumeID     string `json:"volume_id"`
 	SnapshotID   string `json:"snapshot_id"`
-	VolumeRef    string `json:"volume_ref"`    // 本地路径或 rbd 引用（控制面解析后下发）
+	RootVMID     string `json:"root_vm_id"`    // 托管系统盘按本机数据目录解析
+	VolumeRef    string `json:"volume_ref"`    // 托管系统盘为卷 ID，其余为后端引用
 	SnapshotName string `json:"snapshot_name"` // 后端快照名（snapshot UUID）
 	Backend      string `json:"backend"`       // qcow2 | rbd
 	Action       string `json:"action"`        // 空 = 创建；delete = 删除
@@ -327,19 +330,23 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		}
 		agentMu.Lock()
 		defer agentMu.Unlock()
-		err := prov.Provision(agentlib.ProvisionSpec{
+		spec := agentlib.ProvisionSpec{
 			VMID: p.VMID, Name: p.Spec.Name,
 			VCPUs: p.Spec.VCPUs, MemMB: p.Spec.MemoryMiB, DiskGB: p.Spec.RootDiskGiB,
 			MinKbps: p.Spec.Bandwidth.MinKbps, MaxKbps: p.Spec.Bandwidth.MaxKbps,
-			MAC: p.MAC, PrivateIPv4: p.PrivateIPv4,
+			MAC: p.MAC, PrivateIPv4: p.PrivateIPv4, PrivateCIDR: p.PrivateCIDR,
 			ImagePath: p.LocalImage, SSHPublicKeys: p.Spec.SSHPublicKeys,
 			Bridge: p.Bridge,
-		})
-		if err != nil {
+		}
+		if err := prov.Provision(spec); err != nil {
 			log.Warn("vm create failed", "vm_id", p.VMID, "task_id", cmd.TaskID, "err", err)
 			return false, err.Error(), ""
 		}
-		// 建机后回读实际网卡地址（DHCP/静态可能不同），随回报带给控制面校准账本。
+		// 域已运行，不能因限速失败回报建机失败并释放其预留。
+		if err := prov.ApplyQoS(spec); err != nil {
+			log.Warn("apply qos (vm stays running)", "vm_id", p.VMID, "task_id", cmd.TaskID, "err", err)
+		}
+		// 建机后回读网卡地址，供日志诊断。
 		actual := ""
 		if out, ierr := prov.DomainInterfaceAddress(agentlib.DomainName(p.VMID)); ierr == nil {
 			actual = out
@@ -358,18 +365,20 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		if vmID == "" {
 			return false, "reinstall_vm_missing", ""
 		}
+		if p.Image == nil || (p.Image.URL == "" && p.Image.PoolRef == "") {
+			return false, "reinstall_image_unavailable", ""
+		}
 		src := agentlib.ReinstallImageSource{
+			URL:          p.Image.URL,
+			PoolRef:      p.Image.PoolRef,
 			SHA256:       p.Image.SHA256,
 			Format:       p.Image.Format,
 			SizeBytes:    p.Image.SizeBytes,
 			SizeLimit:    p.Image.SizeLimit,
 			AllowDomains: p.Image.AllowDomains,
 			OSType:       p.Image.OSType,
+			Ready:        true,
 		}
-		if p.Image != nil {
-			src.URL, src.PoolRef = p.Image.URL, p.Image.PoolRef
-		}
-		src.Ready = src.URL != "" || src.PoolRef != ""
 		agentMu.Lock()
 		defer agentMu.Unlock()
 		if err := prov.Reinstall(agentlib.ReinstallSpec{
@@ -520,15 +529,18 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 		if vmID == "" {
 			vmID = cmd.VMID
 		}
+		if p.RestoreTarget == "" {
+			p.RestoreTarget = "running" // 旧控制面下发的恢复任务约定自动开机。
+		}
 		agentMu.Lock()
-		err := prov.Restore(vmID)
+		err := prov.Restore(vmID, p.RestoreTarget)
 		agentMu.Unlock()
 		if err != nil {
 			log.Warn("restore failed", "vm_id", vmID, "err", err)
 			return false, err.Error(), ""
 		}
 		log.Info("vm restored", "vm_id", vmID, "task_id", cmd.TaskID)
-		return true, "", "running"
+		return true, "", p.RestoreTarget
 
 	case "vm.purge":
 		var p natPayload
@@ -627,11 +639,20 @@ func (cc *commandClient) execute(ctx context.Context, log *slog.Logger,
 
 	case "volume.snapshot":
 		var p snapshotPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil || p.VolumeRef == "" ||
+			p.SnapshotID == "" || p.SnapshotName != p.SnapshotID ||
+			(p.Action != "" && p.Action != "create" && p.Action != "delete") {
 			return false, "snapshot_payload_invalid", ""
 		}
+		agentMu.Lock()
+		defer agentMu.Unlock()
 		var err error
-		if p.Action == "delete" {
+		if p.RootVMID != "" {
+			if p.Backend != "qcow2" || p.VolumeRef != p.VolumeID {
+				return false, "snapshot_payload_invalid", ""
+			}
+			err = prov.RootSnapshot(p.RootVMID, p.SnapshotID, p.Action == "delete")
+		} else if p.Action == "delete" {
 			err = agentlib.RemoveVolumeSnapshot(p.Backend, p.VolumeRef, p.SnapshotName)
 		} else {
 			err = agentlib.VolumeSnapshot(p.Backend, p.VolumeRef, p.SnapshotName)

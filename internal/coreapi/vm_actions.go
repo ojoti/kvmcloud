@@ -281,6 +281,15 @@ func (a *API) ResetVMPassword(c *gin.Context) {
 	c.Data(http.StatusAccepted, "application/json", response)
 }
 
+type reinstallCommand struct {
+	EventID         uuid.UUID `json:"event_id"`
+	TaskID          uuid.UUID `json:"task_id"`
+	VMID            uuid.UUID `json:"vm_id"`
+	ImageID         string    `json:"image_id,omitempty"`
+	LocalImageID    string    `json:"local_image_id,omitempty"`
+	ImageSourceName string    `json:"image_source_name,omitempty"`
+}
+
 // ReinstallVM POST /api/v1/vms/{id}/reinstall：重装系统盘（保留 IP 与账本）。
 // 仅 stopped；镜像双模式（远端自动拉取暂不支持：未命中本地 available → 404）。
 func (a *API) ReinstallVM(c *gin.Context) {
@@ -333,9 +342,10 @@ func (a *API) ReinstallVM(c *gin.Context) {
 		return
 	}
 	var vmState, nodeID string
-	err = row(ctx, tx, query.Select("state", "node_id").From("kvmcloud_core.vms").
+	var rootDiskGiB int64
+	err = row(ctx, tx, query.Select("state", "node_id", "root_disk_gib").From("kvmcloud_core.vms").
 		Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String()}).Suffix("FOR UPDATE"),
-		&vmState, &nodeID)
+		&vmState, &nodeID, &rootDiskGiB)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "vm_not_found")
 		return
@@ -348,53 +358,62 @@ func (a *API) ReinstallVM(c *gin.Context) {
 		fail(c, http.StatusConflict, "vm_state_conflict")
 		return
 	}
-	// 镜像解析：与 CreateVM 同口径（可见性由 RLS + 显式租户条件保证）。
-	var imageID string
-	var imageSourceName any
+	// 重装会替换整个 qcow2 文件，不能隐式丢弃快照。快照请求也必须先锁此 VM。
+	var snapshotID string
+	err = row(ctx, tx, query.Select("s.id").From("kvmcloud_core.volume_snapshots s").
+		Join("kvmcloud_core.volumes d ON d.tenant_id = s.tenant_id AND d.id = s.volume_id").
+		Where(sq.Eq{"d.tenant_id": p.TenantID.String(), "d.vm_id": vmID.String(), "d.role": "root", "d.backend": "qcow2"}).
+		Where("d.backend_ref = d.id::text").
+		Where(sq.NotEq{"d.state": "deleted", "s.state": "deleted"}).Limit(1), &snapshotID)
+	if err == nil {
+		fail(c, http.StatusConflict, "root_snapshots_exist")
+		return
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		databaseError(c, err)
+		return
+	}
+
+	taskID, eventID := uuid.New(), uuid.New()
+	command := reinstallCommand{EventID: eventID, TaskID: taskID, VMID: vmID}
+	// 已就绪的节点镜像用独立 ID 固定，不能将 local_images.id 写入 images 外键。
+	local := query.Select("i.id", "i.name").From("kvmcloud_core.local_images i").
+		Where(sq.Eq{"i.node_id": nodeID, "i.pull_state": "available"}).
+		Where(sq.Or{sq.Eq{"i.tenant_id": nil}, sq.Eq{"i.tenant_id": p.TenantID.String()}}).
+		Where("i.size_bytes IS NOT NULL AND i.storage_ref IS NOT NULL")
 	if request.ImageSourceName != "" {
-		err = row(ctx, tx, query.Select("i.id").From("kvmcloud_core.local_images i").
-			Where(sq.Eq{"i.name": request.ImageSourceName, "i.pull_state": "available"}).
-			Where(sq.Or{sq.Eq{"i.tenant_id": nil}, sq.Eq{"i.tenant_id": p.TenantID.String()}}).
-			Where("i.size_bytes IS NOT NULL").Suffix("FOR SHARE"), &imageID)
-		if errors.Is(err, sql.ErrNoRows) {
+		local = local.Where(sq.Eq{"i.name": request.ImageSourceName}).OrderBy("i.tenant_id NULLS LAST")
+	} else {
+		local = local.Where(sq.Eq{"i.id": request.ImageID.String()})
+	}
+	err = row(ctx, tx, local.Limit(1), &command.LocalImageID, &command.ImageSourceName)
+	if errors.Is(err, sql.ErrNoRows) {
+		if request.ImageSourceName != "" {
 			fail(c, http.StatusNotFound, "image_not_found_or_not_ready")
 			return
 		}
-		if err != nil {
-			databaseError(c, err)
-			return
-		}
-		imageSourceName = request.ImageSourceName
-	} else {
 		err = row(ctx, tx, query.Select("id").From("kvmcloud_core.images").
 			Where(sq.Eq{"id": request.ImageID.String(), "state": "ready"}).
-			Where(sq.Or{sq.Eq{"tenant_id": nil}, sq.Eq{"tenant_id": p.TenantID.String()}}), &imageID)
+			Where(sq.Or{sq.Eq{"tenant_id": nil}, sq.Eq{"tenant_id": p.TenantID.String()}}).
+			Where(sq.LtOrEq{"min_disk_gib": rootDiskGiB}), &command.ImageID)
 		if errors.Is(err, sql.ErrNoRows) {
 			fail(c, http.StatusNotFound, "image_not_found_or_too_large")
 			return
 		}
-		if err != nil {
-			databaseError(c, err)
-			return
-		}
 	}
-	taskID, eventID := uuid.New(), uuid.New()
-	body, _, err := digestJSON(struct {
-		EventID         uuid.UUID `json:"event_id"`
-		TaskID          uuid.UUID `json:"task_id"`
-		VMID            uuid.UUID `json:"vm_id"`
-		ImageID         string    `json:"image_id"`
-		ImageSourceName any       `json:"image_source_name,omitempty"`
-	}{eventID, taskID, vmID, imageID, imageSourceName})
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	body, _, err := digestJSON(command)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "serialization_failed")
 		return
 	}
 	writes := []sq.Sqlizer{
 		query.Update("kvmcloud_core.vms").
-			Set("image_id", nullableText(imageID)).Set("image_source_name", imageSourceName).
 			Set("desired_version", sq.Expr("desired_version + 1")).
-			Where(sq.Eq{"id": vmID.String()}).Where(sq.Eq{"state": "stopped"}),
+			Where(sq.Eq{"id": vmID.String(), "tenant_id": p.TenantID.String(), "state": "stopped"}),
 		query.Insert("kvmcloud_core.tasks").Columns("id", "tenant_id", "vm_id", "node_id", "kind").
 			Values(taskID.String(), p.TenantID.String(), vmID.String(), nodeID, "vm.reinstall"),
 		query.Insert("kvmcloud_core.outbox_events").Columns(

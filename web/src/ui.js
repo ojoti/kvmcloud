@@ -37,7 +37,22 @@ export function confirmAnswer(yes) {
 const CODE_ZH = {
   quota_exceeded: '租户配额不足',
   capacity_unavailable: '节点容量不足',
+  invalid_bandwidth_spec: '带宽上限须为正数且不低于保障带宽',
+  bandwidth_policy_conflict: '带宽策略已变更，请重新读取',
+  pool_unavailable: '共享带宽池不可用或剩余容量不足',
+  ipv4_pool_exhausted: '所选网络没有可分配的 IPv4 地址',
+  nic_address_missing: '虚拟机主网卡尚未分配私网地址',
   image_source_unresolvable: '远端镜像源不可解析',
+  image_source_not_found: '镜像源不存在或已停用',
+  image_sync_timeout: '同步超时，请稍后重试',
+  image_sync_fetch: '无法读取目录，请检查源地址和访问权限',
+  image_sync_empty: '未找到支持的镜像文件',
+  image_sync_failed: '同步失败，请稍后重试',
+  invalid_image_source: '镜像源参数无效，请检查目录地址和域名',
+  remote_image_not_found: '远程镜像不存在或来源已停用',
+  image_checksum_missing: '来源未提供有效的 SHA-256，请重新同步或更换来源',
+  image_name_conflict: '该节点已有同名的其他镜像或系统类型，请更换节点',
+  image_already_exists: '该节点已有此镜像，请刷新本地镜像库',
   vm_state: '虚拟机状态不允许此操作',
   not_found: '资源不存在',
   conflict: '资源状态冲突（可能已在处理中）',
@@ -51,12 +66,27 @@ const CODE_ZH = {
   tera_bytes_root_disk: '根盘容量超出上限',
   node_offline: '目标节点离线',
   image_not_available: '镜像未就绪',
-  vm_state_conflict: '虚拟机状态不允许此操作（需先停止/运行）',
+  vm_state_conflict: '虚拟机当前状态不允许此操作，请刷新后重试',
+  resource_conflict: '资源冲突，请检查名称是否已占用，或是否有任务正在执行',
+  managed_domain_xml_unavailable: '节点上的虚拟机定义文件不可用',
+  restore_payload_invalid: '恢复任务缺少有效的实例或电源状态',
+  vm_not_stopped: '虚拟机尚未关机，请关机后重试',
+  root_snapshots_exist: '系统盘仍有快照，已阻止重装以保护快照数据',
+  volume_state_conflict: '云盘当前状态不允许操作快照，请刷新后重试',
+  snapshot_state_conflict: '快照状态已变更，请刷新后重试',
+  snapshot_quota_exceeded: '云盘或租户的快照数量已达上限',
+  snapshot_payload_invalid: '快照任务缺少有效的云盘或快照信息',
+  managed_root_disk_unavailable: '节点上的系统盘文件不可用',
+  managed_vm_directory_missing: '节点上找不到虚拟机数据目录',
+  vm_purge_failed: '节点清除虚拟机失败，已保留资源预留，稍后自动重试',
   image_not_found_or_not_ready: '镜像不存在或未下载完成',
   reinstall_image_unavailable: '重装镜像不可用（未下载完成或不在镜像池）',
+  reinstall_backup_pending: '节点上有未处理的系统盘备份，已暂停重装，请联系管理员核对',
+  reinstall_domain_restore_failed: '重装失败，节点未能恢复虚拟机定义，请联系管理员核对',
   unsupported_kind: '该操作暂不支持自动执行，请联系管理员',
   command_node_mismatch: '命令回报身份校验失败',
 }
+export function errorLabel(code) { return CODE_ZH[code] || code }
 export function errText(e, fallbackPrefix) {
   if (!e) return ''
   const code = e.code || ''
@@ -77,14 +107,17 @@ export function mibToGib(mib) {
 const STATE_ZH = {
   running: '运行中', stopped: '已停止', creating: '创建中', error: '错误',
   resizing: '变配中', migrating: '迁移中', recycling: '回收中', adopting: '接入中',
-  recreated: '已删除', deleted: '已删除',
+  recreated: '已删除', deleted: '已删除', restoring: '恢复中', purging: '清除中', recycled: '已清除',
   // 任务/通用状态
-  pending: '等待中', succeeded: '成功', failed: '失败', cancelled: '已取消',
+  pending: '等待中', succeeded: '成功', failed: '失败', cancelled: '已取消', unknown: '结果未知',
 }
 export function vmStateZh(s) { return STATE_ZH[s] || s }
 export function vmStateClass(s) {
   return { running: 'ok', error: 'bad', creating: 'gray', resizing: 'warn',
-    migrating: 'warn', recycling: 'warn', adopting: 'info' }[s] || 'gray'
+    migrating: 'warn', recycling: 'warn', restoring: 'info', purging: 'warn', adopting: 'info' }[s] || 'gray'
+}
+export function canRestoreVM(vm, now = Date.now()) {
+  return vm.state === 'deleted' && !!vm.capabilities?.restore && Date.parse(vm.purge_after) > now
 }
 export function fmtTime(iso) {
   if (!iso) return '—'

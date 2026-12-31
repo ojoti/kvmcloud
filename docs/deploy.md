@@ -338,12 +338,14 @@ curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh \
 
 ### 预置第三方镜像源
 
-新装部署随基线迁移自动写入 8 个平台级镜像源（所有租户可见，均为**第三方站点，与本平台无关**，
-描述内含免责声明，控制台镜像市场顶部同样展示声明横幅）：
+新装部署随迁移自动写入 10 个平台级镜像源（所有租户可见，均为**第三方站点，与本平台无关**）。
+镜像源页显示已收录的镜像数与其中带 SHA-256 的数量。校验值由源站提供，下载时由节点核对。
 
 | 名称 | 类型 | 站点 | 说明 |
 | --- | --- | --- | --- |
-| aliyun-ubuntu-releases | domestic | 阿里云开源镜像站 | Ubuntu 发行版 ISO（优先级最高，国内直连） |
+| ubuntu-cloud-24.04 | overseas | Canonical 官方 | Ubuntu 24.04 LTS 云镜像，x86_64 / ARM64 |
+| rocky-cloud-9 | overseas | Rocky Linux 官方 | Rocky Linux 9 云镜像，x86_64，包含 GenericCloud QCOW2 |
+| aliyun-ubuntu-releases | domestic | 阿里云开源镜像站 | Ubuntu 发行版 ISO（国内直连） |
 | tuna-ubuntu-releases | domestic | 清华 TUNA 镜像站 | Ubuntu 发行版 ISO |
 | ustc-ubuntu-releases | domestic | 中科大开源镜像站 | Ubuntu 发行版 ISO |
 | huawei-ubuntu-releases | domestic | 华为云开源镜像站 | Ubuntu 发行版 ISO |
@@ -352,8 +354,10 @@ curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh \
 | microsoft-eval-windows | overseas | 微软官方评估中心 | Windows/Server 评估版；动态页面，目录同步可能为空，直链需运维登记 |
 | nju-ubuntu-releases | domestic | 南京大学开源镜像站 | Ubuntu 发行版 ISO（备用，优先级最低） |
 
-运维可禁用/追加；存量库（schema 已存在的旧环境）补种请以 migration-owner（superuser）执行
-`internal/coredb/003_images.sql` 中的"预置段"。
+升级时，迁移 `023_image_sources.sql` 仅在原有 8 个预置源中至少保留一个时，一次性补入两个云镜像源。
+不会覆盖同名平台源，后续执行不会恢复已删除的源或重置启停状态。升级不自动下载或同步镜像。
+在“镜像市场 → 镜像源”勾选并批量同步，或单独同步一个已启用的源。同步支持同目录 `SHA256SUMS` 和
+`CHECKSUM` 等清单；缺少有效校验值的镜像不可下载。自建源目录必须使用 HTTPS，域名白名单需包含目录主机。
 
 已知边界：VM 带宽指标图依赖 Agent 指标上报管道（本版本接口与图表就绪、数据为空态）；
 端口转发的公网 IP 需运维在 `public_ips` 登记；钱包充值接口待后续版本（购买前需余额）；

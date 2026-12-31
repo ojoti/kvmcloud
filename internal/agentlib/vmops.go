@@ -12,6 +12,7 @@ package agentlib
 //   - 失败返回可读原因，由调用方回报控制面置 error 并回滚状态。
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -285,20 +286,44 @@ func libvirtDomainActive(state string) bool {
 	}
 }
 
-// Restore 从落盘的 domain.xml 重新定义并启动（回收站恢复）。
-func (p *Provisioner) Restore(vmID string) error {
-	xmlPath := filepath.Join(p.DataDir, "vms", vmID, "domain.xml")
-	if _, err := os.Stat(xmlPath); err != nil {
-		return fmt.Errorf("域定义文件缺失，无法恢复（%s）: %w", xmlPath, err)
+// Restore 从受管目录恢复域定义，已关机的实例不自动开机。
+func (p *Provisioner) Restore(vmID, target string) error {
+	if p.R == nil || p.DataDir == "" || !uuidRE.MatchString(vmID) || vmID != strings.ToLower(vmID) ||
+		(target != "running" && target != "stopped") {
+		return fmt.Errorf("restore_payload_invalid")
+	}
+	dir, exists, err := p.vmDataDir(vmID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("managed_vm_directory_missing")
+	}
+	xmlPath := filepath.Join(dir, "domain.xml")
+	if info, err := os.Lstat(xmlPath); err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("managed_domain_xml_unavailable")
+	}
+	if info, err := os.Lstat(filepath.Join(dir, "disk.qcow2")); err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("managed_root_disk_unavailable")
 	}
 	dom := DomainName(vmID)
-	if _, err := p.R.Run("virsh", "dominfo", dom); err == nil {
-		return p.ensureRunning(dom) // 已定义：确保运行
+	listed, err := libvirtDomainListed(p.R, dom)
+	if err != nil {
+		return err
 	}
-	if _, err := p.R.Run("virsh", "define", xmlPath); err != nil {
-		return fmt.Errorf("重新定义域失败: %w", err)
+	if !listed {
+		if _, err := p.R.Run("virsh", "define", xmlPath); err != nil {
+			return fmt.Errorf("重新定义域失败: %w", err)
+		}
 	}
-	return p.ensureRunning(dom)
+	if target == "running" {
+		return p.ensureRunning(dom)
+	}
+	state, err := p.R.Run("virsh", "domstate", dom)
+	if err != nil || !strings.EqualFold(strings.TrimSpace(state), "shut off") {
+		return fmt.Errorf("vm_not_stopped")
+	}
+	return nil
 }
 
 // Purge 删除已取消定义的 VM 及仅位于 Agent 数据根目录中的文件。
@@ -399,9 +424,13 @@ func (p *Provisioner) vmDataDir(vmID string) (string, bool, error) {
 	return vmDir, true, nil
 }
 
+const maxPolicyKbps = 1_000_000_000_000
+
 // SetBandwidth 按 MAC 定位 tap 并应用/更新 HTB（min=保障，max=上限）。
-// min=0 时清除限速（RemoveQoS）。
 func (p *Provisioner) SetBandwidth(vmID, mac string, minKbps, maxKbps int64) error {
+	if minKbps < 0 || maxKbps < 1 || maxKbps < minKbps || maxKbps > maxPolicyKbps {
+		return fmt.Errorf("invalid_bandwidth_spec")
+	}
 	tap, err := p.FindTap(vmID, mac)
 	if err != nil {
 		return err
@@ -409,26 +438,10 @@ func (p *Provisioner) SetBandwidth(vmID, mac string, minKbps, maxKbps int64) err
 	if tap == "" {
 		return fmt.Errorf("未找到 MAC %s 对应的 tap 设备（VM 可能未运行）", mac)
 	}
+	// HTB 不接受 rate=0。1 Kbps 仅用于本机调度，不计入客户保障或共享池预留。
+	rate := max(minKbps, 1)
 	q := QoSApplier{R: p.R}
-	if minKbps <= 0 {
-		return ignoreQoSMissing(q.RemoveQoS(tap))
-	}
-	if maxKbps < minKbps {
-		maxKbps = minKbps
-	}
-	return q.ApplyQoS(tap, minKbps, maxKbps)
-}
-
-func ignoreQoSMissing(err error) error {
-	if err == nil {
-		return nil
-	}
-	// 没有 qdisc 时 tc 返回 "Cannot delete qdisc with handle of zero"
-	if strings.Contains(err.Error(), "Cannot delete qdisc") ||
-		strings.Contains(err.Error(), "No such file") {
-		return nil
-	}
-	return err
+	return q.ApplyQoS(tap, rate, maxKbps)
 }
 
 // SetSecurityGroups 按 MAC 定位 tap 并应用安全组规则集（声明式收敛）。
@@ -442,6 +455,71 @@ func (p *Provisioner) SetSecurityGroups(vmID, mac string, rules []SecGroupRule) 
 	}
 	n := &NftApplier{R: p.R, ConfDir: filepath.Join(p.DataDir, "nft")}
 	return n.ApplySecurityGroups(tap, rules)
+}
+
+// RootSnapshot 仅操作平台托管的离线系统盘。重投时先确认目标快照是否已经就绪。
+func (p *Provisioner) RootSnapshot(vmID, snapshotID string, deleting bool) error {
+	if !uuidRE.MatchString(vmID) || !uuidRE.MatchString(snapshotID) || p.DataDir == "" {
+		return fmt.Errorf("invalid managed snapshot target")
+	}
+	dir, exists, err := p.vmDataDir(vmID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("managed VM directory missing")
+	}
+	disk := filepath.Join(dir, "disk.qcow2")
+	st, err := os.Lstat(disk)
+	if err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("managed root disk unavailable")
+	}
+	state, err := p.R.Run("virsh", "domstate", DomainName(vmID))
+	if err != nil {
+		return fmt.Errorf("cannot verify VM state: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(state), "shut off") {
+		return fmt.Errorf("vm_not_stopped")
+	}
+	snapshots, err := p.rootDiskSnapshots(disk)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, snap := range snapshots {
+		if snap.Name == snapshotID {
+			found = true
+			break
+		}
+	}
+	if found == !deleting {
+		return nil
+	}
+	flag := "-c"
+	if deleting {
+		flag = "-d"
+	}
+	_, err = p.R.Run("qemu-img", "snapshot", flag, snapshotID, disk)
+	return err
+}
+
+type diskSnapshot struct {
+	Name string `json:"name"`
+}
+
+func (p *Provisioner) rootDiskSnapshots(disk string) ([]diskSnapshot, error) {
+	out, err := p.R.Run("qemu-img", "info", "--output=json", disk)
+	if err != nil {
+		return nil, fmt.Errorf("read root disk snapshots: %w", err)
+	}
+	var info struct {
+		Format    string         `json:"format"`
+		Snapshots []diskSnapshot `json:"snapshots"`
+	}
+	if err := json.Unmarshal([]byte(out), &info); err != nil || info.Format != "qcow2" {
+		return nil, fmt.Errorf("invalid qcow2 disk metadata")
+	}
+	return info.Snapshots, nil
 }
 
 // VolumeSnapshot 创建卷快照（qcow2 内置快照或 rbd snap）。

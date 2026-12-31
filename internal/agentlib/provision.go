@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,14 +26,15 @@ type ProvisionSpec struct {
 	VCPUs   int32
 	MemMB   int64
 	DiskGB  int64
-	MinKbps int64 // egress 保障带宽；0 = 无带宽策略
-	MaxKbps int64 // egress 借用上限
+	MinKbps int64 // 0 = 无保障，仍遵守正数上限
+	MaxKbps int64 // 旧任务无带宽策略时二者均为 0
 
 	// —— v0.9.0：coreapi 建机链路 ——
 	// MAC 由控制面下发（DB vm_nics.mac 的权威值）；空则回退 MACFromVMID。
 	MAC string
 	// PrivateIPv4 控制面声明式分配的地址（写入 cloud-init 静态网络配置）。
 	PrivateIPv4 string
+	PrivateCIDR string // 网络 CIDR；旧命令省略时沿用 /24。
 	// ImagePath 本地 qcow2 路径（镜像市场已就绪的产物）；空则用 BaseImage。
 	ImagePath string
 	// SSHPublicKeys 注入 cloud-init 的授权公钥（每行一个）。
@@ -80,7 +82,7 @@ func (s ProvisionSpec) validate() error {
 	if s.DiskGB < 1 || s.DiskGB > 1<<20 {
 		return fmt.Errorf("disk 越界: %d GiB", s.DiskGB)
 	}
-	if s.MinKbps < 0 || s.MaxKbps < 0 || (s.MaxKbps > 0 && s.MaxKbps < s.MinKbps) {
+	if s.MinKbps < 0 || s.MaxKbps < s.MinKbps || s.MaxKbps > maxPolicyKbps {
 		return fmt.Errorf("带宽区间非法: min=%d max=%d", s.MinKbps, s.MaxKbps)
 	}
 	if s.MAC != "" && !macRE.MatchString(s.MAC) {
@@ -91,19 +93,44 @@ func (s ProvisionSpec) validate() error {
 			return fmt.Errorf("bridge 非法: %w", err)
 		}
 	}
-	if s.PrivateIPv4 != "" {
-		ip := net.ParseIP(s.PrivateIPv4)
-		if ip == nil || ip.To4() == nil {
-			return fmt.Errorf("private ipv4 非法: %q", s.PrivateIPv4)
+	_, err := s.staticIPv4()
+	return err
+}
+
+func (s ProvisionSpec) staticIPv4() (netip.Prefix, error) {
+	if s.PrivateIPv4 == "" && s.PrivateCIDR == "" {
+		return netip.Prefix{}, nil
+	}
+	ip, err := netip.ParseAddr(s.PrivateIPv4)
+	if err != nil || !ip.Is4() {
+		return netip.Prefix{}, fmt.Errorf("private ipv4 非法: %q", s.PrivateIPv4)
+	}
+	network := netip.PrefixFrom(ip, 24).Masked()
+	if s.PrivateCIDR != "" {
+		network, err = netip.ParsePrefix(s.PrivateCIDR)
+		if err != nil || !network.Addr().Is4() || network != network.Masked() {
+			return netip.Prefix{}, fmt.Errorf("private ipv4 cidr 非法: %q", s.PrivateCIDR)
 		}
 	}
-	return nil
+	// 首个主机地址留给网关，最后一个地址是广播地址。
+	if !network.Contains(ip) || ip == network.Addr() || ip == network.Addr().Next() || !network.Contains(ip.Next()) {
+		return netip.Prefix{}, fmt.Errorf("private ipv4 %s 不是网段 %s 的可用地址", ip, network)
+	}
+	return netip.PrefixFrom(ip, network.Bits()), nil
 }
 
 // MACFromVMID 由 VMID 确定性生成 52:54:00 前缀 MAC（重试/重建保持一致）。
 func MACFromVMID(vmID string) string {
 	sum := sha256.Sum256([]byte(vmID))
 	return fmt.Sprintf("52:54:00:%02x:%02x:%02x", sum[0], sum[1], sum[2])
+}
+
+// 域定义与启动后的 QoS 必须使用同一个 MAC；旧建机任务不带 MAC。
+func (s ProvisionSpec) domainMAC() string {
+	if s.MAC != "" {
+		return s.MAC
+	}
+	return MACFromVMID(s.VMID)
 }
 
 // DomainInterfaceAddress 回读域第一块网卡的 IPv4（virsh domifaddr，租约/DHCP
@@ -169,7 +196,7 @@ func (p *Provisioner) Provision(spec ProvisionSpec) error {
 	if err != nil {
 		return err
 	}
-	// cloud-init seed（SSH 公钥 + 静态 IP）；失败不阻断建机（仅告警路径由调用方记录）。
+	// cloud-init seed（SSH 公钥 + 静态 IP）必须在启动前生成。
 	if err := p.writeCloudInit(spec, disk); err != nil {
 		return fmt.Errorf("生成 cloud-init 失败: %w", err)
 	}
@@ -267,30 +294,12 @@ func (p *Provisioner) ensureBaseImageCapacity(path string, diskGB int64) error {
 	return nil
 }
 
-// ApplyQoS 域启动后按 MAC 定位 tap 设备并应用 HTB（rate=min，ceil=max）。
-// 无带宽策略（min=0）时跳过；QoS 失败不影响 VM 运行状态，由调用方记日志。
+// ApplyQoS 域启动后按 MAC 定位 tap 设备并应用 HTB。仅旧任务无策略时跳过。
 func (p *Provisioner) ApplyQoS(spec ProvisionSpec) error {
-	if spec.MinKbps <= 0 || spec.MaxKbps < spec.MinKbps {
+	if spec.MinKbps == 0 && spec.MaxKbps == 0 {
 		return nil
 	}
-	out, err := p.R.Run("virsh", "domiflist", DomainName(spec.VMID))
-	if err != nil {
-		return fmt.Errorf("查询域网卡失败: %w", err)
-	}
-	mac := strings.ToLower(MACFromVMID(spec.VMID))
-	tap := ""
-	for _, line := range strings.Split(out, "\n") {
-		f := strings.Fields(line)
-		if len(f) >= 5 && strings.ToLower(f[4]) == mac {
-			tap = f[0]
-			break
-		}
-	}
-	if tap == "" {
-		return fmt.Errorf("未找到 MAC %s 对应的 tap 设备", mac)
-	}
-	q := QoSApplier{R: p.R}
-	if err := q.ApplyQoS(tap, spec.MinKbps, spec.MaxKbps); err != nil {
+	if err := p.SetBandwidth(spec.VMID, spec.domainMAC(), spec.MinKbps, spec.MaxKbps); err != nil {
 		return fmt.Errorf("应用 QoS 失败: %w", err)
 	}
 	return nil
@@ -355,11 +364,6 @@ func xmlEscape(s string) string {
 // 一律经 xmlEscape —— 域 XML 由 virsh define 以 root 解析，注入即宿主级风险（C-03）。
 func buildDomainXML(dom string, spec ProvisionSpec, disk, bridge, emulator, arch string) string {
 	memKiB := spec.MemMB * 1024
-	// MAC 优先用控制面下发的权威值（DB vm_nics.mac），否则按 VMID 推导。
-	mac := spec.MAC
-	if mac == "" {
-		mac = MACFromVMID(spec.VMID)
-	}
 	// cloud-init seed ISO 作为第二块 CDROM 挂载（存在才挂）。
 	seedDisk := ""
 	if seed := filepath.Join(filepath.Dir(disk), "seed.iso"); fileExists(seed) {
@@ -416,7 +420,7 @@ func buildDomainXML(dom string, spec ProvisionSpec, disk, bridge, emulator, arch
 </domain>
 `, xmlEscape(dom), xmlEscape(spec.Name), memKiB, memKiB, spec.VCPUs,
 		xmlEscape(arch), xmlEscape(emulator), xmlEscape(disk), seedDisk,
-		xmlEscape(mac), xmlEscape(bridge))
+		xmlEscape(spec.domainMAC()), xmlEscape(bridge))
 }
 
 // writeCloudInit 生成 NoCloud seed.iso 并放到系统盘同目录（buildDomainXML 按
@@ -449,9 +453,12 @@ func (p *Provisioner) writeCloudInit(spec ProvisionSpec, disk string) error {
 	// 只有 seed 里的 network-config 文件会被 NoCloud 采纳，并生成
 	// /etc/netplan/50-cloud-init.yaml 覆盖 DHCP。
 	networkConfig := ""
-	if spec.PrivateIPv4 != "" {
-		const prefix = "24" // virbr0 默认 /24；与 kvmcloud_core.networks.ipv4_cidr 一致
-		gateway := staticGateway(spec.PrivateIPv4)
+	address, err := spec.staticIPv4()
+	if err != nil {
+		return err
+	}
+	if address.IsValid() {
+		gateway := address.Masked().Addr().Next().String()
 		networkConfig = "network:\n" +
 			"  version: 2\n" +
 			"  ethernets:\n" +
@@ -460,14 +467,12 @@ func (p *Provisioner) writeCloudInit(spec ProvisionSpec, disk string) error {
 			"        name: \"e*\"\n" +
 			"      dhcp4: false\n" +
 			"      dhcp6: false\n" +
-			"      addresses: [" + spec.PrivateIPv4 + "/" + prefix + "]\n"
-		if gateway != "" {
-			networkConfig += "      routes:\n" +
-				"        - to: default\n" +
-				"          via: " + gateway + "\n" +
-				"      nameservers:\n" +
-				"        addresses: [" + gateway + "]\n"
-		}
+			"      addresses: [" + address.String() + "]\n" +
+			"      routes:\n" +
+			"        - to: default\n" +
+			"          via: " + gateway + "\n" +
+			"      nameservers:\n" +
+			"        addresses: [" + gateway + "]\n"
 	}
 	metaData := "instance-id: " + spec.VMID + "\nlocal-hostname: " + spec.Name + "\n"
 
@@ -483,17 +488,6 @@ func (p *Provisioner) writeCloudInit(spec ProvisionSpec, disk string) error {
 		return fmt.Errorf("读取 seed.iso 失败: %w", err)
 	}
 	return os.WriteFile(dst, data, 0o644)
-}
-
-// staticGateway 由私网地址推出同网段的 .1 作为网关（virbr0 约定）。
-// 非法地址返回空串（调用方跳过 routes/nameservers，仅配地址）。
-func staticGateway(ipv4 string) string {
-	ip := net.ParseIP(strings.TrimSpace(ipv4))
-	if ip == nil || ip.To4() == nil {
-		return ""
-	}
-	o := ip.To4()
-	return fmt.Sprintf("%d.%d.%d.1", o[0], o[1], o[2])
 }
 
 // fileExists 判断文件存在（cloud-init seed 挂载判定）。

@@ -15,13 +15,17 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 )
 
 const (
@@ -36,9 +40,9 @@ var (
 	// 镜像规范名（remote_images.name / local_images.name，varchar(128)）。
 	imageRefName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]+$`)
 	// 源根地址：https + 主机 + 以 / 结尾的路径（目录）。
-	baseURL = regexp.MustCompile(`^https://[A-Za-z0-9.:\[\]-]+(/[A-Za-z0-9/_.-]*)$`)
+	baseURL = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*)*/?$`)
 	// 下载域名白名单条目。
-	domainLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
+	domainLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
 
 type CreateImageSourceRequest struct {
@@ -51,30 +55,27 @@ type CreateImageSourceRequest struct {
 	Description      string   `json:"description"` // 可选；预置第三方源在此携带免责声明
 }
 
-// baseURLHost 提取源 URL 的主机段（baseURL 正则保证形态，这里仅切分）。
-func baseURLHost(u string) string {
-	rest := strings.TrimPrefix(u, "https://")
-	if i := strings.IndexByte(rest, '/'); i >= 0 {
-		rest = rest[:i]
+func validSourceDomains(address string, domains []string) bool {
+	u, err := url.Parse(address)
+	if err != nil || !slices.Contains(domains, strings.ToLower(u.Hostname())) {
+		return false
 	}
-	return strings.ToLower(rest)
-}
-
-// forbiddenImageSourceHost 拒绝 IP 字面量形式的私网/保留/元数据地址。
-// 域名形态交给 domain_allowlist + DNS 白名单（Agent 下载时校验）控制；
-// 这里拦的是"直接写 IP 打内网"这一半。
-func forbiddenImageSourceHost(host string) bool {
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	if ip == nil {
-		return false // 域名：非本检查范围
+	if u.Port() != "" {
+		if n, err := strconv.ParseUint(u.Port(), 10, 16); err != nil || n == 0 {
+			return false
+		}
 	}
-	addr, ok := netip.AddrFromSlice(ip.To4())
-	if !ok {
-		return true // IPv6 字面量一律不收（预置源均为 IPv4 域名）
+	for _, domain := range domains {
+		if len(domain) > 253 || net.ParseIP(domain) != nil {
+			return false
+		}
+		for _, label := range strings.Split(domain, ".") {
+			if !domainLabel.MatchString(label) {
+				return false
+			}
+		}
 	}
-	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() ||
-		isCGNATAddr(addr) || isCloudMetadata(addr)
+	return true
 }
 
 // isCGNATAddr 100.64/10。
@@ -102,10 +103,7 @@ func (r CreateImageSourceRequest) valid() bool {
 	if !sourceName.MatchString(r.Name) || !baseURL.MatchString(r.BaseURL) {
 		return false
 	}
-	// SSRF 防护（L-06）：源主机不得指向私网/链路本地/云元数据地址。
-	// 同步 worker 一旦实现，控制面会主动请求该 URL —— 租户可控源指向
-	// 169.254.169.254（云元数据）或内网即变成打内网的跳板。
-	if host := baseURLHost(r.BaseURL); host == "" || forbiddenImageSourceHost(host) {
+	if !validSourceDomains(r.BaseURL, r.DomainAllowlist) {
 		return false
 	}
 	if r.Kind != "domestic" && r.Kind != "overseas" && r.Kind != "custom" {
@@ -117,22 +115,15 @@ func (r CreateImageSourceRequest) valid() bool {
 	if r.EgressBytesLimit < 1 || r.EgressBytesLimit > 1<<50 {
 		return false
 	}
-	// custom 源必须显式声明可下载域名（与 DDL CHECK 一致，空数组在 SQL 侧同样拒绝）。
-	if r.Kind == "custom" && len(r.DomainAllowlist) == 0 {
-		return false
-	}
-	for _, d := range r.DomainAllowlist {
-		if !domainLabel.MatchString(d) {
-			return false
-		}
-	}
 	return len([]rune(r.Description)) <= 512
 }
 
 type UpdateImageSourceRequest struct {
-	Priority        *int     `json:"priority"`
-	State           *string  `json:"state"` // active | disabled
-	DomainAllowlist []string `json:"domain_allowlist"`
+	Priority         *int     `json:"priority"`
+	State            *string  `json:"state"` // active | disabled
+	DomainAllowlist  []string `json:"domain_allowlist"`
+	EgressBytesLimit *int64   `json:"egress_bytes_limit"`
+	Description      *string  `json:"description"`
 }
 
 type PullLocalImageRequest struct {
@@ -214,8 +205,8 @@ func (a *API) CreateImageSource(c *gin.Context) {
 		_, err := exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.image_sources").
 			Columns("id", "tenant_id", "name", "kind", "base_url",
 				"egress_bytes_limit", "domain_allowlist", "priority", "state", "description").
-			Values(sourceID, tenant, request.Name, request.Kind, request.BaseURL,
-				request.EgressBytesLimit, normalizeDomains(request.DomainAllowlist),
+			Values(sourceID, tenant, request.Name, request.Kind, strings.TrimSuffix(request.BaseURL, "/")+"/",
+				request.EgressBytesLimit, pq.Array(request.DomainAllowlist),
 				request.Priority, "active", request.Description))
 		return err
 	}) {
@@ -258,16 +249,25 @@ func (a *API) ListImageSources(c *gin.Context) {
 			return
 		}
 		var id, name, kind, state, description string
-		var priority int
-		var lastSynced sql.NullTime
-		if err := rows.Scan(&id, &name, &kind, &state, &priority, &lastSynced, &description); err != nil {
+		var priority, imageCount, checksumCount int
+		var lastSynced, syncUpdated sql.NullTime
+		var taskID, syncState, syncCode sql.NullString
+		var platform bool
+		if err := rows.Scan(&id, &name, &kind, &state, &priority, &lastSynced, &description, &platform,
+			&imageCount, &checksumCount, &taskID, &syncState, &syncCode, &syncUpdated); err != nil {
 			databaseError(c, err)
 			return
 		}
 		item := gin.H{"id": id, "name": name, "kind": kind, "state": state, "priority": priority,
-			"description": description}
+			"description": description, "platform": platform, "image_count": imageCount, "checksum_count": checksumCount}
 		if lastSynced.Valid {
 			item["last_synced_at"] = lastSynced.Time
+		}
+		if taskID.Valid {
+			item["sync_task_id"], item["sync_state"], item["sync_updated_at"] = taskID.String, syncState.String, syncUpdated.Time
+			if syncCode.Valid {
+				item["sync_error_code"] = syncCode.String
+			}
 		}
 		out = append(out, item)
 	}
@@ -282,9 +282,39 @@ func (a *API) ListImageSources(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"items": out, "request_id": c.GetString(requestIDKey)})
 }
 
+// GetImageSource exposes configuration only to writers of the owning tenant.
+func (a *API) GetImageSource(c *gin.Context) {
+	p, ok := principal(c, "images:write", true)
+	if !ok {
+		return
+	}
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil || id == uuid.Nil {
+		fail(c, http.StatusBadRequest, "invalid_source_id")
+		return
+	}
+	var src CreateImageSourceRequest
+	var domains pq.StringArray
+	if !a.mutateTenantRow(c, p, func(tx *sql.Tx) error {
+		err := row(c.Request.Context(), tx, query.Select("name", "kind", "base_url", "domain_allowlist",
+			"egress_bytes_limit", "priority", "description").From("kvmcloud_core.image_sources").
+			Where(sq.Eq{"id": id.String(), "tenant_id": p.TenantID.String()}),
+			&src.Name, &src.Kind, &src.BaseURL, &domains, &src.EgressBytesLimit, &src.Priority, &src.Description)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errNotFound("image_source_not_found")
+		}
+		return err
+	}) {
+		return
+	}
+	src.DomainAllowlist = domains
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, src)
+}
+
 // UpdateImageSource PUT /api/v1/image-sources/{id}（仅本租户源；平台源由运维管）。
 func (a *API) UpdateImageSource(c *gin.Context) {
-	p, ok := principal(c, "images:write", false)
+	p, ok := principal(c, "images:write", true)
 	if !ok {
 		return
 	}
@@ -305,18 +335,39 @@ func (a *API) UpdateImageSource(c *gin.Context) {
 		fail(c, http.StatusUnprocessableEntity, "invalid_priority")
 		return
 	}
-	var domains any
-	if request.DomainAllowlist != nil {
-		domains = normalizeDomains(request.DomainAllowlist)
+	if request.EgressBytesLimit != nil && (*request.EgressBytesLimit < 1 || *request.EgressBytesLimit > 1<<50) ||
+		request.Description != nil && len([]rune(*request.Description)) > 512 {
+		fail(c, http.StatusUnprocessableEntity, "invalid_image_source")
+		return
 	}
 	var updated bool
 	if !a.mutateTenantRow(c, p, func(tx *sql.Tx) error {
-		result, err := exec(c.Request.Context(), tx, query.Update("kvmcloud_core.image_sources").
+		owned := sq.Eq{"id": sourceID.String(), "tenant_id": p.TenantID.String()}
+		update := query.Update("kvmcloud_core.image_sources").
 			Set("priority", sq.Expr("COALESCE(?, priority)", nullInt(request.Priority))).
 			Set("state", sq.Expr("COALESCE(?, state)", nullStr(request.State))).
-			Set("domain_allowlist", sq.Expr("COALESCE(?, domain_allowlist)", domains)).
-			// RLS 限定本租户；平台级源对租户不可更新（0 行 → 404，不泄露存在性）。
-			Where(sq.Eq{"id": sourceID.String()}))
+			Where(owned)
+		if request.DomainAllowlist != nil {
+			var address string
+			err := row(c.Request.Context(), tx, query.Select("base_url").From("kvmcloud_core.image_sources").Where(owned), &address)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errNotFound("image_source_not_found")
+			}
+			if err != nil {
+				return err
+			}
+			if !validSourceDomains(address, request.DomainAllowlist) {
+				return handlerError{code: "invalid_image_source", status: http.StatusUnprocessableEntity}
+			}
+			update = update.Set("domain_allowlist", pq.Array(request.DomainAllowlist))
+		}
+		if request.EgressBytesLimit != nil {
+			update = update.Set("egress_bytes_limit", *request.EgressBytesLimit)
+		}
+		if request.Description != nil {
+			update = update.Set("description", *request.Description)
+		}
+		result, err := exec(c.Request.Context(), tx, update)
 		updated, err = changed(result, err)
 		return err
 	}) {
@@ -361,7 +412,7 @@ func (a *API) DeleteImageSource(c *gin.Context) {
 // SyncImageSources POST /api/v1/image-sources/{id}/sync
 // 入队 image.source.sync 任务 + outbox 事件；目录抓取与 upsert 由同步 worker 执行。
 func (a *API) SyncImageSources(c *gin.Context) {
-	p, ok := principal(c, "images:write", false)
+	p, ok := principal(c, "images:write", true)
 	if !ok {
 		return
 	}
@@ -371,16 +422,34 @@ func (a *API) SyncImageSources(c *gin.Context) {
 		return
 	}
 	taskID := uuid.New()
+	state := "pending"
 	if !a.mutateTenantRow(c, p, func(tx *sql.Tx) error {
 		// 源必须对调用者可见，否则 404（不泄露存在性）。
 		var id string
 		if err := row(c.Request.Context(), tx, query.Select("id").
 			From("kvmcloud_core.image_sources").
-			Where(sq.Eq{"id": sourceID.String()}).
-			Where("tenant_id IS NULL OR tenant_id = ?", platformTenant(p)), &id); err != nil {
+			Where(sq.Eq{"id": sourceID.String(), "state": "active"}).
+			Where("(tenant_id IS NULL OR tenant_id = ?)", platformTenant(p)), &id); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return errNotFound("image_source_not_found")
 			}
+			return err
+		}
+		// A platform source is shared, but tasks and their status belong to one tenant.
+		ctx := c.Request.Context()
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+			"image.source.sync:"+p.TenantID.String()+":"+id); err != nil {
+			return err
+		}
+		var existing uuid.UUID
+		err := row(ctx, tx, query.Select("id", "state").From("kvmcloud_core.tasks").
+			Where("tenant_id = ? AND kind = 'image.source.sync' AND safe_result->>'image_source_id' = ?", p.TenantID.String(), id).
+			Where("state IN ('pending','running')").OrderBy("created_at DESC", "id DESC").Limit(1), &existing, &state)
+		if err == nil {
+			taskID = existing
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if _, err := exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.tasks").
@@ -390,7 +459,7 @@ func (a *API) SyncImageSources(c *gin.Context) {
 			return err
 		}
 		// 控制面 worker 订阅自己的 subject；node_id 为控制面占位节点（部署时种子）。
-		_, err := exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.outbox_events").
+		_, err = exec(c.Request.Context(), tx, query.Insert("kvmcloud_core.outbox_events").
 			Columns("id", "tenant_id", "task_id", "node_id", "subject", "payload").
 			Values(uuid.NewString(), platformTenant(p), taskID.String(), controlNodeID(),
 				"kvmcloud.commands."+controlNodeID(),
@@ -399,14 +468,30 @@ func (a *API) SyncImageSources(c *gin.Context) {
 	}) {
 		return
 	}
-	acceptedTask(c, taskID)
+	c.Header("Location", "/api/v1/tasks/"+taskID.String())
+	c.JSON(http.StatusAccepted, gin.H{"task_id": taskID, "state": state, "request_id": c.GetString(requestIDKey)})
 }
 
-// ListRemoteImages GET /api/v1/remote-images?source_id=&name=&arch=&format=
+// ListRemoteImages GET /api/v1/remote-images?source_id=&name=&arch=&format=&q=&limit=&offset=
 func (a *API) ListRemoteImages(c *gin.Context) {
 	p, ok := principal(c, "images:read", false)
 	if !ok {
 		return
+	}
+	limit, ok := listLimit(c, listHardLimit)
+	if !ok {
+		return
+	}
+	offset, err := strconv.ParseUint(c.DefaultQuery("offset", "0"), 10, 31)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "invalid_offset")
+		return
+	}
+	if id := c.Query("source_id"); id != "" {
+		if _, err := uuid.Parse(id); err != nil {
+			fail(c, http.StatusBadRequest, "invalid_source_id")
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 	defer cancel()
@@ -416,8 +501,12 @@ func (a *API) ListRemoteImages(c *gin.Context) {
 		return
 	}
 	defer tx.Rollback()
-	sqlText, args, err := listRemoteImagesSQL(p.TenantID,
-		c.Query("source_id"), c.Query("name"), c.Query("arch"), c.Query("format"))
+	catalog := remoteImagesQuery(p.TenantID,
+		c.Query("source_id"), c.Query("name"), c.Query("arch"), c.Query("format"),
+		strings.TrimSpace(c.Query("q")))
+	sqlText, args, err := catalog.Columns("r.id", "r.name", "r.version", "r.arch", "r.format", "r.size_bytes",
+		"r.sha256", "s.id", "s.name", "count(*) OVER ()").
+		OrderBy("r.name", "r.version DESC", "s.priority", "r.id").Limit(uint64(limit)).Offset(offset).ToSql()
 	if err != nil {
 		databaseError(c, err)
 		return
@@ -428,21 +517,18 @@ func (a *API) ListRemoteImages(c *gin.Context) {
 		return
 	}
 	defer rows.Close()
-	count := 0
+	total := 0
 	out := make([]gin.H, 0, 32)
 	for rows.Next() {
-		if count++; count > listHardLimit {
-			fail(c, http.StatusBadRequest, "too_many_results")
-			return
-		}
-		var id, name, version, arch, format string
+		var id, name, version, arch, format, sourceID, sourceName string
 		var size sql.NullInt64
 		var sha sql.NullString
-		if err := rows.Scan(&id, &name, &version, &arch, &format, &size, &sha); err != nil {
+		if err := rows.Scan(&id, &name, &version, &arch, &format, &size, &sha, &sourceID, &sourceName, &total); err != nil {
 			databaseError(c, err)
 			return
 		}
-		item := gin.H{"id": id, "name": name, "version": version, "arch": arch, "format": format}
+		item := gin.H{"id": id, "name": name, "version": version, "arch": arch, "format": format,
+			"source_id": sourceID, "source_name": sourceName}
 		if size.Valid {
 			item["size_bytes"] = size.Int64
 		}
@@ -455,15 +541,22 @@ func (a *API) ListRemoteImages(c *gin.Context) {
 		databaseError(c, err)
 		return
 	}
+	// 目录缩小导致翻到空页时，没有行可以携带窗口计数。
+	if offset > 0 && len(out) == 0 {
+		if err := row(ctx, tx, catalog.Column("count(*)"), &total); err != nil {
+			databaseError(c, err)
+			return
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		databaseError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"items": out, "request_id": c.GetString(requestIDKey)})
+	c.JSON(http.StatusOK, gin.H{"items": out, "total": total, "request_id": c.GetString(requestIDKey)})
 }
 
 // PullLocalImage POST /api/v1/local-images/pull
-// 按远端镜像发起本地拉取；同名活跃拉取幂等返回既有任务。
+// 同一节点的相同远端镜像和系统类型可复用既有任务。
 func (a *API) PullLocalImage(c *gin.Context) {
 	p, ok := principal(c, "images:write", false)
 	if !ok {
@@ -494,17 +587,21 @@ func (a *API) PullLocalImage(c *gin.Context) {
 		}
 		// 远端镜像必须对调用者可见（平台源或本租户源），否则 404 不泄露存在性。
 		var remoteID, sourceID, name string
-		err = row(c.Request.Context(), tx, query.Select("r.id", "r.source_id", "r.name").
+		var sha sql.NullString
+		err = row(c.Request.Context(), tx, query.Select("r.id", "r.source_id", "r.name", "r.sha256").
 			From("kvmcloud_core.remote_images r").
 			Join("kvmcloud_core.image_sources s ON s.id = r.source_id").
-			Where(sq.Eq{"r.id": request.RemoteImageID.String()}).
-			Where("s.tenant_id IS NULL OR s.tenant_id = ?", platformTenant(p)),
-			&remoteID, &sourceID, &name)
+			Where(sq.Eq{"r.id": request.RemoteImageID.String(), "s.state": "active"}).
+			Where("(s.tenant_id IS NULL OR s.tenant_id = ?)", platformTenant(p)),
+			&remoteID, &sourceID, &name, &sha)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errNotFound("remote_image_not_found")
 		}
 		if err != nil {
 			return err
+		}
+		if !validSHA256(sha.String) {
+			return handlerError{status: http.StatusConflict, code: "image_checksum_missing"}
 		}
 		var nodeID string
 		nodeQuery := query.Select("id").From("kvmcloud_core.nodes").
@@ -525,24 +622,26 @@ func (a *API) PullLocalImage(c *gin.Context) {
 		if err != nil {
 			return err
 		}
-		// 同名活跃拉取幂等：活跃唯一索引挡并发，这里返回既有记录。
-		var existing, existingNode string
-		err = row(c.Request.Context(), tx, query.Select("id", "COALESCE(node_id::text, '')").
+		var existing, existingRemote, existingOS string
+		err = row(c.Request.Context(), tx, query.Select("id", "remote_image_id", "os_type").
 			From("kvmcloud_core.local_images").
 			Where(sq.Eq{"name": name, "node_id": nodeID}).
 			Where("tenant_id IS NOT DISTINCT FROM ?", nullableText(tenantID)).
-			Where("pull_state NOT IN ('failed','retired')"), &existing, &existingNode)
+			Where("pull_state NOT IN ('failed','retired')"), &existing, &existingRemote, &existingOS)
 		if err == nil {
-			if existingNode == "" {
-				return handlerError{status: http.StatusConflict, code: "image_node_unavailable"}
+			if existingRemote != remoteID || existingOS != request.OSType {
+				return handlerError{status: http.StatusConflict, code: "image_name_conflict"}
 			}
 			var existingTask string
 			if err = row(c.Request.Context(), tx, query.Select("id").
 				From("kvmcloud_core.tasks").
 				Where(sq.Eq{"kind": []string{"image.pull", "vm.create"}}).
 				Where("safe_result->>'local_image_id' = ?", existing).
-				Where("state IN ('pending','running','succeeded','failed','unknown')").
+				Where("state IN ('pending','running','succeeded')").
 				OrderBy("created_at DESC").Limit(1), &existingTask); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return handlerError{status: http.StatusConflict, code: "image_already_exists"}
+				}
 				return err
 			}
 			taskID, err = uuid.Parse(existingTask)
@@ -551,29 +650,21 @@ func (a *API) PullLocalImage(c *gin.Context) {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		// 复活既有的失败记录（重试路径）。
-		//
-		// 坑（v1.1.1）：local_images 上有唯一约束
-		// (tenant_id, source_id, remote_image_id)，它**不排除 failed 行**。
-		// 因此一旦某镜像拉取失败，同一镜像就再也插不进去 → pull 恒返回
-		// 409 resource_conflict，连"重新拉一次"这种最基本的运维动作都做不了。
-		// 这里先查 latest failed 行，命中就把它复位为 pending（换节点时同步 node_id）。
+		// 仅复用当前节点的失败记录；换节点时保留原节点的历史，不改写归属。
 		localImageID := uuid.NewString()
 		var failedID string
 		failedErr := row(c.Request.Context(), tx, query.Select("id").
 			From("kvmcloud_core.local_images").
-			Where(sq.Eq{"source_id": sourceID, "remote_image_id": remoteID}).
+			Where(sq.Eq{"source_id": sourceID, "remote_image_id": remoteID, "node_id": nodeID}).
 			Where("tenant_id IS NOT DISTINCT FROM ?", nullableText(tenantID)).
 			Where(sq.Eq{"pull_state": "failed"}).
-			OrderBy("updated_at DESC").Limit(1), &failedID)
+			OrderBy("updated_at DESC").Limit(1).Suffix("FOR UPDATE"), &failedID)
 		switch {
 		case failedErr == nil:
 			localImageID = failedID
 			if _, err = exec(c.Request.Context(), tx, query.Update("kvmcloud_core.local_images").
 				Set("pull_state", "pending").
 				Set("error_code", nil).
-				Set("node_id", nodeID).
-				Set("name", name).
 				Set("os_type", request.OSType).
 				Set("updated_at", sq.Expr("now()")).
 				Where(sq.Eq{"id": failedID})); err != nil {
@@ -642,13 +733,21 @@ func (a *API) ListLocalImages(c *gin.Context) {
 			return
 		}
 		var id, name, osType, pullState string
-		var nodeID sql.NullString
+		var remoteID, sourceID string
+		var nodeID, errorCode sql.NullString
+		var updated time.Time
+		var platform bool
 		var size sql.NullInt64
-		if err := rows.Scan(&id, &name, &osType, &pullState, &size, &nodeID); err != nil {
+		if err := rows.Scan(&id, &name, &osType, &pullState, &size, &nodeID, &remoteID, &sourceID,
+			&errorCode, &updated, &platform); err != nil {
 			databaseError(c, err)
 			return
 		}
-		item := gin.H{"id": id, "name": name, "os_type": osType, "pull_state": pullState}
+		item := gin.H{"id": id, "name": name, "os_type": osType, "pull_state": pullState,
+			"remote_image_id": remoteID, "source_id": sourceID, "updated_at": updated, "platform": platform}
+		if errorCode.Valid {
+			item["error_code"] = errorCode.String
+		}
 		if nodeID.Valid {
 			item["node_id"] = nodeID.String
 		}
@@ -671,29 +770,40 @@ func (a *API) ListLocalImages(c *gin.Context) {
 // ---------------- SQL 组装（全部参数绑定） -------------------------------------
 
 func listImageSourcesSQL(tenant uuid.UUID, kind, state string) (string, []any, error) {
-	b := query.Select("id", "name", "kind", "state", "priority", "last_synced_at", "description").
-		From("kvmcloud_core.image_sources").
-		Where("tenant_id IS NULL OR tenant_id = ?", tenant.String())
+	b := query.Select("s.id", "s.name", "s.kind", "s.state", "s.priority",
+		"GREATEST(s.last_synced_at, c.last_seen)", "s.description", "s.tenant_id IS NULL",
+		"COALESCE(c.images, 0)", "COALESCE(c.checksums, 0)", "t.id", "t.state", "t.error_code", "t.updated_at").
+		From("kvmcloud_core.image_sources s").
+		LeftJoin(`(SELECT r.source_id, max(r.last_seen_at) AS last_seen, count(*) AS images, count(r.sha256) AS checksums
+			FROM kvmcloud_core.remote_images r GROUP BY r.source_id) c ON c.source_id = s.id`).
+		LeftJoin(`LATERAL (SELECT id, state, error_code, updated_at FROM kvmcloud_core.tasks
+			WHERE tenant_id = ? AND kind = 'image.source.sync' AND safe_result->>'image_source_id' = s.id::text
+			ORDER BY created_at DESC, id DESC LIMIT 1) t ON true`, tenant.String()).
+		Where("(s.tenant_id IS NULL OR s.tenant_id = ?)", tenant.String())
 	if kind != "" {
-		b = b.Where(sq.Eq{"kind": kind})
+		b = b.Where(sq.Eq{"s.kind": kind})
 	}
 	if state != "" {
-		b = b.Where(sq.Eq{"state": state})
+		b = b.Where(sq.Eq{"s.state": state})
 	}
-	b = b.OrderBy("priority", "name").Limit(200)
+	b = b.OrderBy("s.priority", "s.name", "s.id").Limit(200)
 	return b.ToSql()
 }
 
-func listRemoteImagesSQL(tenant uuid.UUID, sourceID, name, arch, format string) (string, []any, error) {
-	b := query.Select("r.id", "r.name", "r.version", "r.arch", "r.format", "r.size_bytes", "r.sha256").
+func remoteImagesQuery(tenant uuid.UUID, sourceID, name, arch, format, search string) sq.SelectBuilder {
+	b := query.Select().
 		From("kvmcloud_core.remote_images r").
 		Join("kvmcloud_core.image_sources s ON s.id = r.source_id").
-		Where("s.tenant_id IS NULL OR s.tenant_id = ?", tenant.String())
+		Where("(s.tenant_id IS NULL OR s.tenant_id = ?)", tenant.String()).
+		Where("s.state = 'active'")
 	if sourceID != "" {
 		b = b.Where(sq.Eq{"s.id": sourceID})
 	}
 	if name != "" {
 		b = b.Where(sq.Like{"r.name": name + "%"})
+	}
+	if search != "" {
+		b = b.Where("strpos(lower(r.name || ' ' || r.version || ' ' || s.name), lower(?)) > 0", search)
 	}
 	if arch != "" {
 		b = b.Where(sq.Eq{"r.arch": arch})
@@ -701,18 +811,18 @@ func listRemoteImagesSQL(tenant uuid.UUID, sourceID, name, arch, format string) 
 	if format != "" {
 		b = b.Where(sq.Eq{"r.format": format})
 	}
-	b = b.OrderBy("r.name", "r.version").Limit(listHardLimit)
-	return b.ToSql()
+	return b
 }
 
 func listLocalImagesSQL(tenant uuid.UUID, state string) (string, []any, error) {
-	b := query.Select("id", "name", "os_type", "pull_state", "size_bytes", "node_id::text").
+	b := query.Select("id", "name", "os_type", "pull_state", "size_bytes", "node_id::text",
+		"remote_image_id", "source_id", "error_code", "updated_at", "tenant_id IS NULL").
 		From("kvmcloud_core.local_images").
-		Where("tenant_id IS NULL OR tenant_id = ?", tenant.String())
+		Where("(tenant_id IS NULL OR tenant_id = ?)", tenant.String())
 	if state != "" {
 		b = b.Where(sq.Eq{"pull_state": state})
 	}
-	b = b.OrderBy("id").Limit(listHardLimit)
+	b = b.OrderBy("updated_at DESC", "id").Limit(listHardLimit)
 	return b.ToSql()
 }
 
@@ -759,31 +869,6 @@ func nullStr(s *string) any {
 		return nil
 	}
 	return *s
-}
-
-// normalizeDomains 域名数组 → postgres 数组字面量；空切片 → NULL（COALESCE 保留旧值）。
-func normalizeDomains(domains []string) any {
-	clean := make([]string, 0, len(domains))
-	for _, d := range domains {
-		if domainLabel.MatchString(d) {
-			clean = append(clean, d)
-		}
-	}
-	if len(clean) == 0 {
-		return nil
-	}
-	return "{" + joinQuoted(clean) + "}"
-}
-
-func joinQuoted(items []string) string {
-	out := ""
-	for i, item := range items {
-		if i > 0 {
-			out += ","
-		}
-		out += item
-	}
-	return out
 }
 
 // uuidText uuid.UUID → 文本（零值返回空串，调用方配 nullableText 转 NULL）。

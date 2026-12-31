@@ -4,6 +4,7 @@ package coreapi
 // 幂等）。沿用 sqlScript 脚本驱动——只断言语句顺序与归属校验，不模拟 PG 并发。
 
 import (
+	"context"
 	"database/sql/driver"
 	"encoding/json"
 	"net/http"
@@ -200,6 +201,143 @@ func TestAgentCommandsReport_TerminalTaskIdempotent(t *testing.T) {
 		"/api/v1/agent/commands/report?hostname=node-01", body, "")
 	if response.Code != http.StatusOK || script.commits != 2 {
 		t.Fatalf("status=%d commits=%d", response.Code, script.commits)
+	}
+}
+
+func natTransitionStep(t *testing.T, from, to string) sqlStep {
+	t.Helper()
+	return sqlStep{
+		contains: "WHERE state = $2 AND public_ip_id IN (SELECT id FROM kvmcloud_core.public_ips WHERE gateway_node_id = $3)",
+		check: func(args []driver.NamedValue) {
+			if len(args) != 3 || args[0].Value != to || args[1].Value != from || args[2].Value != testCoreNode.String() {
+				t.Errorf("unexpected NAT transition %s -> %s: %v", from, to, args)
+			}
+		},
+	}
+}
+
+func TestAgentCommandsReport_PurgeReleasesLedgerBeforeAddresses(t *testing.T) {
+	const pool = "55555555-6666-4777-8888-999999999999"
+	checkLedger := func(args []driver.NamedValue) {
+		if len(args) != 5 || args[0].Value != int64(2) || args[1].Value != int64(2048) ||
+			args[2].Value != int64(40) || args[3].Value != int64(1000) {
+			t.Errorf("unexpected released resources: %v", args)
+		}
+	}
+	a, script, _ := testAPI(t, []sqlStep{
+		{contains: "UPDATE kvmcloud_core.outbox_events", affected: 1},
+		{contains: "set_config('app.node_id'"},
+		{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.purge", testVM.String(), testTenant.String()}}},
+		{contains: "set_config('app.tenant_id'"},
+		{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
+		natTransitionStep(t, "pending", "active"),
+		natTransitionStep(t, "deleting", "deleted"),
+		{query: true, contains: "FOR UPDATE", rows: [][]driver.Value{{testCoreNode.String(), int64(2), int64(2048), int64(40)}}},
+		{query: true, contains: "resource_reservations", rows: [][]driver.Value{{true}}},
+		{query: true, contains: "GROUP BY bp.shared_pool_id", rows: [][]driver.Value{{pool, int64(1000)}}},
+		{query: true, contains: "sum(bp.min_kbps)", rows: [][]driver.Value{{int64(1000)}}},
+		{query: true, contains: "GROUP BY bl.pool_id", rows: [][]driver.Value{{pool, int64(250)}}},
+		{contains: "UPDATE kvmcloud_core.bandwidth_leases"},
+		{contains: "UPDATE kvmcloud_core.shared_bandwidth_pools", affected: 1, check: func(args []driver.NamedValue) {
+			if len(args) != 4 || args[0].Value != int64(1000) || args[1].Value != int64(250) ||
+				args[2].Value != pool || args[3].Value != testTenant.String() {
+				t.Errorf("unexpected pool refund: %v", args)
+			}
+		}},
+		{contains: "UPDATE kvmcloud_core.bandwidth_policies"},
+		{contains: "SET vm_id = $1, state = CASE WHEN state = 'attached' THEN 'available' ELSE state END", check: func(args []driver.NamedValue) {
+			if len(args) != 6 || args[0].Value != nil || args[1].Value != testCoreNode.String() ||
+				args[2].Value != "data" || args[3].Value != testTenant.String() || args[4].Value != testVM.String() ||
+				args[5].Value != "deleted" {
+				t.Errorf("unexpected data volume detach: %v", args)
+			}
+		}},
+		{contains: "AND backend_ref = id::text AND state <> $7", check: func(args []driver.NamedValue) {
+			if len(args) != 7 || args[0].Value != "deleted" || args[1].Value != "qcow2" ||
+				args[2].Value != testCoreNode.String() || args[3].Value != "root" || args[4].Value != testTenant.String() ||
+				args[5].Value != testVM.String() || args[6].Value != "deleted" {
+				t.Errorf("incorrect managed root release: %v", args)
+			}
+		}},
+		{contains: "AND backend_ref = id::text)", check: func(args []driver.NamedValue) {
+			if len(args) != 8 || args[0].Value != "deleted" || args[1].Value != testTenant.String() ||
+				args[2].Value != "deleted" || args[3].Value != "qcow2" || args[4].Value != testCoreNode.String() ||
+				args[5].Value != "root" || args[6].Value != testTenant.String() || args[7].Value != testVM.String() {
+				t.Errorf("incorrect managed snapshot release: %v", args)
+			}
+		}},
+		{contains: "UPDATE kvmcloud_core.resource_reservations"},
+		{contains: "UPDATE kvmcloud_core.nodes", affected: 1, check: checkLedger},
+		{contains: "UPDATE kvmcloud_core.tenant_quotas", affected: 1, check: checkLedger},
+		{contains: "UPDATE kvmcloud_core.vm_nics SET private_ipv4 = $1, private_ipv6 = $2", check: func(args []driver.NamedValue) {
+			if len(args) != 4 || args[0].Value != nil || args[1].Value != nil ||
+				args[2].Value != testTenant.String() || args[3].Value != testVM.String() {
+				t.Errorf("unexpected address release: %v", args)
+			}
+		}},
+		{contains: "UPDATE kvmcloud_core.vms", affected: 1},
+	})
+	if err := a.AgentCommandReport(context.Background(), testCoreNode, testEvent, testTask, true, false, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if script.commits != 1 || script.aborts != 0 {
+		t.Fatalf("purge must commit atomically: %+v", script)
+	}
+}
+
+func TestAgentCommandsReport_RestorePowerState(t *testing.T) {
+	for _, tc := range []struct {
+		name, reported, want string
+		ok                   bool
+	}{
+		{"running", "running", "running", true},
+		{"stopped", "stopped", "stopped", true},
+		{"failed", "", "deleted", false},
+		{"invalid state", "deleted", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := []sqlStep{
+				{contains: "UPDATE kvmcloud_core.outbox_events", affected: 1},
+				{contains: "set_config('app.node_id'"},
+				{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.restore", testVM.String(), testTenant.String()}}},
+				{contains: "set_config('app.tenant_id'"},
+				{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
+			}
+			if tc.want != "" {
+				steps = append(steps, sqlStep{contains: "UPDATE kvmcloud_core.vms", affected: 1, check: func(args []driver.NamedValue) {
+					if args[0].Value != tc.want || args[len(args)-1].Value != "restoring" {
+						t.Errorf("unexpected state transition: %v", args)
+					}
+				}})
+			}
+			a, script, _ := testAPI(t, steps)
+			err := a.AgentCommandReport(context.Background(), testCoreNode, testEvent, testTask, tc.ok, false, "", tc.reported)
+			if tc.want == "" {
+				if err == nil || script.aborts != 1 {
+					t.Fatalf("invalid state must roll back: %v", err)
+				}
+			} else if err != nil || script.commits != 1 {
+				t.Fatalf("restore acknowledgement did not commit: %v", err)
+			}
+		})
+	}
+}
+
+func TestAgentCommandsReport_FailedPurgeRetainsReservations(t *testing.T) {
+	a, _, _ := testAPI(t, []sqlStep{
+		{contains: "UPDATE kvmcloud_core.outbox_events", affected: 1},
+		{contains: "set_config('app.node_id'"},
+		{query: true, contains: "kvmcloud_core.tasks", rows: [][]driver.Value{{"vm.purge", testVM.String(), testTenant.String()}}},
+		{contains: "set_config('app.tenant_id'"},
+		{contains: "UPDATE kvmcloud_core.tasks", affected: 1},
+		{contains: "SET state = $1, updated_at = now() WHERE", affected: 1, check: func(args []driver.NamedValue) {
+			if args[0].Value != "deleted" {
+				t.Errorf("purge failure did not retain the expired VM: %v", args)
+			}
+		}},
+	})
+	if err := a.AgentCommandReport(context.Background(), testCoreNode, testEvent, testTask, false, false, "purge_failed", ""); err != nil {
+		t.Fatal(err)
 	}
 }
 

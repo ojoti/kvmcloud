@@ -4,8 +4,8 @@ package agentlib
 //（internal/coreapi/agent_commands.go），payload 全部为 ID/枚举/整数/URL 形态。
 //
 // 重装语义（保留 IP 与账本，系统盘由镜像重建）：
-//	前置校验（shut off）→ dumpxml 留档 → undefine → 旧盘备份（.bak）
-//	→ 镜像就绪（ImagePipeline：下载/校验/转换，幂等）→ 新 qcow2（backing file）
+//	前置校验（shut off、无快照）→ dumpxml 留档 → 镜像就绪
+//	→ undefine → 旧盘备份（.bak）→ 新 qcow2（backing file）
 //	→ re-define 原 XML → 保持 stopped；成功后清理备份，失败原路恢复。
 //
 // 幂等性：重跑 = 再次重建盘（语义安全）；镜像 Prepare 产物已存在即跳过下载。
@@ -47,37 +47,59 @@ const reinstallBackupSuffix = ".bak"
 
 // Reinstall 重装系统盘；成功返回时域已重新定义且处于 stopped 状态。
 func (p *Provisioner) Reinstall(spec ReinstallSpec, img *ImagePipeline) error {
-	if spec.VMID == "" {
-		return fmt.Errorf("vm_id 缺失")
+	if p.R == nil || p.DataDir == "" || !uuidRE.MatchString(spec.VMID) || spec.VMID != strings.ToLower(spec.VMID) {
+		return fmt.Errorf("reinstall_payload_invalid")
 	}
 	if !spec.Image.Ready || (spec.Image.URL == "" && spec.Image.PoolRef == "") {
 		return fmt.Errorf("reinstall_image_unavailable")
 	}
 	dom := DomainName(spec.VMID)
-	vmDir := filepath.Join(p.DataDir, "vms", spec.VMID)
+	vmDir, exists, err := p.vmDataDir(spec.VMID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("managed_vm_directory_missing")
+	}
 	disk := filepath.Join(vmDir, "disk.qcow2")
 	backup := disk + reinstallBackupSuffix
 	xmlFile := filepath.Join(vmDir, "domain.xml")
+	// 进程可能在旧盘移走后中断。无法辨别哪份磁盘有效时，保留现场。
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		return fmt.Errorf("reinstall_backup_pending")
+	}
+	if info, err := os.Lstat(disk); err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("managed_root_disk_unavailable")
+	}
+	xmlInfo, xmlErr := os.Lstat(xmlFile)
+	if !os.IsNotExist(xmlErr) && (xmlErr != nil || !xmlInfo.Mode().IsRegular()) {
+		return fmt.Errorf("managed_domain_xml_unavailable")
+	}
 
 	// 1) 前置：必须 shut off（running/idle → 控制面状态机未收敛，拒绝执行）。
 	stateOut, stateErr := p.R.Run("virsh", "domstate", dom)
 	if stateErr != nil {
-		// 域缺失：上次重试可能在 undefine 后中断——若留档 XML 存在则继续换盘。
-		if _, statErr := os.Stat(xmlFile); statErr != nil {
+		// 上次可能在 undefine 后中断，必须确认域确实不存在，不能把查询失败视为关机。
+		listed, listErr := libvirtDomainListed(p.R, dom)
+		if xmlErr != nil || listErr != nil || listed {
 			return fmt.Errorf("查询域状态失败: %w", stateErr)
 		}
-	} else if !strings.Contains(strings.ToLower(stateOut), "shut off") {
-		return fmt.Errorf("vm_not_stopped: %s", strings.TrimSpace(stateOut))
+	} else if !strings.EqualFold(strings.TrimSpace(stateOut), "shut off") {
+		return fmt.Errorf("vm_not_stopped")
+	}
+	snapshots, err := p.rootDiskSnapshots(disk)
+	if err != nil {
+		return err
+	}
+	if len(snapshots) != 0 {
+		return fmt.Errorf("root_snapshots_exist")
 	}
 
 	// 2) 留档域配置（幂等重试时复用上次 dumpxml）。
-	if _, err := os.Stat(xmlFile); err != nil {
+	if os.IsNotExist(xmlErr) {
 		out, err := p.R.Run("virsh", "dumpxml", dom)
 		if err != nil {
 			return fmt.Errorf("导出域配置失败: %w", err)
-		}
-		if err := os.MkdirAll(vmDir, 0o755); err != nil {
-			return fmt.Errorf("创建数据目录失败: %w", err)
 		}
 		if err := os.WriteFile(xmlFile, []byte(out), 0o600); err != nil {
 			return fmt.Errorf("保存域配置失败: %w", err)
@@ -108,46 +130,60 @@ func (p *Provisioner) Reinstall(spec ReinstallSpec, img *ImagePipeline) error {
 	} else {
 		// 共享镜像池引用：storage_ref 的 "images/<uuid>.qcow2" 相对 Agent 数据根
 		// 目录（与 ImagePipeline 的 DataDir/images 池同根），仅允许池内相对路径。
-		clean := filepath.Clean(spec.Image.PoolRef)
-		if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
-			return fmt.Errorf("reinstall_image_unavailable: pool_ref 非法 %q", spec.Image.PoolRef)
+		parts := strings.Split(filepath.ToSlash(spec.Image.PoolRef), "/")
+		if len(parts) != 2 || parts[0] != "images" || !strings.HasSuffix(parts[1], ".qcow2") {
+			return fmt.Errorf("reinstall_image_unavailable")
 		}
-		imagePath = filepath.Join(p.DataDir, clean)
-		if _, err := os.Stat(imagePath); err != nil {
-			return fmt.Errorf("reinstall_image_unavailable: 共享池镜像缺失 %q", spec.Image.PoolRef)
+		pool := filepath.Join(p.DataDir, "images")
+		if info, err := os.Lstat(pool); err != nil || !info.IsDir() {
+			return fmt.Errorf("reinstall_image_unavailable")
+		}
+		imagePath = filepath.Join(pool, parts[1])
+		if info, err := os.Lstat(imagePath); err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("reinstall_image_unavailable")
 		}
 	}
 
 	// 4) undefine + 换盘：任何失败原路恢复（备份盘回移 + re-define 留档 XML）。
-	// 幂等重试场景：dom 可能在上次中断时已被 undefine——留档 XML 存在即容忍
-	// "domain not found"，继续换盘。
-	if _, err := p.R.Run("virsh", "undefine", dom); err != nil && stateErr == nil {
-		return fmt.Errorf("取消域定义失败: %w", err)
-	}
-	restore := func() {
-		_, _ = p.R.Run("virsh", "define", xmlFile) // 尽力恢复域定义
-	}
-	_ = os.Remove(backup)
-	if err := os.Rename(disk, backup); err != nil {
-		if _, statErr := os.Stat(disk); statErr != nil {
-			return fmt.Errorf("系统盘缺失且无旧盘可备份: %w", statErr)
+	if stateErr == nil {
+		if _, err := p.R.Run("virsh", "undefine", dom); err != nil {
+			return fmt.Errorf("取消域定义失败: %w", err)
 		}
-		restore()
-		return fmt.Errorf("备份旧系统盘失败: %w", err)
 	}
+	backedUp := false
+	restore := func(cause error) error {
+		if backedUp {
+			if err := os.Rename(backup, disk); err != nil {
+				// 旧盘仍留在 .bak，不能将未完成的新盘重新挂回。
+				return fmt.Errorf("reinstall_backup_pending")
+			}
+		}
+		if _, err := p.R.Run("virsh", "define", xmlFile); err != nil {
+			return fmt.Errorf("reinstall_domain_restore_failed")
+		}
+		return cause
+	}
+	// 镜像准备可能耗时很长；运行中的域即便 undefine 成功也可能仍为 transient。
+	listed, err := libvirtDomainListed(p.R, dom)
+	if err != nil || listed {
+		return restore(fmt.Errorf("vm_not_stopped"))
+	}
+	if err := os.Rename(disk, backup); err != nil {
+		return restore(fmt.Errorf("备份旧系统盘失败: %w", err))
+	}
+	backedUp = true
 	args := []string{"create", "-f", "qcow2", "-F", "qcow2", "-b", imagePath, disk}
 	if spec.RootDiskGIB > 0 {
 		args = append(args, fmt.Sprintf("%dG", spec.RootDiskGIB))
 	}
 	if _, err := p.R.Run("qemu-img", args...); err != nil {
-		_ = os.Rename(backup, disk)
-		restore()
-		return fmt.Errorf("创建新系统盘失败: %w", err)
+		return restore(fmt.Errorf("创建新系统盘失败: %w", err))
+	}
+	if info, err := os.Lstat(disk); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return restore(fmt.Errorf("managed_root_disk_unavailable"))
 	}
 	if _, err := p.R.Run("virsh", "define", xmlFile); err != nil {
-		_ = os.Rename(backup, disk)
-		restore()
-		return fmt.Errorf("重新定义域失败: %w", err)
+		return restore(fmt.Errorf("重新定义域失败: %w", err))
 	}
 	_ = os.Remove(backup) // 成功：清理旧盘备份
 	return nil

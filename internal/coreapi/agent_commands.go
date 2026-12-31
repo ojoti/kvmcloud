@@ -23,6 +23,7 @@ package coreapi
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,35 +44,8 @@ const commandLease = 30 * time.Minute
 // commandClaimLimit 单次领取上限（Agent 侧串行执行，批小轮询勤）。
 const commandClaimLimit = 8
 
-const enqueueExpiredVMPurgesSQL = `
-WITH candidates AS MATERIALIZED (
-    SELECT v.id, v.tenant_id, v.node_id
-    FROM kvmcloud_core.vms v
-    WHERE v.node_id = $1 AND v.state = 'deleted' AND v.purge_after <= now()
-      AND NOT EXISTS (
-          SELECT 1 FROM kvmcloud_core.tasks t
-          WHERE t.vm_id = v.id AND t.state IN ('pending','running','unknown')
-      )
-    ORDER BY v.purge_after, v.id
-    LIMIT $2
-    FOR UPDATE OF v SKIP LOCKED
-), transitioned AS (
-    UPDATE kvmcloud_core.vms v
-    SET state = 'purging', desired_version = desired_version + 1, updated_at = now()
-    FROM candidates c
-    WHERE v.id = c.id AND v.state = 'deleted' AND v.purge_after <= now()
-    RETURNING v.id, v.tenant_id, v.node_id
-), created_tasks AS (
-    INSERT INTO kvmcloud_core.tasks (id, tenant_id, vm_id, node_id, kind)
-    SELECT gen_random_uuid(), tenant_id, id, node_id, 'vm.purge'
-    FROM transitioned
-    RETURNING id, tenant_id, vm_id, node_id
-)
-INSERT INTO kvmcloud_core.outbox_events (id, tenant_id, task_id, node_id, subject, payload)
-SELECT gen_random_uuid(), tenant_id, id, node_id,
-       'kvmcloud.commands.' || node_id::text, jsonb_build_object('vm_id', vm_id)
-FROM created_tasks
-RETURNING id`
+//go:embed enqueue_vm_purges.sql
+var enqueueExpiredVMPurgesSQL string
 
 func enqueueExpiredVMPurges(ctx context.Context, tx *sql.Tx, nodeID uuid.UUID) error {
 	rows, err := tx.QueryContext(ctx, enqueueExpiredVMPurgesSQL, nodeID.String(), commandClaimLimit)
@@ -289,7 +263,8 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 		}
 		if kind == "vm.reinstall" && vmUUID != uuid.Nil {
 			if err = row(ctx, tx, query.Select("root_disk_gib").From("kvmcloud_core.vms").
-				Where(sq.Eq{"id": vmUUID.String()}), &rootDiskGib); err != nil &&
+				Where(sq.Eq{"id": vmUUID.String(), "tenant_id": ev.tenantID.String(), "node_id": nodeID.String(),
+					"state": "stopped"}), &rootDiskGib); err != nil &&
 				!errors.Is(err, sql.ErrNoRows) {
 				return nil, err
 			}
@@ -365,21 +340,27 @@ func (a *API) AgentClaimCommands(ctx context.Context, nodeID uuid.UUID, limit in
 // 解析不到可执行来源时返回原 payload（Agent 侧以 reinstall_image_unavailable
 // 确定性失败），不阻塞队列。
 //
-// v0.9.6（M-10）：镜像查询显式带租户条件（tenant_id = 平台租户 OR 本租户）——
-// 原实现只按 name 匹配且依赖"连接角色恰好被 RLS 挡住"这一偶然性；换
-// worker/BYPASSRLS 连接时，租户 A 的重装可能命中租户 B 的同名镜像（跨租户
-// 读到对方镜像内容）。local_images 是平台级表（无租户 RLS），必须应用层过滤。
+// 新任务只解析已选定的节点镜像，旧任务兼容按名称查找。两种路径都显式限定租户。
 func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []byte,
 	rootDiskGib sql.NullInt64, tenantID string, nodeID uuid.UUID) ([]byte, error) {
-	var body struct {
-		ImageID         string `json:"image_id"`
-		ImageSourceName string `json:"image_source_name"`
-	}
-	if err := json.Unmarshal(payload, &body); err != nil {
+	var body reinstallCommand
+	if !rootDiskGib.Valid || rootDiskGib.Int64 <= 0 || json.Unmarshal(payload, &body) != nil {
 		return payload, nil // 非 JSON/旧格式：原样下发，Agent 侧报参数错误
 	}
 	var ref imageRef
 	switch {
+	case body.LocalImageID != "":
+		err := row(ctx, tx, query.Select("storage_ref", "os_type").From("kvmcloud_core.local_images").
+			Where(sq.Eq{"id": body.LocalImageID, "name": body.ImageSourceName,
+				"node_id": nodeID.String(), "pull_state": "available"}).
+			Where(sq.Or{sq.Eq{"tenant_id": nil}, sq.Eq{"tenant_id": tenantID}}).
+			Where("storage_ref IS NOT NULL AND size_bytes IS NOT NULL"), &ref.PoolRef, &ref.OSType)
+		if errors.Is(err, sql.ErrNoRows) {
+			return payload, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	case body.ImageSourceName != "":
 		var url, sha, format, osType, storageRef sql.NullString
 		var size, egress sql.NullInt64
@@ -429,14 +410,11 @@ func (a *API) enrichReinstallPayload(ctx context.Context, tx *sql.Tx, payload []
 	if ref.URL == "" && ref.PoolRef == "" {
 		return payload, nil
 	}
-	if rootDiskGib.Valid && rootDiskGib.Int64 > 0 {
-		merged, err := mergePayloadField(payload, "root_disk_gib", rootDiskGib.Int64)
-		if err != nil {
-			return nil, err
-		}
-		payload = merged
+	merged, err := mergePayloadField(payload, "root_disk_gib", rootDiskGib.Int64)
+	if err != nil {
+		return nil, err
 	}
-	return mergePayloadField(payload, "image", ref)
+	return mergePayloadField(merged, "image", ref)
 }
 
 // natMaxMappings 节点级 NAT 快照上限（与 agentlib.maxNATMappings 一致）。
@@ -471,7 +449,7 @@ type natSnapshotRow struct {
 func (a *API) enrichNATPayload(ctx context.Context, tx *sql.Tx, nodeID uuid.UUID) ([]byte, error) {
 	var mode, wanIface string
 	var publicIP sql.NullString
-	err := row(ctx, tx, query.Select("network_mode", "COALESCE(public_ip::text, '')", "wan_iface").
+	err := row(ctx, tx, query.Select("network_mode", "COALESCE(host(public_ip), '')", "wan_iface").
 		From("kvmcloud_core.nodes").Where(sq.Eq{"id": nodeID.String()}),
 		&mode, &publicIP, &wanIface)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -489,7 +467,7 @@ func (a *API) enrichNATPayload(ctx context.Context, tx *sql.Tx, nodeID uuid.UUID
 
 	sqlText, args, err := query.Select(
 		"pf.protocol", "pf.external_port", "pf.internal_port",
-		"COALESCE(n.private_ipv4::text, '')", "pf.state").
+		"COALESCE(host(n.private_ipv4), '')", "pf.state").
 		From("kvmcloud_core.port_forwardings pf").
 		Join("kvmcloud_core.public_ips p ON p.id = pf.public_ip_id").
 		Join("kvmcloud_core.vm_nics n ON n.id = pf.nic_id").
@@ -574,7 +552,8 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 		return err
 	}
 	var commandPayload []byte
-	if kind == "vm.resize" || kind == "vm.migrate" || kind == "image.pull" || kind == "vm.create" {
+	switch kind {
+	case "vm.resize", "vm.migrate", "image.pull", "vm.create", "vm.reinstall", "volume.snapshot":
 		if err = row(ctx, tx, query.Select("payload").From("kvmcloud_core.outbox_events").
 			Where(sq.Eq{"id": eventID.String(), "task_id": taskID.String(), "node_id": nodeID.String()}),
 			&commandPayload); err != nil {
@@ -606,27 +585,6 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 			Set("state", vmState).Set("updated_at", sq.Expr("now()")).
 			Where(sq.Eq{"id": vmID}).
 			Where("state IN ('running','stopped')")); err != nil {
-			return err
-		}
-	}
-	// 物理清除完成（vm.purge 成功）：释放该 VM 占用的私网地址。
-	//
-	// 坑（v1.1.1）：此前 purge 只收敛 NAT 状态，从不删除 vm_nics 行。
-	// 而唯一约束 vm_nics_ipv4 按 (network_id, private_ipv4) 判定、不看 VM 状态，
-	// 于是已删除 VM 的 IP 永久占用 → 同网段后续建机永远 409
-	// resource_conflict(vm_nics_ipv4)。
-	//
-	// 删除顺序受外键约束：bandwidth_policies(tenant_id, nic_id) → vm_nics(tenant_id, id)，
-	// 必须先删策略再删 NIC，否则 23503。
-	if kind == "vm.purge" && ok && vmID != "" {
-		if _, err = exec(ctx, tx, query.Delete("kvmcloud_core.bandwidth_policies").
-			Where("nic_id IN (SELECT id FROM kvmcloud_core.vm_nics WHERE vm_id = ? AND tenant_id = ?)",
-				vmID, taskTenant.String()).
-			Where(sq.Eq{"tenant_id": taskTenant.String()})); err != nil {
-			return err
-		}
-		if _, err = exec(ctx, tx, query.Delete("kvmcloud_core.vm_nics").
-			Where(sq.Eq{"vm_id": vmID, "tenant_id": taskTenant.String()})); err != nil {
 			return err
 		}
 	}
@@ -663,7 +621,7 @@ func (a *API) AgentCommandReport(ctx context.Context, nodeID, eventID, taskID uu
 	// 没有这里，Agent 执行成功后业务数据仍停在中间态（resizing 永不结束、
 	// 快照永远 creating、镜像永远 pending、回收站永不置 deleted）。
 	if !unknown && (vmID != "" || kind == "volume.snapshot") {
-		if err = a.convergeKindStates(ctx, tx, taskTenant, kind, vmID, nodeID, commandPayload, ok); err != nil {
+		if err = a.convergeKindStates(ctx, tx, taskTenant, kind, vmID, nodeID, commandPayload, ok, vmState); err != nil {
 			return err
 		}
 	}
@@ -846,8 +804,35 @@ func (a *API) convergeMigration(ctx context.Context, tx *sql.Tx, tenantID uuid.U
 
 // convergeKindStates 统一收敛各任务类型对业务表的状态影响（幂等）。
 func (a *API) convergeKindStates(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID,
-	kind, vmID string, nodeID uuid.UUID, payload []byte, ok bool) error {
+	kind, vmID string, nodeID uuid.UUID, payload []byte, ok bool, vmState string) error {
 	switch kind {
+	case "vm.reinstall":
+		if !ok {
+			return nil
+		}
+		var command reinstallCommand
+		if json.Unmarshal(payload, &command) != nil || command.VMID.String() != vmID ||
+			(command.ImageSourceName == "" && command.ImageID == "") || vmState != "stopped" {
+			return &AgentCommandError{Status: http.StatusBadRequest, Code: "invalid_command_outcome"}
+		}
+		// 旧事件的 image_id 可能是本地镜像 UUID；只有目录镜像可以写入外键。
+		if command.ImageSourceName != "" {
+			command.ImageID = ""
+		}
+		updated, err := changed(exec(ctx, tx, query.Update("kvmcloud_core.vms").
+			Set("image_id", nullableText(command.ImageID)).
+			Set("image_source_name", nullableText(command.ImageSourceName)).
+			Set("observed_version", sq.Expr("desired_version")).
+			Set("updated_at", sq.Expr("now()")).
+			Where(sq.Eq{"id": vmID, "node_id": nodeID.String(), "tenant_id": tenantID.String(), "state": "stopped"})))
+		if err != nil {
+			return err
+		}
+		if !updated {
+			return errors.New("reinstall target changed")
+		}
+		return nil
+
 	case "vm.resize":
 		update := query.Update("kvmcloud_core.vms").
 			Set("state", priorVMState(payload, "previous_state")).
@@ -864,15 +849,17 @@ func (a *API) convergeKindStates(ctx context.Context, tx *sql.Tx, tenantID uuid.
 		return a.convergeMigration(ctx, tx, tenantID, vmID, nodeID, payload, ok)
 
 	case "vm.recycle":
-		// 回收成功：VM 置 deleted（回收站），磁盘保留；失败置 error 提示。
-		newState := "deleted"
-		if !ok {
-			newState = "error"
-		}
-		_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
-			Set("state", newState).Set("updated_at", sq.Expr("now()")).
+		update := query.Update("kvmcloud_core.vms").
+			Set("updated_at", sq.Expr("now()")).
 			Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
-			Where(sq.Eq{"state": "recycling"}))
+			Where(sq.Eq{"state": "recycling"})
+		if ok {
+			update = update.Set("state", "deleted")
+		} else {
+			update = update.Set("state", "error").
+				Set("pre_delete_state", "").Set("deleted_at", nil).Set("purge_after", nil)
+		}
+		_, err := exec(ctx, tx, update)
 		return err
 
 	case "vm.restore":
@@ -884,8 +871,11 @@ func (a *API) convergeKindStates(ctx context.Context, tx *sql.Tx, tenantID uuid.
 				Where(sq.Eq{"state": "restoring"}))
 			return err
 		}
+		if vmState != "running" && vmState != "stopped" {
+			return &AgentCommandError{Status: http.StatusBadRequest, Code: "invalid_command_outcome"}
+		}
 		_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
-			Set("state", "running").
+			Set("state", vmState).
 			Set("pre_delete_state", "").Set("deleted_at", nil).Set("purge_after", nil).
 			Set("observed_version", sq.Expr("desired_version")).
 			Set("updated_at", sq.Expr("now()")).
@@ -895,11 +885,9 @@ func (a *API) convergeKindStates(ctx context.Context, tx *sql.Tx, tenantID uuid.
 
 	case "vm.purge":
 		if !ok {
-			// Retain the VM and its reservation; retry after a delay so a failing
-			// disk cleanup cannot spin on every agent poll.
+			// Retry from the failed task's timestamp, never extend the restore window.
 			_, err := exec(ctx, tx, query.Update("kvmcloud_core.vms").
 				Set("state", "deleted").
-				Set("purge_after", sq.Expr("now() + interval '5 minutes'")).
 				Set("updated_at", sq.Expr("now()")).
 				Where(sq.Eq{"id": vmID, "tenant_id": tenantID.String()}).
 				Where(sq.Eq{"state": "purging"}))
@@ -908,45 +896,41 @@ func (a *API) convergeKindStates(ctx context.Context, tx *sql.Tx, tenantID uuid.
 		return a.finalizeVMPurge(ctx, tx, tenantID, vmID)
 
 	case "volume.snapshot":
-		// 快照：成功 creating→available / deleting→deleted；失败→error。
-		var state, target string
-		switch ok {
-		case true:
-			// 两类动作：创建（creating→available）、删除（deleting→deleted）。
-			// 用一条 UPDATE 同时覆盖：按当前状态决定目标态。
-			if _, err := exec(ctx, tx, query.Update("kvmcloud_core.volume_snapshots").
-				Set("state", "available").
-				Set("retained_bytes", sq.Expr("COALESCE(retained_bytes, 0)")).
-				Where(sq.Eq{"tenant_id": tenantID.String()}).
-				Where(sq.Eq{"state": "creating"})); err != nil {
-				return err
-			}
-			_, err := exec(ctx, tx, query.Update("kvmcloud_core.volume_snapshots").
-				Set("state", "deleted").
-				Where(sq.Eq{"tenant_id": tenantID.String()}).
-				Where(sq.Eq{"state": "deleting"}))
-			return err
-		default:
-			_ = state
-			_ = target
-			_, err := exec(ctx, tx, query.Update("kvmcloud_core.volume_snapshots").
-				Set("state", "error").
-				Where(sq.Eq{"tenant_id": tenantID.String()}).
-				Where("state IN ('creating','deleting')"))
-			return err
-		}
+		return convergeSnapshotState(ctx, tx, tenantID, payload, ok)
+	}
+	return nil
+}
 
-	case "image.pull":
-		// 镜像拉取：成功 pending→available；失败→failed。
-		newState := "available"
-		if !ok {
-			newState = "failed"
-		}
-		_, err := exec(ctx, tx, query.Update("kvmcloud_core.local_images").
-			Set("pull_state", newState).Set("updated_at", sq.Expr("now()")).
-			Where(sq.Eq{"tenant_id": tenantID.String()}).
-			Where(sq.Eq{"pull_state": "pending"}))
+// 快照任务按卷互斥，但同租户可以有多个卷同时在执行。目标必须来自已核对的原始事件。
+func convergeSnapshotState(ctx context.Context, tx *sql.Tx, tenantID uuid.UUID, payload []byte, ok bool) error {
+	var command struct {
+		VolumeID   uuid.UUID `json:"volume_id"`
+		SnapshotID uuid.UUID `json:"snapshot_id"`
+		Action     string    `json:"action"`
+	}
+	if err := json.Unmarshal(payload, &command); err != nil || command.VolumeID == uuid.Nil || command.SnapshotID == uuid.Nil {
+		return errors.New("invalid snapshot command payload")
+	}
+	from, to := "creating", "available"
+	switch command.Action {
+	case "", "create":
+	case "delete":
+		from, to = "deleting", "deleted"
+	default:
+		return errors.New("invalid snapshot action")
+	}
+	if !ok {
+		to = "error"
+	}
+	updated, err := changed(exec(ctx, tx, query.Update("kvmcloud_core.volume_snapshots").
+		Set("state", to).
+		Where(sq.Eq{"id": command.SnapshotID.String(), "tenant_id": tenantID.String(),
+			"volume_id": command.VolumeID.String(), "state": from})))
+	if err != nil {
 		return err
+	}
+	if !updated {
+		return errors.New("snapshot target changed")
 	}
 	return nil
 }
@@ -1070,10 +1054,29 @@ GROUP BY bl.pool_id`, vmID, tenantID.String())
 			vmID, tenantID.String())); err != nil {
 		return err
 	}
+	// Agent 只清理受管目录。独立数据盘解除挂载，保留其快照和异常状态。
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.volumes").
+		Set("vm_id", nil).
+		Set("state", sq.Expr("CASE WHEN state = 'attached' THEN 'available' ELSE state END")).
+		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String(), "node_id": nodeID, "role": "data"}).
+		Where(sq.NotEq{"state": "deleted"})); err != nil {
+		return err
+	}
+	managedRoot := sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String(), "node_id": nodeID,
+		"role": "root", "backend": "qcow2"}
 	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.volumes").
 		Set("state", "deleted").
-		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String()}).
+		Where(managedRoot).Where("backend_ref = id::text").
 		Where(sq.NotEq{"state": "deleted"})); err != nil {
+		return err
+	}
+	// 托管根盘的内置快照随磁盘一起清除，不能继续占用租户的快照名额。
+	roots := sq.Select("id").From("kvmcloud_core.volumes").Where(managedRoot).Where("backend_ref = id::text")
+	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.volume_snapshots").
+		Set("state", "deleted").
+		Where(sq.Eq{"tenant_id": tenantID.String()}).
+		Where(sq.NotEq{"state": "deleted"}).
+		Where(sq.Expr("volume_id IN (?)", roots))); err != nil {
 		return err
 	}
 	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.resource_reservations").
@@ -1108,6 +1111,7 @@ GROUP BY bl.pool_id`, vmID, tenantID.String())
 			return fmt.Errorf("purge tenant quota disappeared")
 		}
 	}
+	// 结算依赖 NIC 和策略，历史租约、转发也引用它们。仅清空地址即可释放唯一索引。
 	if _, err = exec(ctx, tx, query.Update("kvmcloud_core.vm_nics").
 		Set("private_ipv4", nil).Set("private_ipv6", nil).
 		Where(sq.Eq{"vm_id": vmID, "tenant_id": tenantID.String()})); err != nil {
@@ -1301,20 +1305,19 @@ func (a *API) enrichCommandPayload(ctx context.Context, tx *sql.Tx, kind, tenant
 		return mergePayloadField(payload, "target_uri", "qemu+ssh://"+hostname+"/system")
 
 	case "volume.snapshot":
-		// 卷路径（本地 qcow2）与快照名（用 snapshot UUID，避免重名冲突）。
 		var body struct {
-			VolumeID   string `json:"volume_id"`
-			SnapshotID string `json:"snapshot_id"`
-			Action     string `json:"action"`
+			VolumeID   uuid.UUID `json:"volume_id"`
+			SnapshotID uuid.UUID `json:"snapshot_id"`
 		}
-		if json.Unmarshal(payload, &body) != nil || body.VolumeID == "" {
+		if json.Unmarshal(payload, &body) != nil || body.VolumeID == uuid.Nil || body.SnapshotID == uuid.Nil {
 			return nil, nil
 		}
-		var backend, backendRef, tenant string
-		err := row(ctx, tx, query.Select("backend", "COALESCE(backend_ref, '')", "tenant_id::text").
+		var backend, backendRef, role, rootVMID string
+		err := row(ctx, tx, query.Select("backend", "backend_ref", "role", "COALESCE(vm_id::text, '')").
 			From("kvmcloud_core.volumes").
-			Where(sq.Eq{"id": body.VolumeID, "tenant_id": tenantID}),
-			&backend, &backendRef, &tenant)
+			Where(sq.Eq{"id": body.VolumeID.String(), "tenant_id": tenantID, "node_id": nodeID.String()}).
+			Where(sq.NotEq{"state": "deleted"}),
+			&backend, &backendRef, &role, &rootVMID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -1325,15 +1328,16 @@ func (a *API) enrichCommandPayload(ctx context.Context, tx *sql.Tx, kind, tenant
 		if err != nil {
 			return nil, err
 		}
-		// backend_ref 对 qcow2 是卷文件绝对路径（控制面创建时写入）；
-		// 为空时 Agent 会明确报"卷文件不存在"，属可诊断失败。
+		// CreateVM 用卷 UUID 标记托管根盘，磁盘实际路径由节点按 VM ID 解析。
+		if backend == "qcow2" && role == "root" && backendRef == body.VolumeID.String() {
+			if out, err = mergePayloadField(out, "root_vm_id", rootVMID); err != nil {
+				return nil, err
+			}
+		}
 		if out, err = mergePayloadField(out, "volume_ref", backendRef); err != nil {
 			return nil, err
 		}
-		if body.SnapshotID != "" {
-			out, err = mergePayloadField(out, "snapshot_name", body.SnapshotID)
-		}
-		return out, err
+		return mergePayloadField(out, "snapshot_name", body.SnapshotID.String())
 
 	case "image.pull", "vm.create":
 		// 本地镜像拉取：从 remote_images + image_sources 解析下载地址与白名单。
@@ -1397,27 +1401,23 @@ func (a *API) enrichCommandPayload(ctx context.Context, tx *sql.Tx, kind, tenant
 // （已从表中移除）。失败时只把 pending 置 error（规则未生效），active 保持
 // 原状（旧规则可能仍在，避免误报失效）。
 func (a *API) convergeNATStates(ctx context.Context, tx *sql.Tx, nodeID uuid.UUID, ok bool) error {
-	// 该节点名下（经 public_ips.gateway_node_id 关联）的所有映射。
-	sub := "SELECT pf.id FROM kvmcloud_core.port_forwardings pf " +
-		"JOIN kvmcloud_core.public_ips p ON p.id = pf.public_ip_id " +
-		"WHERE p.gateway_node_id = $1"
-	if ok {
-		if _, err := exec(ctx, tx, query.Update("kvmcloud_core.port_forwardings").
-			Set("state", "active").
-			Where(sub+" AND pf.state = 'pending'", nodeID.String())); err != nil {
-			return err
-		}
-		if _, err := exec(ctx, tx, query.Update("kvmcloud_core.port_forwardings").
-			Set("state", "deleted").
-			Where(sub+" AND pf.state = 'deleting'", nodeID.String())); err != nil {
-			return err
-		}
-		return nil
+	// 由外层 UPDATE 统一为子查询和状态参数编号。
+	publicIPs := sq.Select("id").From("kvmcloud_core.public_ips").
+		Where(sq.Eq{"gateway_node_id": nodeID.String()})
+	transition := func(from, to string) error {
+		_, err := exec(ctx, tx, query.Update("kvmcloud_core.port_forwardings").
+			Set("state", to).
+			Where(sq.Eq{"state": from}).
+			Where(sq.Expr("public_ip_id IN (?)", publicIPs)))
+		return err
 	}
-	_, err := exec(ctx, tx, query.Update("kvmcloud_core.port_forwardings").
-		Set("state", "error").
-		Where(sub+" AND pf.state = 'pending'", nodeID.String()))
-	return err
+	if !ok {
+		return transition("pending", "error")
+	}
+	if err := transition("pending", "active"); err != nil {
+		return err
+	}
+	return transition("deleting", "deleted")
 }
 
 // agentErrorRe 仅保留机器可读字符的错误码白名单。

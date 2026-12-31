@@ -311,8 +311,7 @@ func (a *API) guardedPoolDelta(c *gin.Context, tx *sql.Tx, p Principal, poolID s
 }
 
 // GetVMBandwidth GET /api/v1/vms/{id}/bandwidth：期望（账本）vs 已应用（Agent 回报）。
-// applied 为 Agent 状态回报通道预留（回报落地前恒 null）；applied_at 取最近一次
-// succeeded 的 vm.bandwidth 任务时间作为过渡近似；stale = 尚无回报或回报通道未接入。
+// applied_at 仅为历史最近一次成功时间，不能据此认定最新策略已生效。
 func (a *API) GetVMBandwidth(c *gin.Context) {
 	p, ok := principal(c, "vms:read", true)
 	if !ok {
@@ -332,26 +331,26 @@ func (a *API) GetVMBandwidth(c *gin.Context) {
 	defer tx.Rollback()
 	var minKbps, maxKbps int64
 	var priority int
-	var poolID sql.NullString
+	var poolID, latestState sql.NullString
+	var appliedAt sql.NullTime
 	var desiredVersion int64
+	// 同一语句快照读取主网卡期望值及任务结果，避免策略与回报分属两次变更。
+	tasks := sq.Select().From("kvmcloud_core.tasks t").
+		Where("t.tenant_id = bp.tenant_id AND t.vm_id = n.vm_id").
+		Where(sq.Eq{"t.kind": "vm.bandwidth"}).
+		OrderBy("t.created_at DESC", "t.id DESC").Limit(1)
 	err = row(ctx, tx, query.Select("bp.min_kbps", "bp.max_kbps", "bp.priority",
 		"bp.shared_pool_id::text", "bp.desired_version").
+		Column(sq.Alias(tasks.Column("t.state"), "latest_state")).
+		Column(sq.Alias(tasks.Column("t.updated_at").Where(sq.Eq{"t.state": "succeeded"}), "applied_at")).
 		From("kvmcloud_core.bandwidth_policies bp").
-		Join("kvmcloud_core.vm_nics n ON n.id = bp.nic_id").
+		Join("kvmcloud_core.vm_nics n ON n.id = bp.nic_id AND n.tenant_id = bp.tenant_id AND n.primary_nic").
 		Where(sq.Eq{"n.vm_id": vmID.String(), "bp.tenant_id": p.TenantID.String(),
-			"bp.direction": "egress"}), &minKbps, &maxKbps, &priority, &poolID, &desiredVersion)
+			"bp.direction": "egress"}), &minKbps, &maxKbps, &priority, &poolID, &desiredVersion, &latestState, &appliedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "bandwidth_policy_not_found")
 		return
 	}
-	if err != nil {
-		databaseError(c, err)
-		return
-	}
-	var appliedAt sql.NullTime
-	err = row(ctx, tx, query.Select("max(updated_at)").
-		From("kvmcloud_core.tasks").
-		Where(sq.Eq{"vm_id": vmID, "kind": "vm.bandwidth", "state": "succeeded"}), &appliedAt)
 	if err != nil {
 		databaseError(c, err)
 		return
@@ -368,7 +367,7 @@ func (a *API) GetVMBandwidth(c *gin.Context) {
 		"desired_version": desiredVersion,
 		"applied":         nil, // Agent 回报通道落地后填充
 		"applied_at":      nil,
-		"stale":           !appliedAt.Valid, // 无回报 = 无法确认生效
+		"stale":           !appliedAt.Valid || latestState.String != "succeeded",
 	}
 	if appliedAt.Valid {
 		item["applied_at"] = appliedAt.Time // 过渡近似：最近一次成功任务时间

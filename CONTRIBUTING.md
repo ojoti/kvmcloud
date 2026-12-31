@@ -2,7 +2,7 @@
 
 ## 开发环境
 
-- Go 1.22+（`go version`）
+- Go 1.23+（`go version`，工具链版本见 `go.mod`）
 - Node 20+（前端）
 - PostgreSQL 14+（本地开发可用 Docker）
 - protoc 28+ 与 `protoc-gen-go`/`protoc-gen-go-grpc`（仅改动 `api/proto` 时需要）
@@ -19,6 +19,8 @@ internal/bandwidth  带宽仲裁纯函数（保障/借用/抢占）
 internal/monitor    四维水位计算与告警
 internal/grpcserver 节点注册/心跳 gRPC 服务端
 internal/api        REST API（Gin）
+internal/coreapi    租户 API、四维账本、Agent 命令投递与回报
+internal/coredb     核心库编号迁移、角色授权及种子数据
 internal/agentlib   Agent 侧 TC HTB QoS / 采集 / 气球 / KSM
 deploy/             systemd 单元、SQL
 web/                Vue3 控制台
@@ -34,6 +36,22 @@ make coverage   # 覆盖率
 make lint       # go vet
 make frontend   # 构建前端
 ```
+
+可选的本地集成验证（仓库根目录，临时依赖不写入应用的 `package.json`）：
+
+```bash
+checks="$(mktemp -d)"
+npm install --prefix "$checks" --no-save @electric-sql/pglite playwright-core
+node tools/validate_core_schema.mjs "$checks/node_modules/@electric-sql/pglite/dist/index.js"
+npm --prefix web run build -- --outDir "$checks/web-dist"
+node tools/validate_vm_console.mjs "$checks/node_modules/playwright-core/index.mjs" "$checks/web-dist" "$checks"
+node tools/validate_image_market.mjs "$checks/node_modules/playwright-core/index.mjs" "$checks/web-dist" "$checks"
+```
+
+数据库脚本按编号加载 `internal/coredb/*.sql`，在内存库中验证权限、租户隔离、回收重试、IP 复用等；
+不替代真实 PostgreSQL 的多连接并发或存量升级测试。控制台脚本需要本机安装 Chrome，使用模拟接口，
+不连接控制面；分别验证虚拟机与云盘操作，以及镜像目录筛选、指定节点批量下载、部分失败重试、源同步和建机预选。
+最后一个参数是可选的截图目录。
 
 ## 提交规范
 

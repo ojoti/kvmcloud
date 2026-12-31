@@ -54,6 +54,9 @@ paths:
         FOR UPDATE SKIP LOCKED 选型与预留 → VM/NIC/QoS/根卷元数据 →
         task + outbox + 审计 → 幂等响应缓存 → COMMIT。
 
+        网络配置 IPv4 CIDR 时在同一事务分配私网地址。地址池耗尽时返回
+        `409 ipv4_pool_exhausted` 并回滚资源预留；未配置网段时使用 DHCP。
+
         镜像指定二选一（同给或都不给均 422）：
         - `image_id`：直选已就绪镜像；
         - `image_source_name`：优先命中本地 available 镜像；未命中则解析可见
@@ -82,6 +85,7 @@ paths:
       description: |
         默认最近 200 条（created_at DESC）。批量同步已知实例用 `ids=` 精确批查
         （≤100，绕开列表窗口）；列表外实例标记 unknown，不要误判删除。
+        默认排除 deleted、recycled。`state=deleted` 单独查询回收站，包括已到期待清理的记录。
       parameters:
         - { name: state, in: query, schema: { type: string }, description: 按状态过滤 }
         - { name: ids, in: query, schema: { type: string }, description: 逗号分隔 UUID（≤100），精确批查 }
@@ -182,13 +186,14 @@ paths:
         - $ref: '#/components/parameters/VMID'
       responses:
         '202':
-          description: 已进入回收站
+          description: 已受理，状态为 recycling，待 Agent 回报确认
           headers:
             Location: { $ref: '#/components/headers/TaskLocation' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Accepted' }
         '204': { description: 已在回收站/终态（幂等重删） }
+        '409': { description: 正在创建、变配、迁移或恢复等，暂不可删除 }
         default: { $ref: '#/components/responses/Error' }
   /vms/{id}/actions/{action}:
     post:
@@ -251,7 +256,7 @@ paths:
       tags: [VMs]
       operationId: reinstallVM
       summary: 重装系统盘（仅 stopped；保留 IP 与账本）
-      description: 镜像双模式与创建同口径；远端镜像自动拉取暂不支持（未命中本地 available → 404）。
+      description: 仅允许重装没有未删除内置快照的托管系统盘。名称只匹配实例所在节点的可用镜像，ID 可指定该节点本地镜像或就绪目录镜像。不会自动拉取远端镜像。Agent 成功回报后更新实例镜像记录。
       parameters:
         - $ref: '#/components/parameters/Idempotency'
         - $ref: '#/components/parameters/VMID'
@@ -268,7 +273,7 @@ paths:
       responses:
         '202': { $ref: '#/components/responses/Accepted' }
         '404': { description: image_not_found_or_not_ready / image_not_found_or_too_large, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '409': { description: vm_state_conflict（仅 stopped）, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: vm_state_conflict（仅 stopped） / root_snapshots_exist / resource_conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         default: { $ref: '#/components/responses/Error' }
   /vms/{id}/restore:
     post:
@@ -276,10 +281,9 @@ paths:
       operationId: restoreVM
       summary: 回收站恢复（保留期内；回退到删除前状态）
       description: |
-        状态机：recycling → pre_delete_state（删除时快照；缺省 stopped——恢复后期望
-        状态即响应 `state` 字段）。节点账本在删除时未释放，恢复无需账本变更。
-        仅 recycling 可恢复（recycled = 已物理清理，409）；vm.recycle 任务在途时
-        任务唯一索引返回 resource_conflict，待终态后用原幂等键重试。
+        仅在回收任务成功后，状态为 deleted 且未到 purge_after 时可恢复。
+        受理后进入 restoring。成功后原本运行的实例自动开机，其他实例保持关机。
+        恢复失败返回 deleted，不延长保留期。节点账本在回收时未释放。
       parameters:
         - $ref: '#/components/parameters/Idempotency'
         - $ref: '#/components/parameters/VMID'
@@ -290,13 +294,13 @@ paths:
             schema: { type: object, description: 空对象占位 }
       responses:
         '202':
-          description: 已受理；state 即恢复后的期望状态
+          description: 已受理；state 为 restoring，最终状态以节点回报为准
           headers:
             Location: { $ref: '#/components/headers/TaskLocation' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Accepted' }
-        '409': { description: vm_state_conflict（已物理清理/非回收站态）, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: vm_state_conflict（已到期或状态不符）或 resource_conflict（同名实例或任务冲突）, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         default: { $ref: '#/components/responses/Error' }
   /vms/{id}/addresses:
     get:
@@ -345,7 +349,7 @@ paths:
       description: |
         desired = 账本期望（desired_version 递增）；applied 为 Agent 状态回报通道
         预留（回报落地前恒 null）；applied_at 过渡期取最近一次 succeeded 的
-        vm.bandwidth 任务时间；stale=true 表示尚无回报、无法确认生效。
+        vm.bandwidth 任务时间；没有任务或最新任务未成功时 stale=true，即使存在历史成功时间。
       parameters:
         - $ref: '#/components/parameters/VMID'
       responses:
@@ -589,7 +593,8 @@ paths:
     post:
       tags: [Storage]
       operationId: createSnapshot
-      summary: 创建快照（crash 一致性；Agent 执行 qemu-img/RBD）
+      summary: 创建快照（crash 一致性）
+      description: 托管 qcow2 系统盘须关机。每卷最多 16 个、每租户最多 128 个未删除快照。当前 Agent 不支持 RBD。
       parameters:
         - $ref: '#/components/parameters/Idempotency'
         - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' }, description: 卷 ID }
@@ -616,6 +621,7 @@ paths:
                   snapshot_id: { $ref: '#/components/schemas/UUID' }
                   task_id: { $ref: '#/components/schemas/UUID' }
                   state: { type: string }
+        '409': { description: vm_not_stopped / volume_state_conflict / snapshot_quota_exceeded / resource_conflict }
         default: { $ref: '#/components/responses/Error' }
     get:
       tags: [Storage]
@@ -667,7 +673,7 @@ paths:
     post:
       tags: [Images]
       operationId: createImageSource
-      summary: 添加镜像源（custom 源必须声明域名白名单）
+      summary: 添加镜像源（白名单须包含目录主机名）
       parameters:
         - $ref: '#/components/parameters/Idempotency'
       requestBody:
@@ -688,10 +694,23 @@ paths:
                   id: { $ref: '#/components/schemas/UUID' }
         default: { $ref: '#/components/responses/Error' }
   /image-sources/{id}:
+    get:
+      tags: [Images]
+      operationId: getImageSource
+      summary: 读取本租户源编辑配置（需 images:write，不含平台源）
+      parameters:
+        - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
+      responses:
+        '200':
+          description: 镜像源配置
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ImageSourceRequest' }
+        default: { $ref: '#/components/responses/Error' }
     put:
       tags: [Images]
       operationId: updateImageSource
-      summary: 更新源（优先级 / 状态 / 域名白名单；仅本租户源）
+      summary: 更新源（优先级 / 状态 / 域名白名单 / 单文件上限 / 备注；仅本租户源）
       parameters:
         - $ref: '#/components/parameters/Idempotency'
         - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -703,8 +722,12 @@ paths:
               properties:
                 priority: { type: integer, minimum: 0, maximum: 1000 }
                 state: { type: string, enum: [active, disabled] }
+                egress_bytes_limit: { type: integer, format: int64, minimum: 1, maximum: 1125899906842624 }
+                description: { type: string, maxLength: 512 }
                 domain_allowlist:
                   type: array
+                  minItems: 1
+                  description: 必须包含源主机名，不含端口
                   items: { type: string, pattern: '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$' }
       responses:
         '204': { description: 已更新 }
@@ -723,7 +746,8 @@ paths:
     post:
       tags: [Images]
       operationId: syncImageSource
-      summary: 同步远端镜像目录（异步任务；扫描 + upsert，SHA-256 来自源 CHECKSUM）
+      summary: 同步远端镜像目录（同一租户同一源复用 pending 或 running 任务）
+      description: 任务结果包含 image_source_id、image_count、checksum_count 和 summary。数量仅统计本次成功写入的镜像。
       parameters:
         - $ref: '#/components/parameters/Idempotency'
         - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
@@ -734,10 +758,13 @@ paths:
     get:
       tags: [Images]
       operationId: listRemoteImages
-      summary: 远端镜像缓存（同步所得；download_url 不经 API 下发）
+      summary: 已启用源的远程镜像目录（不含下载地址）
       parameters:
         - { name: source_id, in: query, schema: { $ref: '#/components/schemas/UUID' } }
         - { name: name, in: query, schema: { type: string }, description: 前缀匹配 }
+        - { name: q, in: query, schema: { type: string }, description: 名称、版本或镜像源名的不区分大小写的子串 }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 }, description: 不指定时兼容旧客户端，最多 500 条 }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
         - { name: arch, in: query, schema: { type: string, enum: [x86_64, aarch64] } }
         - { name: format, in: query, schema: { type: string, enum: [qcow2, raw, iso, vhd] } }
       responses:
@@ -751,6 +778,7 @@ paths:
                   items:
                     type: array
                     items: { $ref: '#/components/schemas/RemoteImage' }
+                  total: { type: integer, minimum: 0, description: 匹配的镜像数量 }
         default: { $ref: '#/components/responses/Error' }
   /local-images/pull:
     post:
@@ -759,7 +787,9 @@ paths:
       summary: 按需拉取远端镜像到本地池（状态机异步推进）
       description: |
         状态机：pending → downloading → verifying → converting → injecting → available
-        / failed / retired。同名活跃拉取幂等返回既有任务。
+        / failed / retired。仅允许已启用源中带有 SHA-256 的镜像。
+        同一租户、节点、远程镜像和系统类型可复用已有任务。相同节点的同名其他镜像返回 409。
+        未指定 node_id 时自动选择在线可调度的计算节点。
         os_type 决定注入路径：linux = Cloud-Init seed.iso；windows = virtio 驱动 ISO。
       parameters:
         - $ref: '#/components/parameters/Idempotency'
@@ -772,6 +802,7 @@ paths:
               required: [remote_image_id, os_type]
               properties:
                 remote_image_id: { $ref: '#/components/schemas/UUID' }
+                node_id: { $ref: '#/components/schemas/UUID' }
                 os_type: { type: string, enum: [linux, windows] }
                 platform: { type: boolean, default: false, description: true = 产出平台公共镜像 }
       responses:
@@ -1648,12 +1679,14 @@ paths:
       tags: [Storage]
       operationId: deleteSnapshot
       summary: 删除卷快照（状态置 deleting，Agent 执行后置 deleted）
+      description: 托管 qcow2 系统盘须关机，任务结果以 Agent 回报为准。
       x-scope: volumes:write
       parameters:
         - { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/UUID' } }
         - { name: Idempotency-Key, in: header, required: true, schema: { type: string } }
       responses:
         '202': { description: 任务已受理 }
+        '409': { description: vm_not_stopped / volume_state_conflict / snapshot_state_conflict / resource_conflict }
         default: { $ref: '#/components/responses/Error' }
 
   /vms/{id}/port-forwardings/{fid}:
@@ -1827,7 +1860,7 @@ components:
       type: object
       required: [min_kbps, max_kbps, priority]
       properties:
-        min_kbps: { type: integer, minimum: 0, description: 保障带宽（HTB rate） }
+        min_kbps: { type: integer, minimum: 0, description: 保障带宽；0 表示无保障，仍应用 max_kbps 上限 }
         max_kbps: { type: integer, minimum: 1, maximum: 1000000000000, description: 上限（HTB ceil 初值） }
         shared_pool_id: { $ref: '#/components/schemas/UUID' }
         priority: { type: integer, minimum: 0, maximum: 100, description: 抢占优先级；>50 需独立授权 }
@@ -1838,7 +1871,7 @@ components:
         name: { type: string }
         state:
           type: string
-          enum: [creating, running, stopped, resizing, adopting, migrating, recycling, recycled, deleting, deleted, error]
+          enum: [creating, running, stopped, resizing, adopting, migrating, recycling, restoring, purging, recycled, deleting, deleted, error]
         vcpus: { type: integer }
         memory_mib: { type: integer }
         root_disk_gib: { type: integer }
@@ -1848,6 +1881,9 @@ components:
           type: string
           nullable: true
           description: 主 NIC 私网地址（声明式 IPAM；网络未配置 CIDR 时为 null）
+        mac: { type: string, nullable: true, description: 主 NIC MAC }
+        deleted_at: { type: string, format: date-time, nullable: true }
+        purge_after: { type: string, format: date-time, nullable: true, description: 恢复截止时间；到期后等待节点清理 }
         created_at: { type: string, format: date-time }
         capabilities: { $ref: '#/components/schemas/VMCapabilities' }
     VMDetail:
@@ -1855,18 +1891,12 @@ components:
         - $ref: '#/components/schemas/VM'
         - type: object
           properties:
-            mac: { type: string, description: 主 NIC MAC }
             desired_version: { type: integer }
             observed_version: { type: integer }
-            deleted_at: { type: string, format: date-time, nullable: true }
-            purge_after:
-              type: string
-              format: date-time
-              nullable: true
-              description: 回收站物理清理截止（剩余可恢复期）
             restore_target:
               type: string
-              description: 回收站恢复目标态（pre_delete_state；仅 recycling 态有意义）
+              enum: [running, stopped]
+              description: 恢复目标态；删除前不为 running 时使用 stopped
             active_task_id:
               type: string
               format: uuid
@@ -1883,7 +1913,7 @@ components:
         migrate: { type: boolean }
         bandwidth: { type: boolean }
         delete: { type: boolean }
-        restore: { type: boolean, description: 仅 recycling }
+        restore: { type: boolean, description: 仅 deleted 且未到 purge_after }
     PortForwardingRequest:
       type: object
       required: [public_ip_id, protocol, external_port, internal_port]
@@ -1904,17 +1934,18 @@ components:
         port_to: { type: integer, nullable: true }
     ImageSourceRequest:
       type: object
-      required: [name, kind, base_url]
+      required: [name, kind, base_url, domain_allowlist, egress_bytes_limit]
       properties:
         name: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{1,63}$' }
         kind: { type: string, enum: [domestic, overseas, custom] }
         base_url:
           type: string
-          pattern: '^https://[A-Za-z0-9.:\[\]-]+(/[A-Za-z0-9/_.-]*)$'
-          description: https 目录地址
+          pattern: '^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*)*/?$'
+          description: HTTPS 目录地址，允许版本号，不支持 IP 字面量、相对路径或查询参数
         domain_allowlist:
           type: array
-          description: Agent 下载 DNS 白名单；custom 源必须非空
+          minItems: 1
+          description: 同步与下载域名白名单，必须包含源主机名，不含端口
           items: { type: string, pattern: '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$' }
         egress_bytes_limit:
           type: integer
@@ -1930,6 +1961,7 @@ components:
       type: object
       properties:
         id: { $ref: '#/components/schemas/UUID' }
+        platform: { type: boolean, description: 平台预置源，租户不可修改 }
         name: { type: string }
         kind: { type: string, enum: [domestic, overseas, custom] }
         state: { type: string, enum: [active, disabled] }
@@ -1938,10 +1970,18 @@ components:
           type: string
           description: 第三方来源描述与免责声明（预置源固定携带）
         last_synced_at: { type: string, format: date-time, nullable: true }
+        image_count: { type: integer, description: 源目录缓存镜像总数 }
+        checksum_count: { type: integer, description: 缓存中带 SHA-256 校验值的镜像数，非节点已验证数 }
+        sync_task_id: { $ref: '#/components/schemas/UUID' }
+        sync_state: { type: string, enum: [pending, running, succeeded, failed, cancelled, unknown], description: 当前租户最近一次同步任务状态 }
+        sync_updated_at: { type: string, format: date-time }
+        sync_error_code: { type: string }
     RemoteImage:
       type: object
       properties:
         id: { $ref: '#/components/schemas/UUID' }
+        source_id: { $ref: '#/components/schemas/UUID' }
+        source_name: { type: string }
         name: { type: string, example: ubuntu-24.04-lts }
         version: { type: string }
         arch: { type: string, enum: [x86_64, aarch64] }
@@ -1952,6 +1992,10 @@ components:
       type: object
       properties:
         id: { $ref: '#/components/schemas/UUID' }
+        source_id: { $ref: '#/components/schemas/UUID' }
+        remote_image_id: { $ref: '#/components/schemas/UUID' }
+        node_id: { $ref: '#/components/schemas/UUID' }
+        platform: { type: boolean, description: 平台公共镜像 }
         name: { type: string }
         os_type: { type: string, enum: [linux, windows] }
         pull_state:

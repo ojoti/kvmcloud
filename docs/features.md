@@ -1,7 +1,7 @@
 # kvmcloud 功能文档
 
 > 适用版本：v0.5.1 · 更新日期：2026-11-06
-> 本文覆盖**当前已实现**的功能全景。规划中模块（热迁移/安全组/云盘快照等）见 `docs/api/core-design.md`，不在本文范围。
+> 本文概述当前功能。各模块的交付边界和规划见 `docs/api/core-design.md`。
 
 ## 1. 平台定位
 
@@ -114,7 +114,11 @@ sudo ./install.sh uninstall all    # 或 control / agent；数据库保留，需
 - **建机**：Agent 每秒级拉取本节点 pending 任务 → `qemu-img` qcow2（backing file 秒级克隆）→ libvirt 定义/启动（幂等，域已存在则确保运行）
   → 按 MAC 定位 tap 设备应用 TC HTB QoS → 回报结果；
 - **状态机**：`creating → running`；失败 → `error`（原因写 `vms.error`，UI 展示）且**自动释放四维预留**；
-- **删除**：卸载域并回滚容量账本（幂等）。
+- **私网地址**：配置 IPv4 网段时，建机事务分配地址，Agent 按实际前缀生成静态网络配置；池耗尽返回 `409 ipv4_pool_exhausted`，预留一并回滚。未配置网段才回退 DHCP。
+- **回收站**：删除后先停机并取消域定义，保留 7 天。`GET /api/v1/vms?state=deleted` 返回回收站记录；`purge_after` 为恢复截止时间，`capabilities.restore` 决定是否可恢复。原本运行的实例恢复后启动，其他实例保持关机。
+- **物理清理**：Agent 确认清理成功后才释放容量、带宽和 IP。托管根盘快照不再占用名额，同节点独立数据盘解除挂载并保留快照。清理失败保留预留，至少 5 分钟后重试，不续期。
+- **系统盘快照**：托管 qcow2 系统盘支持关机创建、删除磁盘快照；不包含内存状态。节点无法确认关机时拒绝执行。
+- **重装**：仅允许停机重装。控制台只列出本节点的可用镜像，提交后固定镜像 ID。存在系统盘内置快照或遗留备份时拒绝换盘；重装成功后才更新实例的镜像记录。
 
 ### 3.5 监控与告警
 
@@ -123,7 +127,7 @@ sudo ./install.sh uninstall all    # 或 control / agent；数据库保留，需
 
 ## 4. 控制面功能（`kvmcloud_core` 安全基线，`internal/coreapi`）
 
-> 独立 schema + RLS 租户隔离 + 幂等 + 审计的新一代 API；与现行链路并存，未接线生产流量。
+> 核心 API 使用独立 schema、RLS 租户隔离、幂等与审计；旧版实例列表通过 `/api/v1/legacy/vms` 只读访问。
 
 | 模块 | 已实现 |
 | --- | --- |
@@ -178,8 +182,8 @@ v0.5.0 起控制台以 `go:embed` 打进 `kvmcloud-control`：**装好主控即�
 - **内置 HTTPS**（系统设置页）：上传证书/私钥 + 域名即热生效（无需重启）；或 control.env 配
   `CONTROL_TLS_CERT/KEY`（acme.sh 续期后 SIGHUP 热重载）；env 配置优先，上传被拒 409；
   证书校验配对 + 域名匹配，私钥 0600 落数据目录、不入库不回显；
-- **14 页面**：仪表盘（新架构聚合）/ 虚拟机（创建/变配/迁移/回收站/任务轮询）/ 镜像市场（源同步 +
-  远端多选拉取 + 本地状态轮询）/ 云盘快照 / 安全组 / 端口转发 / 流量包 / 节点（接入向导）/
+- **14 页面**：仪表盘（新架构聚合）/ 虚拟机（创建/变配/迁移/回收站/任务轮询）/ 镜像市场（目录搜索筛选、校验值查看、
+  自建源配置、批量同步与结果跟踪、指定节点批量下载、失败重试、本地镜像建机）/ 云盘快照 / 安全组 / 端口转发 / 流量包 / 节点（接入向导）/
   带宽策略（VM 指标图）/ 共享池 / 任务 / 审计 / 水位告警 / 系统设置（TLS 证书）；
 - 构建：`cd web && npm ci && npm run build`（`make control` 已自动编排）；
   独立 nginx 安装模式（`frontend-install.sh` + `web-dist.tar.gz`）保留为可选高级用法。
@@ -196,7 +200,7 @@ v0.5.0 起控制台以 `go:embed` 打进 `kvmcloud-control`：**装好主控即�
 - 控制台鉴权为共享静态令牌（Bearer，localStorage）：无独立用户/会话/过期，多用户与 OIDC 在路线图（`principals`/`api_keys` 表已具备）；
 - settings 类操作尚未写审计日志；
 - GitHub 镜像仓库暂不可推送（账号受限），海外分发依赖自建 CDN；
-- 迁移测试缺自动化（本地无 PG 实例），存量库升级路径依赖实机验证；
+- 可用 `tools/validate_core_schema.mjs` 验证全量迁移；存量升级与并发锁仍需真实 PostgreSQL 验证；
 - 80→443 强制跳转与 HSTS 未实现（两端口并存，跳转交由部署侧）；
 - NATS/Outbox 通道已具备表结构与事件模型，Agent 侧仍为 HTTP 拉取（规划 gRPC 流/双通道）；
-- 热迁移、安全组（nftables）、云盘快照、流量包计费、审计查询 API 契约已定义，实现按 `docs/api/core-design.md` 路线图推进。
+- 托管系统盘快照暂不支持在线冻结文件系统；其他模块边界见 `docs/api/core-design.md`。

@@ -30,6 +30,8 @@ import (
 )
 
 //go:embed 001_schema.sql 002_roles.sql 003_images.sql 004_worker_grants.sql 005_console_settings.sql 006_identity.sql 007_api_keys.sql 008_node_network.sql 009_network_align.sql 010_platform_read.sql 011_node_credentials.sql 012_topup_integrity.sql 013_recycle_purge.sql 014_node_local_images.sql 015_node_traffic_packages.sql 016_image_size_guard.sql 017_worker_vm_state_grants.sql
+//go:embed 018_snapshot_grants.sql 019_recycle_lifecycle.sql 020_bandwidth_policy_grants.sql 021_reinstall_grants.sql
+//go:embed 022_image_market.sql 023_image_sources.sql
 var ddl embed.FS
 
 // 固定种子 UUID（部署内唯一；勿在运行期变更）。
@@ -210,6 +212,15 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
 			return fmt.Errorf("coredb worker_vm_state_grants: %w", err)
 		}
+		for _, file := range []string{"018_snapshot_grants.sql", "019_recycle_lifecycle.sql", "020_bandwidth_policy_grants.sql", "021_reinstall_grants.sql", "022_image_market.sql", "023_image_sources.sql"} {
+			sqlText, err := ddl.ReadFile(file)
+			if err != nil {
+				return err
+			}
+			if _, err = db.ExecContext(ctx, string(sqlText)); err != nil {
+				return fmt.Errorf("coredb %s: %w", file, err)
+			}
+		}
 		return nil
 	}
 	for _, step := range []struct{ name, file string }{
@@ -230,6 +241,12 @@ func MigrateCore(ctx context.Context, db *sql.DB) error {
 		{"node_traffic_packages", "015_node_traffic_packages.sql"},
 		{"image_size_guard", "016_image_size_guard.sql"},
 		{"worker_vm_state_grants", "017_worker_vm_state_grants.sql"},
+		{"snapshot_grants", "018_snapshot_grants.sql"},
+		{"recycle_lifecycle", "019_recycle_lifecycle.sql"},
+		{"bandwidth_policy_grants", "020_bandwidth_policy_grants.sql"},
+		{"reinstall_grants", "021_reinstall_grants.sql"},
+		{"image_market", "022_image_market.sql"},
+		{"image_sources", "023_image_sources.sql"},
 	} {
 		sqlText, err := ddl.ReadFile(step.file)
 		if err != nil {
@@ -391,7 +408,7 @@ func pgQuoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""
 // 幂等：先删后加；约束不存在时 DROP 不报错。
 func ensureImageSourceURLConstraint(ctx context.Context, db *sql.DB) error {
 	const name = "image_sources_base_url_check"
-	const expr = `'^https://[A-Za-z0-9.:\[\]-]+(/[A-Za-z0-9/_-]*[A-Za-z0-9_-])?/?$'`
+	const expr = `'^https://[A-Za-z0-9.:\[\]-]+(/([A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*)?)*$'`
 	// 表可能尚未创建（极早期库）：跳过，由 003 新装路径负责。
 	var exists bool
 	if err := db.QueryRowContext(ctx,
@@ -403,11 +420,7 @@ func ensureImageSourceURLConstraint(ctx context.Context, db *sql.DB) error {
 		return nil
 	}
 	if _, err := db.ExecContext(ctx,
-		"ALTER TABLE kvmcloud_core.image_sources DROP CONSTRAINT IF EXISTS "+name); err != nil {
-		return fmt.Errorf("coredb image source constraint drop: %w", err)
-	}
-	if _, err := db.ExecContext(ctx,
-		"ALTER TABLE kvmcloud_core.image_sources ADD CONSTRAINT "+name+
+		"ALTER TABLE kvmcloud_core.image_sources DROP CONSTRAINT IF EXISTS "+name+", ADD CONSTRAINT "+name+
 			" CHECK (base_url ~ "+expr+")"); err != nil {
 		return fmt.Errorf("coredb image source constraint add: %w", err)
 	}

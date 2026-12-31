@@ -23,10 +23,17 @@
   客户区据此自动隐藏按钮。
 - **状态同步**：`GET /vms?ids=a,b,c`（≤100）按已知 ID 精确批查，绕开最近 200 条
   列表窗口；列表外实例标记 unknown，不误判删除。
-- **回收站**：DELETE → recycling（purge_after 快照可见于详情）；恢复 `POST
-  /vms/{id}/restore` 回退到删除前状态（缺省 stopped），仅保留期内可用。
-- **带宽生效确认**：`GET /vms/{id}/bandwidth` 返回期望（账本）vs 已应用（Agent
-  回报通道落地前 applied=null、stale=true）。
+- **回收站**：`DELETE /vms/{id}` 进入 `recycling`，节点确认后进入 `deleted`。
+  默认列表排除 `deleted` 和 `recycled`，用 `GET /vms?state=deleted` 单独查询回收站。
+  列表和详情均返回 `purge_after`，仅 `deleted` 且未到期时 `capabilities.restore=true`。
+  `POST /vms/{id}/restore` 受理后进入 `restoring`，节点成功后才转 `running` 或 `stopped`。
+  同名新实例存在时恢复冲突，旧实例到期清理不受影响。
+- **IPv4 分配**：网络设置 `ipv4_cidr` 时，建机事务在各 `/24` 中取 `.10` 至 `.249`。
+  小于 `/24` 的地址池从子网偏移 10 开始，`/29`、`/30` 从偏移 2 开始，跳过网络、网关和广播地址。
+  地址耗尽返回 `409 ipv4_pool_exhausted` 并回滚预留；未配置 CIDR 才使用 DHCP。
+  Agent 收到 `private_ipv4` 和 `private_ipv4_cidr`，以首个主机地址作为网关和 DNS；旧命令缺少前缀时使用 `/24`。
+- **带宽生效确认**：`GET /vms/{id}/bandwidth` 返回主网卡出站期望值 `desired`。
+  `applied` 仍为 null，`applied_at` 是最近成功的调整任务时间；最新调整任务未成功或没有任务时 `stale=true`。
 - **422 details**：声明式入参校验错误带字段级 `error.details`
   （如 `{field:"bandwidth.min_kbps",reason:"must_be_lte_max_kbps"}`）；
   5xx/数据库错误不携带。
@@ -67,16 +74,19 @@ OIDC 必须校验签名算法白名单、issuer、audience、exp、nbf；API Key
 | 8. 扫描 | `POST /nodes/{id}/adoption-scans` | 平台权限；空对象；Agent 只读枚举，202；扫描结果从任务安全结果读取 |
 | 8. 纳管 | `POST /vms/adopt` | 平台权限且有目标租户上下文；`node_id,scan_task_id,domain_uuid,network_id,name,bandwidth`，202 |
 | 9. 安全组 | `PUT /vms/{vm_id}/security-groups` | `groups:[{id?,name,rules:[...]}]`；规则仅类型化 allow 规则；原子替换绑定和策略，202 |
-| 10. 快照 | `POST /volumes/{id}/snapshots` | `name,consistency:crash|filesystem`；卷状态锁与快照任务，202 |
+| 10. 快照 | `POST /volumes/{id}/snapshots`、`DELETE /snapshots/{id}` | 创建仅传 `name`，一致性为 `crash`；托管 qcow2 系统盘须关机，202 后查询任务结果 |
 | 11. 热迁移 | `POST /vms/{id}/migrate` | `target_node_id,mode:"live"`；目标二次预留和两端 fencing，202 |
 | 11. 回收站 | `DELETE /vms/{id}` | 无正文；标记 recycling/deleted_at/purge_after，不立刻释放容量，202 |
 | 11. 恢复 | `POST /vms/{id}/restore` | 保留期内恢复；状态检查，202 |
 | 12. 审计 | `GET /audit-logs` | 当前租户；时间范围、动作、资源、游标；响应不含请求正文或凭证 |
-| 13. 镜像源列表 | `GET /image-sources` | 当前租户可见（平台 domestic/standard + 本租户 custom）；不含 URL、allowlist |
-| 13. 镜像源管理 | `POST /tenants/{id}/image-sources` | `name,base_url`；仅本租户；custom 源强制 HTTPS + 非空域名 allowlist（数据库 CHECK），201 |
-| 13. 镜像源状态 | `DELETE /image-sources/{id}` | 仅本租户 custom 源；软停用 `state=disabled`，202 |
-| 13. 发起镜像拉取 | `POST /image-sources/{id}/images` | `remote_name,arch,format,version`；源可达性校验；同租户幂等，202 |
-| 13. 本地镜像列表 | `GET /images` | 当前租户本地镜像（含平台）；name/os_type/size/pull_state；不含 storage_ref |
+| 13. 镜像源列表 | `GET /image-sources` | 平台预置（`platform=true`）与本租户源；含目录总数、有校验值数与本租户最近同步状态，不含 URL、allowlist |
+| 13. 镜像源管理 | `POST /image-sources` | HTTPS 目录地址，允许 `24.04/` 版本路径；白名单必须包含源主机名，201 |
+| 13. 镜像源配置 | `GET /image-sources/{id}` | 仅本租户且需 `images:write`；返回编辑配置，含目录地址和白名单 |
+| 13. 镜像源状态 | `PUT /image-sources/{id}`、`DELETE /image-sources/{id}` | 仅本租户源；可改优先级、启停、白名单、单文件上限与备注。DELETE 为软停用，保留已下载镜像，204 |
+| 13. 同步目录 | `POST /image-sources/{id}/sync` | 仅已启用的可见源；同一租户、同一源复用未结束任务，202。结果含 `image_source_id`、`image_count`、`checksum_count`、`summary` |
+| 13. 远程目录 | `GET /remote-images` | `q` 匹配名称、版本、来源；按 `source_id/arch/format` 过滤、`limit/offset` 分页，返回来源、校验值及总数 |
+| 13. 发起镜像拉取 | `POST /local-images/pull` | `remote_image_id,os_type,node_id?`；无 SHA-256 不入队。同节点同名不同镜像返回 409；迁移 022 允许同一远程镜像在不同节点独立拉取和重试，202 |
+| 13. 本地镜像列表 | `GET /local-images` | 当前租户本地镜像（含平台）；含来源、远程镜像 ID、节点、状态、错误码和更新时间；不含 storage_ref |
 | 通用任务 | `GET /tasks/{id}` | 当前租户；state/progress/error_code/safe_result；绝不返回原始命令负载 |
 
 请求示例：
@@ -168,10 +178,11 @@ HTTP 服务只写数据库。命令投递采用「Agent HTTP 拉取 + 租约」�
    hostname → `kvmcloud_core.nodes.id` 解析，两表无双写桥），写
    `lease_owner/lease_until`（30 分钟）并递增 `attempts` 后提交；同一事务把
    对应 tasks 推进 `running`。
-2. `vm.reinstall` 事件在领取时服务端富化：JOIN `local_images → remote_images →
-   image_sources` 产出 `{url, sha256, format, size_limit, allow_domains, os_type}`
-   或目录镜像的 `pool_ref`（共享镜像池相对路径）；Agent 绝不接收租户输入 URL
-   （§4 的下载安全模型不变）。
+2. `vm.reinstall` 先锁定已停机的实例。有未删除的托管系统盘快照时返回
+   `409 root_snapshots_exist`。本地镜像按实例节点和租户可见性选定，事件保存
+   `local_image_id`，领取时再次核对后只下发 `pool_ref`，不会换成同名镜像。
+   目录镜像走 `images.id` 且需要满足最小磁盘容量。旧事件兼容按名称解析。
+   重装成功且 Agent 确认停机后才更新实例镜像记录；失败保留原记录。
 3. Agent 串行执行（与建机循环共享 virsh 互斥锁）后 `POST /api/v1/agent/commands/report`
    回报：事件置 `published_at` + tasks 推进 `succeeded|failed`（error_code 白名单化
    ≤64 字符）；`vm.power` 成功回报附 libvirt domstate 收敛 `vms.state`。
@@ -212,7 +223,7 @@ Agent 检查 node_id、任务 ID、deadline、generation、资源归属；过期
 - NIC UUID -> ifindex/tap 名由 Agent 根据本地 libvirt 元数据解析，不接收客户指定的 Linux 接口或 bridge。
 - 校验 rate/ceil 整数范围、`0 <= min <= max`、priority 范围，classid/handle 由内部整数分配；禁止携带原始 TC token。
 - 来宾出站是宿主 tap ingress，使用受控 IFB/redirect 或经过验证的 tc ingress 方案；来宾入站对应 tap egress，不能把方向写反。
-- HTB rate 不能直接使用 0。`min=0` 作为 best-effort 端口单独处理，内部最小 quantum/rate 不宣称为客户保障，ceil 仍受有效授权约束。
+- HTB rate 不能直接使用 0。`min=0` 的 best-effort 端口仅在生成 HTB 命令时使用 `rate=1kbit`，`ceil=max_kbps`；租户、节点、共享池的保障账本均按 0 计算。
 - 同池借用/抢占锁定 pool；低优先级借用先降速并收到 ACK，或等待其租约过期，再授予高优先级；永不减少任何端口的 min。
 - 跨节点共享池必须使用短时、有 generation 的额度租约；仅广播“池有余量”不能保证全局不超卖。
 
@@ -309,12 +320,12 @@ COMMIT;
 | 带宽更新 | quota 差量、按 UUID 排序锁新旧池、节点 BW 差量、策略 version、任务/Outbox | 先安全降借用，再应用 QoS；未 ACK 保留旧/新占用中较大者，成功后才释放差额 |
 | Resize | 锁 quota/pool/node 后复核 VM 版本；只预留正差量，保存旧规格与目标任务 | 不先释放旧资源；磁盘只扩容。热插拔不支持且 allow_shutdown=false 则失败，不偷偷关机；部分扩容成功必须重新观测，不声称可将磁盘缩回 |
 | Adoption | 只用指定节点最近扫描任务结果，唯一 domain_uuid，验证目标租户授权、网络/卷所有权 | 不执行用户 XML；预留四维并补 QoS。扫描节点保持 draining，先重建已有域占用再开放调度，避免账本重复或漏记 |
-| Snapshot | 锁定卷/VM 活跃任务，记录一致性与配额预留 | 有受信 guest-agent 才能 filesystem freeze，所有失败分支必须 thaw；磁盘快照不假称内存一致；成功后记实际保留字节 |
+| Snapshot | 创建时锁租户，限制每卷 16 个、每租户 128 个未删除快照；托管系统盘按已停机实例、卷、快照的顺序加锁，与电源、回收等任务互斥 | 执行前再次确认关机；以快照 UUID 幂等创建或删除，按租户、卷、快照及前态收敛。系统盘物理清理后释放内置快照名额，同节点独立数据盘解除挂载并保留快照。当前不冻结文件系统、不保存内存 |
 | Live migrate | 锁两节点升序，目标预留完整规格，源占用保留；租户规格不重复计费 | TLS 迁移、存储/CPU 兼容性、目标 QoS/NAT/安全组预装；fencing 确认唯一活动实例后更新归属、释放源预留 |
-| Recycle | 标记 recycling/deleted_at/purge_after、独占任务，不释放预留 | 停机确认转 recycled；保留卷和资源防无配额恢复；保留期后 purge 任务确认域/卷清理再返还资源 |
-| Restore | 锁 VM 确认在保留期内且无 purge 活动任务，恢复 desired state | 未完全销毁才可恢复；不假定已删除磁盘能够找回 |
+| Recycle | 记录删除前状态、`deleted_at` 和 7 天后的 `purge_after`，保留资源 | 停机并取消定义后转 `deleted`；到期转 `purging`，清理确认后才转 `recycled` 并释放资源和 IP。失败时保留过期时间，至少 5 分钟后重试 |
+| Restore | 锁定 `deleted` VM，检查 `purge_after > now()`，写入 `restoring` 与目标电源状态 | 仅删除前为 `running` 时自动开机，其他情况保持关机；失败返回 `deleted`，不延长原保留期。升级时先更新 Agent，旧 Agent 恢复时总会开机 |
 
-快照占用、数据盘和根盘都计入 tenant.max_disk_gib；根盘已由 VM 预留覆盖，不再重复计一次；额外挂盘/快照分别用正差量预留。
+磁盘计费目标：快照占用、数据盘和根盘都计入 tenant.max_disk_gib；根盘已由 VM 预留覆盖，不再重复计一次。当前快照只校验数量，尚未按实际占用字节预留。
 生产快照和薄置备还需物理水位保护，不得仅依赖虚拟 size_gib。
 迁移必须暂停该 VM 的冲突策略任务；共享公网 IP 的 NAT 网关可独立于计算节点，迁移时更新其路由/目标身份并保持 TC 仍在新 tap 上。
 

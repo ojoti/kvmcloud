@@ -9,6 +9,7 @@ package coreapi
 
 import (
 	"database/sql/driver"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -138,5 +139,66 @@ func TestBandwidthShrinkReleasesNodeAndTenantLedgers(t *testing.T) {
 	}
 	if len(script.steps) != 0 {
 		t.Fatalf("仍有 %d 条语句未执行", len(script.steps))
+	}
+}
+
+func TestBestEffortReleasesFullGuaranteeButKeepsCeiling(t *testing.T) {
+	steps := bwStepsFor(1, 1, -1000, t)
+	steps[4].check = func(args []driver.NamedValue) {
+		if args[0].Value != int64(0) || args[1].Value != int64(10000) {
+			t.Fatalf("wrong requested policy: %v", args)
+		}
+	}
+	steps[8].check = func(args []driver.NamedValue) {
+		var cmd struct {
+			Min *int64 `json:"min_kbps"`
+			Max int64  `json:"max_kbps"`
+		}
+		if err := json.Unmarshal([]byte(args[5].Value.(string)), &cmd); err != nil ||
+			cmd.Min == nil || *cmd.Min != 0 || cmd.Max != 10000 {
+			t.Fatalf("wrong bandwidth command: %+v, err=%v", cmd, err)
+		}
+	}
+	a, script, _ := testAPI(t, steps, "vms:write")
+	w := requestAPI(a, http.MethodPut, "/api/v1/vms/"+testVM.String()+"/bandwidth",
+		`{"min_kbps":0,"max_kbps":10000,"priority":50}`, bwKey)
+	if w.Code != http.StatusAccepted || script.commits != 1 {
+		t.Fatalf("expected committed policy: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestBandwidthReadDistinguishesPriorSuccessFromCurrentPolicy(t *testing.T) {
+	for _, state := range []string{"succeeded", "failed", "pending", "running", "cancelled", "unknown", "none"} {
+		t.Run(state, func(t *testing.T) {
+			var latest, appliedAt driver.Value = state, testNow
+			if state == "none" {
+				latest, appliedAt = nil, nil
+			}
+			a, _, _ := testAPI(t, []sqlStep{
+				{contains: "set_config", affected: 1},
+				{query: true, contains: "n.tenant_id = bp.tenant_id AND n.primary_nic", rows: [][]driver.Value{
+					{int64(0), int64(10000), int64(50), nil, int64(2), latest, appliedAt},
+				}, check: func(args []driver.NamedValue) {
+					want := []string{"vm.bandwidth", "vm.bandwidth", "succeeded", "egress", testTenant.String(), testVM.String()}
+					if len(args) != len(want) {
+						t.Fatalf("incorrect query arguments: %v", args)
+					}
+					for i := range want {
+						if args[i].Value != want[i] {
+							t.Errorf("unexpected argument %d: %v", i, args[i])
+						}
+					}
+				}},
+			}, "vms:read")
+			w := requestAPI(a, http.MethodGet, "/api/v1/vms/"+testVM.String()+"/bandwidth", "", "")
+			var response struct {
+				Stale     *bool   `json:"stale"`
+				AppliedAt *string `json:"applied_at"`
+			}
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil ||
+				response.Stale == nil || *response.Stale != (state != "succeeded") || (response.AppliedAt == nil) != (state == "none") {
+				t.Fatalf("unexpected bandwidth result: %d %s", w.Code, w.Body.String())
+			}
+		})
 	}
 }

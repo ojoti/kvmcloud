@@ -154,9 +154,9 @@ func TestEnsurePresetImageSourcesMarked(t *testing.T) {
 }
 
 // imageSourceURLPattern 是 image_sources.base_url 的 CHECK 约束正则
-// （与 003_images.sql、ensureImageSourceURLConstraint 保持同源）。
+// （与 023_image_sources.sql、ensureImageSourceURLConstraint 保持同源）。
 // 提出来单测，避免再出现"约束写错 → 预置源 INSERT 失败 → 整条迁移链中断"。
-const imageSourceURLPattern = `^https://[A-Za-z0-9.:\[\]-]+(/[A-Za-z0-9/_-]*[A-Za-z0-9_-])?/?$`
+const imageSourceURLPattern = `^https://[A-Za-z0-9.:\[\]-]+(/([A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*)?)*$`
 
 // TestImageSourceURLConstraintAcceptsPresetSources 全部预置源 URL 必须通过约束。
 //
@@ -175,6 +175,9 @@ func TestImageSourceURLConstraintAcceptsPresetSources(t *testing.T) {
 		"https://mirrors.huaweicloud.com/ubuntu-releases/",
 		"https://mirrors.cloud.tencent.com/ubuntu-releases/",
 		"https://mirrors.nju.edu.cn/ubuntu-releases/",
+		"https://cloud-images.ubuntu.com/releases/noble/release/",
+		"https://download.rockylinux.org/pub/rocky/9/images/x86_64/",
+		"https://mirror.example/ubuntu/22.04/",
 	} {
 		if !re.MatchString(u) {
 			t.Errorf("preset source URL rejected by CHECK constraint: %s", u)

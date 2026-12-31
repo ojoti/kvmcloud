@@ -200,12 +200,10 @@ func (a *API) DeleteSnapshot(c *gin.Context) {
 		return
 	}
 
-	var state, volumeID, nodeID, backend string
-	err = row(ctx, tx, query.Select("s.state", "s.volume_id", "v.node_id", "v.backend").
-		From("kvmcloud_core.volume_snapshots s").
-		Join("kvmcloud_core.volumes v ON v.id = s.volume_id AND v.tenant_id = s.tenant_id").
-		Where(sq.Eq{"s.id": snapshotID.String(), "s.tenant_id": p.TenantID.String()}),
-		&state, &volumeID, &nodeID, &backend)
+	var state, volumeID string
+	err = row(ctx, tx, query.Select("state", "volume_id").
+		From("kvmcloud_core.volume_snapshots").
+		Where(sq.Eq{"id": snapshotID.String(), "tenant_id": p.TenantID.String()}), &state, &volumeID)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "snapshot_not_found")
 		return
@@ -214,7 +212,23 @@ func (a *API) DeleteSnapshot(c *gin.Context) {
 		databaseError(c, err)
 		return
 	}
-	if state == "deleted" || state == "deleting" {
+	if state != "available" && state != "error" {
+		fail(c, http.StatusConflict, "snapshot_state_conflict")
+		return
+	}
+	volume, ok := lockSnapshotVolume(ctx, c, tx, p.TenantID.String(), volumeID)
+	if !ok {
+		return
+	}
+	// 按 VM、卷、快照的顺序加锁；等待期间快照可能已经被清理或被另一请求删除。
+	updated, err := changed(exec(ctx, tx, query.Update("kvmcloud_core.volume_snapshots").
+		Set("state", "deleting").
+		Where(sq.Eq{"id": snapshotID.String(), "tenant_id": p.TenantID.String(), "volume_id": volumeID, "state": state})))
+	if err != nil {
+		databaseError(c, err)
+		return
+	}
+	if !updated {
 		fail(c, http.StatusConflict, "snapshot_state_conflict")
 		return
 	}
@@ -232,21 +246,18 @@ func (a *API) DeleteSnapshot(c *gin.Context) {
 		SnapshotID uuid.UUID `json:"snapshot_id"`
 		Backend    string    `json:"backend"`
 		Action     string    `json:"action"`
-	}{eventID, taskID, volUUID, snapshotID, backend, "delete"})
+	}{eventID, taskID, volUUID, snapshotID, volume.backend, "delete"})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "serialization_failed")
 		return
 	}
 	writes := []sq.Sqlizer{
-		query.Update("kvmcloud_core.volume_snapshots").
-			Set("state", "deleting").
-			Where(sq.Eq{"id": snapshotID.String(), "tenant_id": p.TenantID.String()}),
-		query.Insert("kvmcloud_core.tasks").Columns("id", "tenant_id", "volume_id", "node_id", "kind").
-			Values(taskID.String(), p.TenantID.String(), volumeID, nodeID, "volume.snapshot"),
+		query.Insert("kvmcloud_core.tasks").Columns("id", "tenant_id", "volume_id", "node_id", "kind", "vm_id").
+			Values(taskID.String(), p.TenantID.String(), volumeID, volume.nodeID, "volume.snapshot", volume.rootVM),
 		query.Insert("kvmcloud_core.outbox_events").Columns(
 			"id", "tenant_id", "task_id", "node_id", "subject", "payload").
-			Values(eventID.String(), p.TenantID.String(), taskID.String(), nodeID,
-				"kvmcloud.commands."+nodeID, string(payload)),
+			Values(eventID.String(), p.TenantID.String(), taskID.String(), volume.nodeID,
+				"kvmcloud.commands."+volume.nodeID, string(payload)),
 	}
 	for _, write := range writes {
 		if _, err = exec(ctx, tx, write); err != nil {

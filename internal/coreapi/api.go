@@ -212,6 +212,7 @@ func (a *API) Register(parent *gin.RouterGroup) {
 	v1.POST("/nodes/install-token", a.GenerateInstallToken)
 	// 镜像源管理（模块 13）。
 	v1.GET("/image-sources", a.ListImageSources)
+	v1.GET("/image-sources/:id", a.GetImageSource)
 	v1.POST("/image-sources", a.CreateImageSource)
 	v1.PUT("/image-sources/:id", a.UpdateImageSource)
 	v1.DELETE("/image-sources/:id", a.DeleteImageSource)
