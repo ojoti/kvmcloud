@@ -37,7 +37,7 @@ die()   { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
 # ---------------- 默认值 ----------------
 ROLE="menu"
-VERSION="${KC_VERSION:-v1.1.1}"
+VERSION="${KC_VERSION:-v1.2.0}"
 KC_MIRROR="${KC_MIRROR:-auto}"           # auto | gitee | github | cdn
 SWAP_MIRRORS=true
 CONTROL_ADDR=""; JOIN_TOKEN=""; TOKEN_STDIN=false; CONTROL_HTTP_URL=""; CONTROL_CA_CERT=""; CONTROL_TLS_SERVER_NAME=""
@@ -52,7 +52,7 @@ usage() {
 用法（推荐两步式：下载后校验执行）:
   curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kvmcloud-install.sh \
     && sudo bash /tmp/kvmcloud-install.sh all-in-one
-  curl -fsSL https://raw.githubusercontent.com/yuntianojo/kvmcloud/main/install.sh -o /tmp/kvmcloud-install.sh \
+  curl -fsSL https://raw.githubusercontent.com/ojoti/kvmcloud/main/install.sh -o /tmp/kvmcloud-install.sh \
     && sudo bash /tmp/kvmcloud-install.sh control
 
 角色:
@@ -321,7 +321,7 @@ provision_database() {
 # ---------------- 二进制下载（双通道 + sha256 校验 + 回退） ----------------
 release_asset_url() { # $1=name $2=channel → 固定 https 主机 + 已校验版本号
     case "$2" in
-        github) echo "https://github.com/yuntianojo/kvmcloud/releases/download/${VERSION}/kvmcloud-${1}_linux_${ARCH}.tar.gz" ;;
+        github) echo "https://github.com/ojoti/kvmcloud/releases/download/${VERSION}/kvmcloud-${1}_linux_${ARCH}.tar.gz" ;;
         cdn)    echo "https://cdn.kvm.mianyun.cloud/dist/${VERSION}/kvmcloud-${1}_linux_${ARCH}.tar.gz" ;;
         *)      echo "https://gitee.com/yuntianojo/kvmcloud/releases/download/${VERSION}/kvmcloud-${1}_linux_${ARCH}.tar.gz" ;;
     esac
@@ -353,7 +353,7 @@ verify_checksum() { # $1=发行资产名 $2=tarball本地路径 $3=通道
     trap 'rm -f "'"$sums"'"' RETURN
     local url
     case "$channel" in
-        github) url="https://github.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
+        github) url="https://github.com/ojoti/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
         cdn)    url="https://cdn.kvm.mianyun.cloud/dist/${VERSION}/checksums.txt" ;;
         *)      url="https://gitee.com/yuntianojo/kvmcloud/releases/download/${VERSION}/checksums.txt" ;;
     esac

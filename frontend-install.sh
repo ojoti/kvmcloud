@@ -25,7 +25,7 @@ info()  { echo "${GREEN}[INFO]${NC} $*"; }
 warn()  { echo "${YELLOW}[WARN]${NC} $*"; }
 die()   { echo "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
-VERSION="${KC_VERSION:-v0.4.0}"
+VERSION="${KC_VERSION:-v1.2.0}"
 KC_MIRROR="${KC_MIRROR:-cdn}"             # cdn（默认，海外自建分发站）| gitee | github
 API_ADDR="http://127.0.0.1:8080"          # 控制面 API 反代目标
 WEB_ROOT="/var/www/kvmcloud"
@@ -44,7 +44,7 @@ usage() {
   --api-addr ADDR    控制面 API 反代目标（默认 http://127.0.0.1:8080；
                      控制面在其它机器时填 http://IP:8080）
   --mirror SRC       下载通道：cdn | gitee | github（默认 cdn）
-  --version VER      发行版本（默认 v0.4.0）
+  --version VER      发行版本（默认 v1.2.0）
   --domain NAME      控制台域名（可选）。提供后自动用 acme.sh 签发 Let's Encrypt
                      证书并以 https <域名> 发布；不提供则 http 随机端口。
   --port N           控制台端口（仅 --domain 未提供时生效；默认随机 20000-39999）
@@ -96,17 +96,24 @@ fetch() { # $1=url $2=dest（仅 https，主机白名单由调用方保证）
     fi
 }
 
-asset_url() { # $1=name
-    case "$KC_MIRROR" in
+asset_url() { # $1=name $2=channel
+    case "$2" in
         gitee)  echo "https://gitee.com/yuntianojo/kvmcloud/releases/download/${VERSION}/$1" ;;
-        github) echo "https://github.com/yuntianojo/kvmcloud/releases/download/${VERSION}/$1" ;;
+        github) echo "https://github.com/ojoti/kvmcloud/releases/download/${VERSION}/$1" ;;
         *)      echo "https://cdn.kvm.mianyun.cloud/dist/${VERSION}/$1" ;;
     esac
 }
 
-verify_checksum() { # $1=文件路径 $2=文件名 → fail-closed
+verify_checksum() { # $1=文件路径 $2=文件名 $3=下载通道 → fail-closed
     local sums="/tmp/kvmcloud-web-checksums-${VERSION}.txt"
-    fetch "$(asset_url checksums.txt)" "$sums" || die "checksums.txt 下载失败（fail-closed，不安装未校验的前端包）"
+    fetch "$(asset_url checksums.txt "$3")" "$sums" || die "checksums.txt 下载失败（fail-closed，不安装未校验的前端包）"
+    # Gitee 附件可能带固定的 CRLF 前缀，和主安装器一样仅在校验前去掉这两个字节。
+    if [[ "$3" == "gitee" && "$(head -c 2 "$1" | od -An -tx1 | tr -d ' \n')" == "0d0a" ]]; then
+        local clean
+        clean="$(mktemp)"
+        tail -c +3 "$1" > "$clean"
+        mv -f "$clean" "$1"
+    fi
     local expected
     expected="$(grep -E "(/|[[:space:]])${2}\$" "$sums" | awk '{print $1}' | head -1)"
     [[ -n "$expected" ]] || die "checksums.txt 无 $2 条目（fail-closed）"
@@ -131,20 +138,22 @@ fi
 
 # ---------------- 2) 下载 + 校验 ----------------
 TMP="/tmp/kvmcloud-web-${VERSION}.tar.gz"
+channel="$KC_MIRROR"
 # 离线优先：/tmp 已有同名包（SFTP 预传/内网拷贝）直接使用
 if [[ -s "$TMP" ]]; then
     info "使用已存在的本地包 ${TMP}"
 else
     ok=0
-    for ch in "$KC_MIRROR" gitee github; do
-        [[ "$ch" == "$KC_MIRROR" ]] || { [[ "$KC_MIRROR" == "cdn" ]] || continue; }
-        info "下载 web-dist.tar.gz（${ch}）"
-        if fetch "$(asset_url web-dist.tar.gz)" "$TMP"; then ok=1; break; fi
-        warn "通道 ${ch} 不可用"
+    channels=("$KC_MIRROR")
+    if [[ "$KC_MIRROR" == "cdn" ]]; then channels+=(gitee github); fi
+    for channel in "${channels[@]}"; do
+        info "下载 web-dist.tar.gz（${channel}）"
+        if fetch "$(asset_url web-dist.tar.gz "$channel")" "$TMP"; then ok=1; break; fi
+        warn "通道 ${channel} 不可用"
     done
-    [[ $ok -eq 1 ]] || die "前端包下载失败（cdn/gitee 均不可达）。备选：本地 make web-build 后打包上传到 ${TMP}"
+    [[ $ok -eq 1 ]] || die "前端包下载失败（${channels[*]}）。备选：本地 make web-build 后打包上传到 ${TMP}"
 fi
-verify_checksum "$TMP" "web-dist.tar.gz"
+verify_checksum "$TMP" "web-dist.tar.gz" "$channel"
 tar -tzf "$TMP" >/dev/null 2>&1 || die "包损坏：tar 列表失败"
 tar -xzf "$TMP" -C /tmp && [[ -f /tmp/index.html ]] || die "包结构异常（缺 index.html）"
 
