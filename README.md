@@ -1,126 +1,69 @@
 # kvmcloud
 
-四维超开的轻量 KVM 云平台：**CPU / 内存 / 磁盘 / 网络带宽**统一超分调度，带宽支持 **保障（min）— 借用（borrow）— 抢占（preempt）** 语义与租户共享带宽池。
+面向 IDC 和自建集群的轻量级 KVM 云平台。用一个 Web 控制台管理计算节点、镜像和虚拟机，按 **CPU、内存、磁盘、保障带宽** 四个维度调度资源。
 
-```
-┌────────────────────────── 控制面 kvmcloud-control ──────────────────────────┐
-│  HTTP API :8080（Gin）      gRPC :9443（节点注册/心跳）    水位监控（≥90% 告警） │
-│  ├─ 四维超开放置 PlaceVM    ├─ Register（JOIN_TOKEN，幂等） └─ overcommit_alerts │
-│  ├─ 带宽仲裁（保障/借用/抢占）└─ Heartbeat（快照 + 看门狗 offline）              │
-│  └─ 共享池管理                                          PostgreSQL（squirrel）  │
-└────────────────────────────────────┬────────────────────────────────────────┘
-                               gRPC（9443）
-┌────────────────────────────────────┴──────────── 计算节点 kvmcloud-agent ─────┐
-│  注册/心跳 · TC HTB QoS（rate=min, ceil 动态）· 资源采集 · 内存气球 · KSM        │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
-![示例图片](.github/light-nodes.png)
-示例图片
-## 核心语义
+[下载 v1.2.0](https://github.com/ojoti/kvmcloud/releases/tag/v1.2.0) · [快速开始](#快速开始) · [部署指南](docs/deploy.md) · [功能详解](docs/features.md) · [OpenAPI](docs/api/core-openapi.yaml)
 
-**四维超开**（每节点可独立调优）：
+![kvmcloud 仪表盘：全球节点分布、主控占用和各节点的四维资源水位](.github/light-nodes.png)
 
-| 维度 | 校验公式 | 默认比 |
-| --- | --- | --- |
-| CPU | `ΣvCPU ≤ physical × ratio` | 4.0 |
-| 内存 | `Σmem ≤ physical × ratio` | 1.5 |
-| 磁盘（精简置备） | `Σdisk ≤ physical × ratio` | 2.0 |
-| 带宽 | `Σmin_kbps ≤ NIC × ratio` | 1.0 |
-
-放置请求任一维超限即拒绝（`409 overcommit_exceeded`，错误含维度名），四维同事务原子更新。
-
-**带宽三场景**（`internal/bandwidth`，纯函数 + advisory lock 串行化同池）：
-
-1. **保障**：创建策略时两级校验——节点侧 `Σmin ≤ NIC×ratio`、池侧 `Σmin ≤ capacity`；
-2. **借用**：池余量充足直接授予（`granted`），ceil 从 min 提升到 min+granted；
-3. **抢占**：余量不足按优先级压回低优先级借用方（永不低于其 min），凑足授予（`preempted`）；凑不足整体拒绝（`denied`）。全部事件落 `borrow_events` 审计。
-
-**水位告警**：任一维 `allocated/(physical×ratio) ≥ 0.90` 写入告警（阈值可配，10 分钟冷却），心跳回执携带四维水位。
+*v1.2.0 控制台，截图使用模拟数据。点击地图上的节点可查看该节点的虚拟机。*
 
 ## 快速开始
 
-**极客模式**一行命令（两步式：下载后校验执行；自动识别发行版、换国内源、自动建库）：
+单机体验需要一台使用 systemd 的 Linux 主机，支持 `amd64` 或 `arm64`。要运行虚拟机，请先确认计算节点可用 `/dev/kvm`。主控已内嵌控制台，无需单独部署前端。
+
+在空目录中下载并校验 **v1.2.0** 安装器。下面的命令只在校验通过后启动安装：
 
 ```bash
-curl -fsSL https://gitee.com/yuntianojo/kvmcloud/raw/main/install.sh -o /tmp/kvmcloud-install.sh \&& sudo bash /tmp/kvmcloud-install.sh all-in-one      # 或 control / agent --control-addr IP:9443 --token TOKEN
+base=https://github.com/ojoti/kvmcloud/releases/download/v1.2.0
+curl -fsSL --proto '=https' "$base/install.sh" -o install.sh &&
+  echo 'ed504908a0a5de323998bf3eeac57b560e5d1073cf2329869b3fdf9984a66e4e  install.sh' | sha256sum -c - &&
+  sudo bash install.sh all-in-one --mirror github --version v1.2.0
 ```
 
-**海外用户**走自建德国 CDN 分发（默认 `--mirror cdn`，二进制与安装器均从 CDN 分发并 sha256 校验）：
+安装器会安装 PostgreSQL、Redis、KVM 和 libvirt，并启用主控与计算节点服务。首次安装主控会尝试向授权站登记主机名、版本和安装标识；申请失败不影响使用。分机部署和配置说明见[部署指南](docs/deploy.md)。
 
-```bash
-curl -fsSL https://cdn.kvm.mianyun.cloud/install-overseas.sh -o /tmp/kc-os.sh && sudo bash /tmp/kc-os.sh all-in-one
-```
+1. **登录控制台**：使用安装摘要中的完整地址。HTTP 只监听 `127.0.0.1`，远程访问请用 [SSH 端口转发或 HTTPS](docs/deploy.md#访问控制台)。初始账号为 `admin`，初始密码见主控 `/etc/cloud/control.env` 中的 `ADMIN_PASSWORD`。
+2. **准备镜像**：打开「镜像市场 → 镜像源」，同步一个云镜像源，例如 `ubuntu-cloud-24.04`。同步只更新目录，不会下载镜像文件。
+3. **创建虚拟机**：在「远程镜像」选择与节点架构匹配、带 SHA-256 的云镜像，下载到在线节点。等「本地镜像」显示「可用」后点击「创建虚拟机」，确认规格和网络 ID，在「任务」中查看结果。
 
-**控制台（Web 前端）**：`v0.5.0` 起已内嵌进主控二进制（go:embed），安装主控即自带控制台——默认藏在 `http://<IP>:<随机端口>/<随机路径>/`（安装完成摘要打印完整入口；隐身防扫描，`/` 与 API 均不受影响，`cat /var/lib/kvmcloud/control-ui-path` 可找回）。无需 nginx / 单独安装。旧的独立安装器（nginx + CDN 分发）继续兼容；如需自定义域名/HTTPS，见下节「内置 HTTPS」。
+![镜像市场：按来源、架构和格式筛选远程镜像，查看校验值或批量下载](.github/image-market.png)
 
-```bash
-curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh && sudo bash /tmp/kc-web.sh
-# 控制面在其它机器时：sudo bash /tmp/kc-web.sh --api-addr http://<主控IP>:8080
-```
+## 平台能力
 
-控制面没装时会提示先跑主控安装；重新执行脚本即覆盖升级。
+| 场景 | 可以做什么 |
+| --- | --- |
+| 节点调度 | 按节点配置四维超开比，查看资源水位和告警；指定节点或由调度器选择满足条件的节点。 |
+| 虚拟机 | 按名称、IP 或 ID 查找实例，查看详情，管理电源、变配、迁移、停机重装和回收站恢复。 |
+| 镜像市场 | 使用预置或自建 HTTPS 镜像源，批量同步目录、核对 SHA-256、按节点下载并重试失败项。 |
+| 网络与存储 | 配置安全组、端口转发和共享带宽池，管理云盘与快照。共享池支持保障、借用和按优先级抢占。 |
+| 运维与对接 | 跟踪异步任务、查询审计记录、配置 TLS 证书，给服务端签发限定权限的 API Key。 |
 
-**经典方式**：
+新装环境预置 10 个第三方镜像源，实际可下载的镜像取决于源站目录和校验清单。参见[镜像源配置与排查](docs/features.md#镜像市场)。
 
-```bash
-# 单机全栈（开发/体验/小规模生产）
-export DATABASE_URL="postgres://kvmcloud:<密码>@127.0.0.1:5432/kvmcloud"
-sudo -E ./install.sh all-in-one
+## 部署与维护
 
-# 生产：主控
-sudo -E ./install.sh control
+主控 `kvmcloud-control` 提供 Web 控制台、REST API 和 gRPC 服务。计算节点 `kvmcloud-agent` 主动连接主控，执行镜像拉取、虚拟机操作和带宽控制，无需开放 Agent 管理端口。
 
-# 生产：每台计算节点（不装 PG/Redis/NATS，只装 KVM/libvirt/TC）
-sudo ./install.sh agent --control-addr 10.0.0.10:9443 --token <JOIN_TOKEN> \
-    --cpu-ratio 4 --mem-ratio 1.5 --disk-ratio 2 --bw-ratio 1
-```
+| 安装角色 | 使用场景 |
+| --- | --- |
+| `all-in-one` | 同机部署主控与计算节点，适合体验和小规模环境。 |
+| `control` | 单独部署主控。接入远端节点前，先配置受节点信任的 TLS 证书。 |
+| `agent` | 接入已有主控。通过 `--token-stdin` 输入注册令牌，勿将令牌放入命令行。 |
 
-三形态（all-in-one / control+多 agent / agent-only）行为完全一致：依赖服务只装一份；Agent 不监听端口；端口规划 8080/9443/5432/6379/4222。完整步骤与验收见 [docs/deploy.md](docs/deploy.md)，功能全景见 [docs/features.md](docs/features.md)。
-
-## 内置 HTTPS（控制台证书）
-
-控制台证书两种配置方式（互斥，部署配置优先）：
-
-1. **control.env（推荐生产）**：`/etc/cloud/control.env` 配置 `CONTROL_TLS_CERT` / `CONTROL_TLS_KEY`（PEM 绝对路径）后重启 `cloud-control`，主控额外监听 `CONTROL_HTTPS_ADDR`（默认 :443）；外部 acme.sh 续期替换文件后**热生效无需重启**（调一次 Reload 或重启均可）。
-2. **控制台上传**：打开控制台 → 「系统设置」→ 粘贴/选择证书 + 私钥 PEM 与访问域名，保存即热生效；证书持久化在主控数据目录（`$KVCLOUD_DATA_DIR/tls/`，0600），重启自动恢复。env 模式已配置时上传被拒绝（409），防止静默覆盖部署配置。
-
-证书校验 fail-closed：cert/key 必须配对（`tls.X509KeyPair`），上传时校验证书域名与所填域名匹配（精确或单级通配）；私钥只写主控数据目录，不入数据库、不回显。
+Linux 发行版二进制默认自动更新。需要固定维护窗口时，在相应服务的环境文件中设置 `KC_AUTO_UPDATE=check`，只检查新版本。详见[自动更新与回滚](docs/deploy.md#7-本体自动更新)。
 
 ## 开发
 
+准备 Go（版本见 [go.mod](go.mod)）、Node.js、npm 和 Make，在仓库根目录执行：
+
 ```bash
-make build     # bin/kvmcloud-control（自动先构建前端 embed 进二进制）+ bin/kvmcloud-agent
-make test      # 单元测试（调度/仲裁/水位/QoS 命令生成）
-make coverage  # 覆盖率
-cd web && npm ci && npm run build   # 仅前端产物（已包含在 make build 中）
+make build     # 先构建 Vue 控制台，再生成 bin/kvmcloud-control 和 bin/kvmcloud-agent
+make test      # Go 测试
+make coverage  # 测试覆盖率
 ```
 
-控制台 14 个页面：仪表盘（水位总览 + 新架构聚合）/ 虚拟机（创建 + 变配/迁移/回收站 + 任务轮询）/ 镜像市场（源同步 + 远端多选拉取 + 本地状态轮询）/ 云盘快照 / 安全组 / 端口转发 / 流量包 / 节点（超开比调优 + Pull 式接入向导）/ 带宽策略（借用/抢占 + VM 指标图）/ 共享池 / 任务 / 审计 / 水位告警 / **系统设置（TLS 证书上传与热生效）**。
-
-控制台鉴权：新架构 API 走 `Bearer <KVMCLOUD_CONSOLE_TOKEN>`（主控 control.env，安装器随机生成，浏览器首次访问时粘贴一次）；前置缺失（Redis/令牌/基线迁移）时主控自动降级为 legacy-only。
-
-## 自动更新
-
-`kvmcloud-control` / `kvmcloud-agent` 内置自更新（默认开启）：定时检测 Gitee/GitHub 双通道新版本 → `checksums.txt` SHA-256 校验下载 → 原子替换二进制 → `systemctl restart` + 健康探测，失败自动回滚旧版。`KC_AUTO_UPDATE=check` 仅检测告警，`off` 关闭；详见 [docs/deploy.md](docs/deploy.md#6-本体自动更新)。
-
-## 安全设计
-
-- **源码零 SQL 文本**：语句经 squirrel 构建器生成，参数一律绑定占位符；DDL 为内嵌静态文件。
-- **凭据不落源码**：`DATABASE_URL`、`CONTROL_JOIN_TOKEN` 等只从环境变量读取；env 文件 0600；`config/*.env.example` 不含可用凭据。
-- **命令白名单**：Agent 侧仅 tc/virsh/nproc/df/free 可达，参数列表执行不经 shell，接口名正则白名单校验。
-- **令牌校验**：注册令牌常量时间比较，支持有效期与一次性使用。
-
-## 目录
-
-```
-api/proto/           gRPC 协议（Register/Heartbeat/QoS 下发）
-cmd/control|agent    两个入口
-internal/            store / bandwidth / monitor / grpcserver / api / agentlib / auth / model / pb
-deploy/              systemd 单元
-web/                 Vue3 控制台
-install.sh           三形态安装/卸载
-docs/deploy.md       部署指南（含 API 示例与故障排查）
-```
+只开发前端可执行 `cd web && npm ci && npm run dev`。开发服务器将 `/api` 转发至 `127.0.0.1:8080`，请使用隔离的开发主控。
 
 ## 赞助者
 我们衷心感谢各位赞助者为我们提供的资金、服务器以及其他帮助。在大多数情况下，即使几乎没有反馈或回赠，他们依然慷慨地给予了我们这些支持。

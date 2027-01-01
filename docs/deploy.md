@@ -1,37 +1,35 @@
 # kvmcloud 部署指南
 
+适用版本：[v1.2.0](https://github.com/ojoti/kvmcloud/releases/tag/v1.2.0) · [访问控制台](#访问控制台) · [预置镜像源](#预置第三方镜像源) · [故障排查](#10-故障排查)
+
 四种使用路径：**单机全栈**（开发/体验/小规模生产）、**主控+多节点**（生产集群）、
 **单节点接入已有主控**（扩容）、**源码部署**。
 
-> 通用端口规划：HTTP 8080（仅 loopback）/ HTTPS 443 / gRPC TLS 9443 / PostgreSQL 5432 / Redis 6379 / NATS 4222。
-> Agent 不监听端口（主动连主控）。
+> 安装器默认将 HTTP 绑定到 `127.0.0.1` 的随机端口（20000–29000），源码直跑默认 `127.0.0.1:8080`。
+> 远端 Agent 主动连接主控的 HTTPS 443 和 gRPC TLS 9443。数据库和 Redis 无需对公网开放。
 
 ---
 
-## 0. 准备：获取二进制
+## 0. 准备安装器
 
-方式 A —— Release 包（推荐）：
-
-```bash
-# 从 GitHub Releases 下载 kvmcloud-control 与 kvmcloud-agent
-# 或 make release 生成本地发行包（goreleaser）
-```
-
-方式 B —— 源码编译：
+准备使用 systemd 的 Linux 主机（amd64 或 arm64）、`curl`、`sha256sum` 和管理员权限。计算节点应启用硬件虚拟化并可访问 `/dev/kvm`。以下命令在每台待安装的主机上各执行一次，使用新建的空目录：
 
 ```bash
-git clone https://gitee.com/yuntianojo/kvmcloud.git kvmcloud
-cd kvmcloud && make build
-# 产物：bin/kvmcloud-control  bin/kvmcloud-agent
+base=https://github.com/ojoti/kvmcloud/releases/download/v1.2.0
+curl -fsSL --proto '=https' "$base/install.sh" -o install.sh &&
+  echo 'ed504908a0a5de323998bf3eeac57b560e5d1073cf2329869b3fdf9984a66e4e  install.sh' | sha256sum -c -
 ```
+
+确认输出 `install.sh: OK` 后再选择下面的一种安装角色。校验失败时停止，核对发行版与 `checksums.txt`，不要跳过验证。
+
+`--mirror github` 优先从 GitHub 取包；也可选 `gitee` 或 `cdn`，失败时安装器会尝试其他通道。使用 Gitee 通道时，如需保留系统软件源，加 `--no-mirror-swap`。主控首次安装时默认向 `auth.kvm.mianyun.cloud` 发送安装令牌、主机名、版本和安装标识申请授权；申请失败不阻塞安装。授权信息保存在 `/etc/cloud/license.env`，与控制台登录账号不同。
 
 ---
 
 ## 1. 单机全栈（all-in-one）
 
 ```bash
-export DATABASE_URL="postgres://kvmcloud:<密码>@127.0.0.1:5432/kvmcloud"
-sudo -E ./install.sh all-in-one
+sudo bash install.sh all-in-one --mirror github --version v1.2.0
 ```
 
 安装器行为：
@@ -47,10 +45,30 @@ sudo -E ./install.sh all-in-one
 验证：
 
 ```bash
-systemctl is-active cloud-control cloud-agent   # 均 active
-curl -s http://127.0.0.1:8080/healthz           # {"status":"ok"...}
-curl -s http://127.0.0.1:8080/api/v1/nodes      # 至少 1 个节点 online
+systemctl is-active cloud-control cloud-agent
+addr=$(sudo sed -n 's/^CONTROL_HTTP_ADDR=//p' /etc/cloud/control.env)
+curl -fsS "http://$addr/healthz"
 ```
+
+两个服务都应显示 `active`，健康检查应包含 `"status":"ok"` 和 `"core_api":"mounted"`。若 `core_api` 是 `disabled`，即使 HTTP 返回 200 也不能正常登录，请检查 `journalctl -u cloud-control` 中的数据库迁移、Redis 和令牌配置错误。
+
+### 访问控制台
+
+在主控本机打开安装摘要中的完整 URL。找回默认安装地址时，只需读取监听地址和入口路径，无需输出整个环境文件：
+
+```bash
+addr=$(sudo sed -n 's/^CONTROL_HTTP_ADDR=//p' /etc/cloud/control.env)
+prefix=$(sudo cat /var/lib/kvmcloud/control-ui-path)
+printf 'http://%s%s/\n' "$addr" "$prefix"
+```
+
+例如，摘要给出 `http://127.0.0.1:24371/kc-9f8e2d1a/` 时，在**自己的电脑**上建立隧道，将示例主机和远端端口 `24371` 换成实际值：
+
+```bash
+ssh -N -L 127.0.0.1:18080:127.0.0.1:24371 ops@control.example.com
+```
+
+保持 SSH 连接，在本地浏览器打开 `http://127.0.0.1:18080/kc-9f8e2d1a/`，路径使用安装摘要中的实际值。以 `admin` 和主控 `/etc/cloud/control.env` 中的初始 `ADMIN_PASSWORD` 登录。不要分享环境文件或安装摘要截图。日常远程访问建议配置[内置 HTTPS](#内置-https)。
 
 ---
 
@@ -59,13 +77,10 @@ curl -s http://127.0.0.1:8080/api/v1/nodes      # 至少 1 个节点 online
 ### 2.1 主控机
 
 ```bash
-export DATABASE_URL="postgres://kvmcloud:<密码>@<db-host>:5432/kvmcloud"
-export CONTROL_JOIN_TOKEN="<随机 40+ 位令牌>"   # 或让安装器生成
-sudo -E ./install.sh control
-# 安装器会打印/保存令牌：cat /etc/cloud/join-token
-# 远程启用前，配置 CONTROL_TLS_CERT/CONTROL_TLS_KEY 并重启；或经 SSH 隧道打开
-# 本机 HTTP 控制台上传证书。未配置有效证书时，远端 gRPC TLS 握手会失败。
+sudo bash install.sh control --mirror github --version v1.2.0
 ```
+
+默认自动建库并将注册令牌存入 `/etc/cloud/join-token`。使用外部 PostgreSQL 时需向安装进程提供 `DATABASE_URL`，并确保迁移账号具备所需权限。先按[访问控制台](#访问控制台)配置 TLS，再接入远端 Agent。
 
 节点安装令牌向导目前保持禁用。`POST /api/v1/nodes/install-token` 返回
 `503 install_token_enrollment_unavailable`。当前 bootstrap 仍使用共享 JOIN_TOKEN：
@@ -73,28 +88,17 @@ sudo -E ./install.sh control
 共享令牌为尚未签发 secret 的已登记节点首次签发，因此首次接入/迁移仍有抢先认领窗口。
 不要把共享令牌长期发给不可信节点；该窗口需由未来按节点绑定的一次性迁移令牌彻底关闭。
 
-后续实现时，公开接入地址需要在 `/etc/cloud/control.env` 中配置：
+可选令牌策略（`/etc/cloud/control.env`）：下例将注册令牌有效期设为 24 小时。`CONTROL_JOIN_TOKEN_SINGLE_USE` 仅在进程内限制，不能作为跨重启或多副本的一次性凭据。
 
 ```ini
-CONTROL_PUBLIC_GRPC_ADDR=control.example.com:9443
-CONTROL_PUBLIC_HTTP_URL=https://control.example.com
-```
-
-gRPC 地址必须是有效的 `host:port`；HTTPS 地址必须是无路径、查询或片段的
-`https://` origin。两者的主机名都必须能通过 Agent 的 TLS 证书校验（SAN 与
-系统信任链匹配）。当前这些设置仅供后续接通注册协议使用。
-
-可选令牌策略（`/etc/cloud/control.env`）：
-
-```ini
-CONTROL_JOIN_TOKEN_TTL_HOURS=24       # 有效期
-CONTROL_JOIN_TOKEN_SINGLE_USE=false   # 进程内按节点限制；重启/多副本不构成持久单次令牌
+CONTROL_JOIN_TOKEN_TTL_HOURS=24
+CONTROL_JOIN_TOKEN_SINGLE_USE=false
 ```
 
 ### 2.2 每台计算节点
 
 ```bash
-sudo ./install.sh agent \
+sudo bash install.sh agent --mirror github --version v1.2.0 \
   --control-addr control.example.com:9443 \
   --control-http-url https://control.example.com \
   --token-stdin \
@@ -113,8 +117,8 @@ shell 历史或环境变量。安装器会先把令牌写入权限为 `0600` 的
   私有 CA 可预先放到 Agent 主机并传入 `--control-ca-cert /etc/cloud/control-ca.pem`；
   仅当 gRPC 地址是 IP/别名而证书 SAN 使用另一个 DNS 名时，额外传
   `--control-tls-server-name control.example.com`。HTTP API 始终必须是 HTTPS；
-- 注册幂等：同 `--node-name` 重装返回同一节点 ID；
-- 验收：主控上 `GET /api/v1/nodes` 可见全部节点且 `status=online`。
+- 重装同名节点时保留原节点凭据；已有节点不能仅凭共享注册令牌重新注册。
+- 验收：在主控的「节点」页确认节点在线，并核对主机名和容量。
 
 ---
 
@@ -123,7 +127,7 @@ shell 历史或环境变量。安装器会先把令牌写入权限为 `0600` 的
 与 2.2 完全一致（节点零控制面依赖）：
 
 ```bash
-sudo ./install.sh agent --control-addr control.example.com:9443 \
+sudo bash install.sh agent --mirror github --version v1.2.0 --control-addr control.example.com:9443 \
   --control-http-url https://control.example.com --token-stdin
 ```
 
@@ -136,7 +140,7 @@ sudo ./install.sh agent --control-addr control.example.com:9443 \
 已装环境跳过系统依赖：
 
 ```bash
-sudo ./install.sh agent --control-addr control.example.com:9443 \
+sudo bash install.sh agent --mirror github --version v1.2.0 --control-addr control.example.com:9443 \
   --control-http-url https://control.example.com --token-stdin --no-deps
 ```
 
@@ -144,85 +148,71 @@ sudo ./install.sh agent --control-addr control.example.com:9443 \
 
 ## 4. 源码直跑（开发）
 
+在隔离的开发环境中准备 PostgreSQL、Redis、Go、Node.js、npm 和 Make。主控需要可写的数据目录。不要复用生产数据库、节点凭据或密钥。
+
 ```bash
-# 1) 准备数据库
-createdb kvmcloud
-
-# 2) 控制面
-export DATABASE_URL="postgres://postgres@127.0.0.1:5432/kvmcloud?sslmode=disable"
-export CONTROL_JOIN_TOKEN="dev-token-123"
-go run ./cmd/control
-
-# 3) Agent（另一终端；无 KVM 的开发机可正常注册，libvirt 相关功能自动降级）
-export CONTROL_ADDR="127.0.0.1:9443"
-export JOIN_TOKEN="dev-token-123"
-export NODE_NAME="dev-node"
-go run ./cmd/agent
+git clone --branch v1.2.0 https://github.com/ojoti/kvmcloud.git
+cd kvmcloud
+make build
+make test
 ```
+
+1. 主控：提供 `DATABASE_URL`、`REDIS_URL`、`CONTROL_JOIN_TOKEN`、`KVMCLOUD_CONSOLE_TOKEN` 和 `ADMIN_PASSWORD`。三个凭据应独立生成。运行 `./bin/kvmcloud-control`，检查 `http://127.0.0.1:8080/healthz`。
+2. 同机 Agent：设置 `CONTROL_ADDR=127.0.0.1:9443`、`NODE_NAME=dev-node`，首次接入由受控配置提供与主控注册令牌对应的 `JOIN_TOKEN`，运行 `./bin/kvmcloud-agent`。
+3. 独立调试前端时在 `web/` 下执行 `npm run dev`，默认代理目标为本机 8080 端口。
 
 ---
 
-## 5. 放置 VM 与带宽语义
+## 5. 创建虚拟机与查询任务
 
-```bash
-# 建共享池：100 Mbps
-curl -X POST http://127.0.0.1:8080/api/v1/pools \
-  -H 'Content-Type: application/json' \
-  -d '{"tenant_name":"t1","name":"pool-a","total_capacity_kbps":100000}'
+首次使用可直接在控制台完成[镜像准备和建机](features.md#镜像市场)。服务端对接使用 `https://主控域名/api/v1`，不包含控制台的随机路径。下列请求需要 `Authorization: Bearer <API_KEY>`，密钥只保存在调用方服务端。
 
-# 放置 VM（四维校验：cpu/mem/disk/bw 任一超限返回 409 overcommit_exceeded）
-curl -X POST http://127.0.0.1:8080/api/v1/vms \
-  -H 'Content-Type: application/json' \
-  -d '{"tenant_name":"t1","name":"vm-1","flavor":"2c4g","vcpus":2,"mem_mb":4096,
-       "disk_gb":40,"min_kbps":10000,"max_kbps":50000,
-       "shared_pool_id":"<pool-id>"}'
+控制台默认签发只读密钥。查询需要 `images:read` 和 `vms:read`，建机还需要 `vms:write`。具备 `settings:write` 和所需授权的管理员可以通过 `POST /api/v1/api-keys` 在签发时显式指定 `scopes`。不要给只做查询的系统授予写权限。
 
-# 借用（池余量足→granted；不足→抢占低优先级→仍不足→denied）
-curl -X POST http://127.0.0.1:8080/api/v1/policies/<policy-id>/borrow \
-  -H 'Content-Type: application/json' -d '{"requested_kbps":30000}'
+1. 从 `GET /local-images?state=available` 取可用镜像的 `id`，从 `GET /networks` 取目标网络的 `id`。
+2. **以下请求会实际创建虚拟机并占用配额**。向 `POST /vms` 发送 `Content-Type: application/json` 和 `Idempotency-Key`（每次新建使用独立 UUID）。将示例中的两个 UUID 替换为上一步的实际值。
 
-# 回收借用
-curl -X POST http://127.0.0.1:8080/api/v1/policies/<policy-id>/release
-
-# 借用审计 / 水位告警
-curl -s http://127.0.0.1:8080/api/v1/events
-curl -s http://127.0.0.1:8080/api/v1/alerts
-
-# 节点超开比调优（在线生效）
-curl -X PUT http://127.0.0.1:8080/api/v1/nodes/<node-id>/ratios \
-  -H 'Content-Type: application/json' \
-  -d '{"cpu_overcommit_ratio":4,"mem_overcommit_ratio":1.5,
-       "disk_overcommit_ratio":2,"bw_overcommit_ratio":1}'
+```json
+{
+  "name": "web-01",
+  "image_id": "11111111-1111-4111-8111-111111111111",
+  "network_id": "22222222-2222-4222-8222-222222222222",
+  "vcpus": 2,
+  "memory_mib": 4096,
+  "root_disk_gib": 40,
+  "bandwidth": { "min_kbps": 10000, "max_kbps": 50000, "priority": 20 }
+}
 ```
+
+3. `202 Accepted` 只代表请求已受理。保存 `vm_id` 和 `task_id`，用 `GET /tasks/{task_id}` 跟踪任务，再用 `GET /vms/{vm_id}` 和 `GET /vms/{vm_id}/addresses` 核对实例状态与地址。
+4. 请求超时时，用**相同的幂等键和请求体**重试。已提交的结果会重放；同键修改参数会收到 `409 idempotency_conflict`。其他字段与响应见 [OpenAPI](api/core-openapi.yaml)。
 
 ---
 
-## 6. 控制台与新架构 API（12 模块 + 镜像模块）
+## 6. 控制台与核心 API
 
-主控启动时自动装配新架构租户面（`internal/coreapi`）到 :8080，与 legacy 引擎共享端口。
-**任一前置缺失自动降级 legacy-only（旧控制台功能不受影响）**，降级原因见主控日志：
+控制台、核心 API 和旧版管理接口使用同一主控服务。核心 API 未挂载时，登录和受保护的管理接口不可用；请先检查主控日志和 `/healthz`。
 
 | 前置 | 环境变量 | 说明 |
 | --- | --- | --- |
-| kvmcloud_core 基线 | `KVMCLOUD_CORE_MIGRATE=true`（默认）、`KVMCLOUD_CORE_DSN`（默认 DATABASE_URL） | 首次启动幂等应用 001→002→003（+004/005 增量补建）并种子平台租户/默认网络；迁移账号需 CREATEROLE（安装器已保证） |
+| kvmcloud_core 基线 | `KVMCLOUD_CORE_MIGRATE=true`（默认）、`KVMCLOUD_CORE_DSN`（默认 DATABASE_URL） | 启动时应用迁移，初始化平台租户和默认网络；迁移账号需 CREATEROLE |
 | Redis | `REDIS_URL`（默认 `redis://127.0.0.1:6379`，`none` 显式关闭） | 登录限速、会话与带宽指标缓存 |
-| 控制台鉴权 | `KVMCLOUD_CONSOLE_TOKEN`（安装器随机生成） | 新架构 API 的静态 Bearer；浏览器首次访问控制台时粘贴一次（存 localStorage） |
+| 控制台鉴权 | `ADMIN_USERNAME`、`ADMIN_PASSWORD`、`KVMCLOUD_CONSOLE_TOKEN` | 日常用账号密码登录；安装器生成的静态令牌仅作应急凭据，不提供给第三方 |
 | 节点接入向导 | 暂不可用 | 短期安装令牌尚未接入注册/凭据签发；端点固定 fail-closed 返回 503，不会签发不可用凭据 |
 
 ### 控制台前端内嵌（v0.5.0 起）
 
 前端产物（Vue3 + Vite 构建）**直接 embed 进主控二进制**（`go:embed web/dist`）：
-安装主控即自带控制台，浏览器打开 `http://<主控IP>:8080/` 直接使用——无 nginx、无 CDN 依赖。
+安装主控即自带控制台，使用安装摘要打印的入口，无需另装 nginx。
 
-- 路由规则：`/api/*` / `/grpc*` 等业务前缀之外的 GET 返回静态资源；未命中的前端路由回退
-  `index.html`（SPA fallback）；`/api/*` 未命中返回 JSON 404（不回 HTML）；
+- 在正确入口前缀下，前端路由回退到 `index.html`；`/api/*` 未命中返回 JSON 404；
 - `web/dist` 缺产物时仍可编译（`.placeholder` 占位），访问返回 JSON 404 提示——
   `make control` 已把 `frontend` 设为前置依赖，正常构建必有 UI；
 - 历史 nginx 安装器（frontend-install.sh）继续可用，适合需要 CDN 分发/自定义静态层的部署。
 
 ### 控制台隐身入口（随机路径 + 随机端口）
 
-控制台默认**不可扫描发现**：安装器生成随机 HTTP 端口（20000-29000），
+新装环境下，安装器生成随机 HTTP 端口（20000-29000），
 HTTP 仅绑定 `127.0.0.1`；主控自动生成随机入口路径并持久化。入口形如
 `http://127.0.0.1:24371/kc-9f8e2d1a/`。远程访问使用 HTTPS，或通过 SSH 本地端口转发。
 
@@ -238,14 +228,14 @@ HTTP 仅绑定 `127.0.0.1`；主控自动生成随机入口路径并持久化。
 隐身路径仅是 UI 路由，不是安全边界。Agent/API 经 `/api/` 前缀，与 UI 前缀无关；
 HTTP listener loopback 限制与该路径独立生效。
 
-### 内置 HTTPS（TLS 证书）
+### 内置 HTTPS
 
 主控内置 HTTPS 监听（`internal/tlsmgr`），同一证书也供远程 gRPC TLS 使用；
 远端 Agent 校验证书链和主机名。证书两种来源，**互斥、部署配置优先**：
 
 | 方式 | 配置 | 热生效 | 适用 |
 | --- | --- | --- | --- |
-| control.env | `CONTROL_TLS_CERT` / `CONTROL_TLS_KEY`（PEM 绝对路径）+ `CONTROL_HTTPS_ADDR`（默认 :443） | 外部 acme.sh 续期替换文件后热生效（无需重启） | 生产（脚本化签发管线） |
+| control.env | `CONTROL_TLS_CERT` / `CONTROL_TLS_KEY`（PEM 绝对路径）+ `CONTROL_HTTPS_ADDR`（默认 :443） | 首次配置重启服务，后续替换文件后发送 SIGHUP 重载 | 生产（脚本化签发管线） |
 | 控制台上传 | 控制台 →「系统设置」→ 证书/私钥 PEM + 域名 | 保存即热生效 | 快速启用（无签发管线） |
 
 - env 配置后控制台上传被拒（409 `tls_env_mode`），防止静默覆盖部署侧配置；
@@ -270,28 +260,23 @@ acme.sh --issue --dns dns_cf -d panel.example.com
 acme.sh --install-cert -d panel.example.com \
   --fullchain-file /etc/cloud/tls/panel.example.com.fullchain.pem \
   --key-file      /etc/cloud/tls/panel.example.com.key \
-  --reloadcmd     "kill -HUP \$(pgrep -f kvmcloud-control)"
+  --reloadcmd     "systemctl kill --kill-who=main --signal=HUP cloud-control"
 # control.env 配置 CONTROL_TLS_CERT=/etc/cloud/tls/panel.example.com.fullchain.pem
 #             CONTROL_TLS_KEY=/etc/cloud/tls/panel.example.com.key 后重启一次即可；
 # 之后每次续期 acme.sh 会自动发 SIGHUP，证书热生效（无需重启）。
 ```
 
-### 控制台页面（web/，14 个）
+### 可选：独立 nginx 前端
 
-仪表盘（新架构聚合）/ 虚拟机（创建：本地镜像或远端按需拉取 202+任务轮询；行内变配/迁移/回收站/带宽调整）/
-镜像市场（源 CRUD/同步、远端多选拉取、本地 pull_state 七态轮询）/ 云盘快照 / 安全组（绑定=全量替换）/
-端口转发 / 流量包（购买+余量）/ 节点（接入向导：安装命令+复制+Token 倒计时）/ 带宽策略（+VM 指标图）/
-共享池 / 任务中心 / 审计日志（keyset 分页）/ 水位告警 / 系统设置（TLS 证书上传与热生效）。
-
-### 控制台安装（frontend-install.sh）
-
-前端用独立安装器（两步式：下载后执行；nginx 未装则自动装；包从发行通道下载并按
-`checksums.txt` 做 sha256 校验，**fail-closed**）：
+一般部署使用内嵌控制台即可。若确需独立部署，在主控机从同一 [Release](https://github.com/ojoti/kvmcloud/releases/tag/v1.2.0) 获取 `frontend-install.sh`，按 `checksums.txt` 核对后执行。使用实际监听地址作为反向代理目标，域名替换为已指向主控的域名：
 
 ```bash
-curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh \
-  && sudo bash /tmp/kc-web.sh
+addr=$(sudo sed -n 's/^CONTROL_HTTP_ADDR=//p' /etc/cloud/control.env)
+sudo bash frontend-install.sh --mirror github --version v1.2.0 \
+  --api-addr "http://$addr" --domain console.example.com
 ```
+
+使用独立 nginx 监听 443 前，先规划主控的 `CONTROL_HTTPS_ADDR`，避免两个服务抢占同一端口；远端 Agent 的控制面地址和证书也需相应调整。
 
 - 落地 `/var/www/kvmcloud`，站点配置 `/etc/nginx/sites-available/kvmcloud.conf`
   （静态托管 + `/api/` 反代 `--api-addr`，默认 `http://127.0.0.1:8080`；SPA 路由回退 index.html）；
@@ -308,33 +293,25 @@ curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh \
 
 ### 对接模块行为（计费/客户区）
 
-- **暂停/解除暂停**：仅计费层暂停（Cron 正常流转），core API 不参与，上游跳过并提示——
-  回收站（recycling，7 天 purge）是删除语义，禁止当暂停用。
+- **暂停与删除**：v1.2.0 没有独立的欠费冻结接口。电源关机不等于禁止用户开机，切勿用删除代替暂停。
 - **客户区按钮**：按 `GET /vms` 列表项 / `GET /vms/{id}` 详情返回的 `capabilities`
   自动隐藏（power/reset_password/reinstall/resize/migrate/bandwidth/delete/restore）。
 - **实例状态同步**：`GET /vms?ids=`（≤100）按已知 ID 精确批查；走列表时固定最近
   200 条（`limit` 上限 500），列表外实例标记 unknown，不误判删除。
-- **电源**：`POST /vms/{id}/actions/{start|stop|reboot}?hard=`；202 时 VM 状态不变，
-  由 Agent qemu 状态回报收敛（回报通道落地前以 `desired_version` 标记意图）。
+- **电源**：`POST /vms/{id}/actions/{start|stop|reboot}`；收到 202 后查询任务和实例状态确认执行结果。
 - **重置密码**：`POST /vms/{id}/reset-password`（仅 running）——新口令响应一次性
   展示；**创建请求禁止携带 password/SSH 凭据**（未知字段直接 400），初始凭据由
   客户在来宾系统交付或用 `ssh_public_keys`（公钥非机密，Cloud-Init 注入）。
 - **重装**：`POST /vms/{id}/reinstall`（仅 stopped，保留 IP 与账本）。
-- **回收站**：DELETE → recycling（任务 `vm.recycle`）；保留期内 `POST
-  /vms/{id}/restore` 回退到删除前状态（缺省 stopped）。
-- **任务保留期**：建议 ≥30 天（TASK_RETENTION_DAYS，清理 worker 后续版本）；
-  任务查询 `GET /tasks?vm_id=` 按实例对账。
+- **回收站**：DELETE 提交 `vm.recycle`，状态先为 `recycling`，完成后为 `deleted`。保留期 7 天；以 `purge_after` 和 `capabilities.restore` 判断能否通过 `POST /vms/{id}/restore` 恢复。
+- **任务查询**：`GET /tasks?vm_id=` 按实例对账，`GET /tasks/{task_id}` 查询单个任务。
 
 ### 验收清单（Linux 主控）
 
-1. 主控日志出现 `kvmcloud_core baseline ready` 与 `core api mounted`；
-2. 浏览器打开控制台 → 粘贴 `grep KVMCLOUD_CONSOLE_TOKEN /etc/cloud/control.env` 的值 → 进入；
-3. 镜像市场添加 custom 源（域名白名单）→ 同步 → 任务 succeeded → 远端列表出现 → 勾选拉取 → 本地镜像
-   pending→…→available；
-4. 虚拟机页创建（远端镜像模式）→ 202 + `image_pull_required` → 任务进度 → 实例列表出现；
-5. 行内「删除」→ 状态 recycling（回收站）→ 任务中心可见 `vm.recycle`；
-6. 审计页出现对应 `vms.create` / `image.pull` 等记录；
-7. `POST /api/v1/nodes/install-token` 返回 `503 install_token_enrollment_unavailable`，确认未签发未接通的节点凭据。
+1. `/healthz` 返回 `status=ok` 和 `core_api=mounted`。
+2. 通过 SSH 隧道或 HTTPS 登录控制台，确认预期节点在线、上报的容量合理。
+3. 在「镜像市场 → 镜像源」核对预置目录和同步状态。新装环境尚未同步时，远程列表可以为空。
+4. 如已在测试环境执行镜像下载或建机，核对任务结果、对应的本地镜像或实例状态，以及审计记录。验收不需要删除实例。
 
 ### 预置第三方镜像源
 
@@ -359,11 +336,7 @@ curl -fsSL https://cdn.kvm.mianyun.cloud/frontend-install.sh -o /tmp/kc-web.sh \
 在“镜像市场 → 镜像源”勾选并批量同步，或单独同步一个已启用的源。同步支持同目录 `SHA256SUMS` 和
 `CHECKSUM` 等清单；缺少有效校验值的镜像不可下载。自建源目录必须使用 HTTPS，域名白名单需包含目录主机。
 
-已知边界：VM 带宽指标图依赖 Agent 指标上报管道（本版本接口与图表就绪、数据为空态）；
-端口转发的公网 IP 需运维在 `public_ips` 登记；钱包充值接口待后续版本（购买前需余额）；
-IP 获取已闭环——开通事务内声明式 IPAM 分配私网地址（默认网络 192.168.124.0/24，
-`GET /vms/{id}/addresses` 聚合私网与公网转发视角），与 guest 内 DHCP 实际分配的
-对齐校正通道（virsh domifaddr 回报）为后续版本。
+端口转发需先登记公网 IP。`GET /api/v1/vms/{id}/addresses` 提供控制面分配的私网地址和公网转发信息，不代表来宾系统已联网。带宽指标为空或已过期时，不要按零用量处理。
 
 ---
 
@@ -371,13 +344,15 @@ IP 获取已闭环——开通事务内声明式 IPAM 分配私网地址（默�
 
 `kvmcloud-control` 与 `kvmcloud-agent` 内置自更新（`internal/updater`），默认开启：
 
-```bash
+```ini
 # /etc/cloud/control.env / /etc/cloud/agent.env（0600）
-KC_AUTO_UPDATE=auto        # auto=后台自更新 | check=仅检测告警 | off=关闭
-KC_UPDATE_CHANNEL=auto     # auto=gitee 优先、失败回退 github | gitee | github
-KC_UPDATE_INTERVAL=6h      # 检测间隔（下限 10m）
-KC_UPDATE_JITTER=30m       # 首检随机延迟（防全节点雷群）
+KC_AUTO_UPDATE=auto
+KC_UPDATE_CHANNEL=auto
+KC_UPDATE_INTERVAL=6h
+KC_UPDATE_JITTER=30m
 ```
+
+`KC_AUTO_UPDATE` 可选 `auto`（后台更新）、`check`（只检测）或 `off`。`KC_UPDATE_CHANNEL=auto` 优先 Gitee，失败回退 GitHub；也可指定 `github` 或 `gitee`。默认每 6 小时检测一次（下限 10 分钟），首次检查随机延迟最多 30 分钟。修改环境文件后重启对应服务。
 
 工作流程与安全约束：
 
@@ -416,9 +391,9 @@ KC_UPDATE_JITTER=30m       # 首检随机延迟（防全节点雷群）
 ## 9. 卸载
 
 ```bash
-sudo ./uninstall.sh agent    # 仅计算节点
-sudo ./uninstall.sh control  # 仅主控（不删数据库）
-sudo ./uninstall.sh all      # 全部
+sudo bash install.sh uninstall agent    # 仅计算节点
+sudo bash install.sh uninstall control  # 仅主控（不删数据库）
+sudo bash install.sh uninstall all      # 全部
 ```
 
 ---
@@ -427,12 +402,15 @@ sudo ./uninstall.sh all      # 全部
 
 | 现象 | 排查 |
 | --- | --- |
-| Agent 起不来 | `journalctl -u cloud-agent`；确认 `/etc/cloud/agent.env` 的 CONTROL_ADDR/JOIN_TOKEN |
+| Agent 起不来 | `journalctl -u cloud-agent`；检查 `CONTROL_ADDR`、TLS 证书和节点凭据，首次接入后移除 `JOIN_TOKEN` 属正常行为 |
 | 注册 403 | 主控未配置 `CONTROL_JOIN_TOKEN` 或令牌过期/已一次性消耗 |
-| 放置 409 overcommit_exceeded | 错误信息含维度名（cpu/mem/disk/bw），调超开比或换节点 |
+| 控制台根路径返回 404 | 使用摘要中的随机入口路径，见[访问控制台](#访问控制台) |
+| 登录 503 或 `core_api=disabled` | 查主控日志，检查 PostgreSQL 迁移、Redis 和 `KVMCLOUD_CONSOLE_TOKEN` 配置 |
+| 建机 409 `capacity_unavailable` | 检查节点心跳、调度状态、四维余量、镜像所在节点和网卡上限 |
+| 建机 409 `quota_exceeded` 或 `ipv4_pool_exhausted` | 分别检查租户剩余配额或目标网络地址池 |
 | 借用 409 | 抢占后仍不足（`denied`），查看 `/api/v1/events` |
 | 心跳断、节点 offline | 看门狗 90s 无心跳自动置 offline；恢复心跳自动回 online |
-| 自更新未生效 | 确认版本非 `dev`（本地构建不更新）；`journalctl -u cloud-control \| -u cloud-agent` 查 `auto update` 日志；Gitee 不可达时确认 `KC_UPDATE_CHANNEL` |
+| 自更新未生效 | 确认版本非 `dev`；用 `journalctl -u cloud-control -u cloud-agent` 查 `auto update` 日志，再检查 `KC_UPDATE_CHANNEL` |
 | 前端安装器报 `checksums.txt 无 web-dist.tar.gz 条目` | 该版本 Release 缺 `web-dist.tar.gz` 附件（见 §8），补传后等 CDN sync；或 `--mirror gitee/github` 换通道 |
 | 页面 200 但 `/api/*` 502 | 主控未运行：`systemctl status cloud-control`，或用 `--api-addr` 指向正确主控 |
 | nginx -t 报 duplicate default server | 旧版安装器遗留双 vhost；新版已自动清理 `/etc/nginx/sites-enabled/kvmcloud`（无后缀），手工删一份即可 |
